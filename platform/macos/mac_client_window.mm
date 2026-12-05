@@ -16,8 +16,11 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <thread>
+#include <tuple>
+#include <unordered_map>
 
 namespace {
 struct OutTcpMsg {
@@ -29,14 +32,15 @@ NSColor* ndColor(double r, double g, double b, double a = 1.0) {
     return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
 }
 
-NSColor* kBgSidebar()   { return ndColor(0x0E / 255.0, 0x11 / 255.0, 0x17 / 255.0); }
-NSColor* kBgSurface(double a = 1.0)  { return ndColor(0x13 / 255.0, 0x16 / 255.0, 0x1D / 255.0, a); }
-NSColor* kBorderHair(double a = 0.14) { return ndColor(1.0, 1.0, 1.0, a); }
-NSColor* kTextPrimary() { return ndColor(0xF3 / 255.0, 0xF4 / 255.0, 0xF6 / 255.0); }
-NSColor* kTextSec()     { return ndColor(0x9C / 255.0, 0xA3 / 255.0, 0xAF / 255.0); }
-NSColor* kTextMuted()   { return ndColor(0x6B / 255.0, 0x72 / 255.0, 0x80 / 255.0); }
-NSColor* kCrimson()     { return ndColor(0xEF / 255.0, 0x44 / 255.0, 0x44 / 255.0); }
-NSColor* kEmerald()     { return ndColor(0x22 / 255.0, 0xC5 / 255.0, 0x5E / 255.0); }
+NSColor* kBgSidebar()   { return ndColor(0x11 / 255.0, 0x17 / 255.0, 0x22 / 255.0); }
+NSColor* kBgSurface(double a = 1.0)  { return ndColor(0x16 / 255.0, 0x1E / 255.0, 0x2B / 255.0, a); }
+NSColor* kBorderHair(double a = 0.08) { return ndColor(1.0, 1.0, 1.0, a); }
+NSColor* kCoralBorder(double a = 0.30) { return ndColor(0xF4 / 255.0, 0xA2 / 255.0, 0x84 / 255.0, a); }
+NSColor* kTextPrimary() { return ndColor(0xF8 / 255.0, 0xFA / 255.0, 0xFC / 255.0); }
+NSColor* kTextSec()     { return ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0); }
+NSColor* kTextMuted()   { return ndColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255.0); }
+NSColor* kCoral()       { return ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0); }
+NSColor* kEmerald()     { return ndColor(0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0); }
 
 NSString* safeNSString(const std::string& s) {
     if (s.empty()) return @"";
@@ -87,6 +91,8 @@ NSString* safeNSString(const std::string& s) {
     NDFileManagerWindowController* _fileManager;
     std::mutex _dlDirMu;
     std::string _activeDownloadDir;
+    std::mutex _txFileMu;
+    std::unordered_map<uint32_t, std::tuple<std::string, std::string, uint64_t>> _txFiles;
 
     novadesk::SecureTcpChannel _tcpCh;
     novadesk::UdpSocket _udpSock;
@@ -181,13 +187,13 @@ NSString* safeNSString(const std::string& s) {
     _metalView.mapCmdToCtrl = _opts.map_cmd_to_ctrl ? YES : NO;
     [content addSubview:_metalView];
 
-    // 1. Ultra-Slim Obsidian HUD Pill
+    // 1. Ultra-Slim Coral-Obsidian HUD Pill
     _orbPill = [[NSView alloc] init];
     _orbPill.wantsLayer = YES;
-    _orbPill.layer.backgroundColor = kBgSurface(0.92).CGColor;
+    _orbPill.layer.backgroundColor = [kBgSidebar() colorWithAlphaComponent:0.92].CGColor;
     _orbPill.layer.cornerRadius = 15.0;
     _orbPill.layer.borderWidth = 1.0;
-    _orbPill.layer.borderColor = kBorderHair(0.14).CGColor;
+    _orbPill.layer.borderColor = kBorderHair(0.12).CGColor;
     _orbPill.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_orbPill];
 
@@ -222,13 +228,13 @@ NSString* safeNSString(const std::string& s) {
         [_orbButton.bottomAnchor constraintEqualToAnchor:_orbPill.bottomAnchor]
     ]];
 
-    // 2. Obsidian Precision Control Center Panel
+    // 2. Coral-Obsidian Control Center Panel
     _controlPanel = [[NSView alloc] init];
     _controlPanel.wantsLayer = YES;
     _controlPanel.layer.backgroundColor = kBgSurface(0.96).CGColor;
     _controlPanel.layer.cornerRadius = 14.0;
     _controlPanel.layer.borderWidth = 1.0;
-    _controlPanel.layer.borderColor = kBorderHair(0.14).CGColor;
+    _controlPanel.layer.borderColor = kCoralBorder(0.30).CGColor;
     _controlPanel.hidden = YES;
     _controlPanel.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_controlPanel];
@@ -326,7 +332,7 @@ NSString* safeNSString(const std::string& s) {
                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
                                                           target:self
                                                           action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _qualitySeg.selectedSegmentBezelColor = kCrimson();
+    if (@available(macOS 10.14, *)) _qualitySeg.selectedSegmentBezelColor = kCoral();
     _qualitySeg.selectedSegment = (_opts.stream.bitrate_kbps >= 50000) ? 3
                                 : (_opts.stream.bitrate_kbps >= 30000 ? 2
                                 : (_opts.stream.bitrate_kbps >= 12000 ? 1 : 0));
@@ -336,7 +342,7 @@ NSString* safeNSString(const std::string& s) {
                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
                                                       target:self
                                                       action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _fpsSeg.selectedSegmentBezelColor = kCrimson();
+    if (@available(macOS 10.14, *)) _fpsSeg.selectedSegmentBezelColor = kCoral();
     _fpsSeg.selectedSegment = (_opts.stream.target_fps >= 100) ? 3
                             : (_opts.stream.target_fps >= 70 ? 2
                             : (_opts.stream.target_fps >= 50 ? 1 : 0));
@@ -346,7 +352,7 @@ NSString* safeNSString(const std::string& s) {
                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                         target:self
                                                         action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _codecSeg.selectedSegmentBezelColor = kCrimson();
+    if (@available(macOS 10.14, *)) _codecSeg.selectedSegmentBezelColor = kCoral();
     _codecSeg.selectedSegment = (_opts.stream.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0;
     addRow(@"Codec", _codecSeg);
 
@@ -391,7 +397,7 @@ NSString* safeNSString(const std::string& s) {
     NSButton* applyResBtn = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applyCustomResolution:)];
     applyResBtn.bezelStyle = NSBezelStyleRounded;
     applyResBtn.controlSize = NSControlSizeSmall;
-    if (@available(macOS 10.14, *)) applyResBtn.bezelColor = kCrimson();
+    if (@available(macOS 10.14, *)) applyResBtn.bezelColor = kCoral();
     [applyResBtn.widthAnchor constraintEqualToConstant:58].active = YES;
 
     NSTextField* cSpacer = [NSTextField labelWithString:@""];
@@ -489,7 +495,7 @@ NSString* safeNSString(const std::string& s) {
     NSButton* btnDisc = [NSButton buttonWithTitle:@"Disconnect Session" target:self action:@selector(disconnectClicked:)];
     btnDisc.bezelStyle = NSBezelStyleRounded;
     if (@available(macOS 10.14, *)) {
-        btnDisc.contentTintColor = kCrimson();
+        btnDisc.contentTintColor = kCoral();
     }
     [btnDisc.widthAnchor constraintEqualToConstant:376].active = YES;
     [pStack addArrangedSubview:btnDisc];
@@ -851,6 +857,7 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)tcpLoop {
     novadesk::FileReceiver fileRx;
+    std::unordered_map<uint32_t, std::tuple<std::string, std::string, uint64_t>> rxMeta;
     auto lastPing = std::chrono::steady_clock::now();
 
     while (_running) {
@@ -965,9 +972,27 @@ NSString* safeNSString(const std::string& s) {
                             std::lock_guard<std::mutex> lk(_dlDirMu);
                             destDir = _activeDownloadDir;
                         }
-                        fileRx.on_offer(tid, fname, sz, destDir, [self](uint32_t, uint64_t done, uint64_t tot) {
+                        std::string cleanName = novadesk::sanitize_filename(fname);
+                        std::string estPath = (std::filesystem::path(destDir) / cleanName).string();
+                        rxMeta[tid] = std::make_tuple(cleanName, estPath, sz);
+                        __weak NDStreamWindowController* weakSelf = self;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NDStreamWindowController* s = weakSelf;
+                            if (s && s.onTransferProgress) {
+                                s.onTransferProgress(tid, safeNSString(cleanName), safeNSString(estPath),
+                                                     YES, 0, sz, NO, NO);
+                            }
+                        });
+                        fileRx.on_offer(tid, fname, sz, destDir,
+                                        [weakSelf, cleanName, estPath](uint32_t cbTid, uint64_t done, uint64_t tot) {
                             dispatch_async(dispatch_get_main_queue(), ^{
-                                [self->_fileManager updateTransferProgressBytes:done total:tot label:@"Downloading..."];
+                                NDStreamWindowController* s = weakSelf;
+                                if (!s) return;
+                                [s->_fileManager updateTransferProgressBytes:done total:tot label:@"Downloading..."];
+                                if (s.onTransferProgress) {
+                                    s.onTransferProgress(cbTid, safeNSString(cleanName), safeNSString(estPath),
+                                                         YES, done, tot, NO, NO);
+                                }
                             });
                         });
                     }
@@ -985,30 +1010,67 @@ NSString* safeNSString(const std::string& s) {
                     r.read_bytes(digest, 32);
                     std::string saved;
                     if (r.ok()) {
+                        std::string mName = "file", mPath;
+                        uint64_t mSize = 0;
+                        auto it = rxMeta.find(tid);
+                        if (it != rxMeta.end()) {
+                            mName = std::get<0>(it->second);
+                            mPath = std::get<1>(it->second);
+                            mSize = std::get<2>(it->second);
+                            rxMeta.erase(it);
+                        }
                         if (fileRx.on_done(tid, digest, saved)) {
                             NSString* msg = [NSString stringWithFormat:@"Downloaded -> %@", safeNSString(saved)];
+                            std::string finalName = std::filesystem::path(saved).filename().string();
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [self->_fileManager handleTransferFinishedOk:YES message:msg];
+                                if (self.onTransferProgress) {
+                                    self.onTransferProgress(tid, safeNSString(finalName), safeNSString(saved),
+                                                            YES, mSize, mSize, YES, NO);
+                                }
                             });
                         } else {
                             dispatch_async(dispatch_get_main_queue(), ^{
                                 [self->_fileManager handleTransferFinishedOk:NO
                                                                      message:@"Download failed (checksum mismatch)"];
+                                if (self.onTransferProgress) {
+                                    self.onTransferProgress(tid, safeNSString(mName), safeNSString(mPath),
+                                                            YES, 0, mSize, NO, YES);
+                                }
                             });
                         }
                     }
                     break;
                 }
                 case novadesk::TcpMsgType::FILE_ACK: {
-                    (void)r.read_u32();
+                    uint32_t tid = r.read_u32();
                     BOOL ok = r.read_u8() != 0;
                     std::string p = r.read_str16();
                     if (r.ok()) {
+                        std::string mName, mPath;
+                        uint64_t mSize = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(_txFileMu);
+                            auto it = _txFiles.find(tid);
+                            if (it != _txFiles.end()) {
+                                mName = std::get<0>(it->second);
+                                mPath = std::get<1>(it->second);
+                                mSize = std::get<2>(it->second);
+                                _txFiles.erase(it);
+                            }
+                        }
                         NSString* msg = ok
                             ? [NSString stringWithFormat:@"Uploaded -> %@", safeNSString(p)]
                             : safeNSString(p);
+                        if (mName.empty() && !p.empty()) {
+                            mName = std::filesystem::path(p).filename().string();
+                        }
                         dispatch_async(dispatch_get_main_queue(), ^{
                             [self->_fileManager handleTransferFinishedOk:ok message:msg];
+                            if (self.onTransferProgress && !mName.empty()) {
+                                self.onTransferProgress(tid, safeNSString(mName), safeNSString(mPath),
+                                                        NO, ok ? mSize : 0, mSize, ok, !ok);
+                            }
                         });
                     }
                     break;
@@ -1256,23 +1318,59 @@ NSString* safeNSString(const std::string& s) {
     [self enqueueTcpHigh:novadesk::TcpMsgType::STREAM_CONFIG payload:w.data()];
 }
 
+- (void)sendLocalFile:(NSString*)localPath {
+    [self uploadLocalFile:localPath toRemoteDir:@""];
+}
+
 - (void)uploadLocalFile:(NSString*)localPath toRemoteDir:(NSString*)remoteDir {
     if (!_running || !localPath) return;
     uint32_t tid = _fileTid.fetch_add(1);
     std::string lp = localPath.UTF8String;
     std::string rd = remoteDir ? remoteDir.UTF8String : "";
-    std::thread([self, tid, lp, rd]() {
+    std::string fname = std::filesystem::path(lp).filename().string();
+    std::error_code ec;
+    uint64_t sz = std::filesystem::file_size(lp, ec);
+    if (ec) sz = 0;
+    {
+        std::lock_guard<std::mutex> lk(_txFileMu);
+        _txFiles[tid] = std::make_tuple(fname, lp, sz);
+    }
+    __weak NDStreamWindowController* weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NDStreamWindowController* s = weakSelf;
+        if (s && s.onTransferProgress) {
+            s.onTransferProgress(tid, safeNSString(fname), safeNSString(lp),
+                                 NO, 0, sz, NO, NO);
+        }
+    });
+    std::thread([self, weakSelf, tid, lp, rd, fname, sz]() {
         bool ok = novadesk::send_file_over_channel(
             self->_tcpCh, tid, lp, rd,
-            [self](uint32_t, uint64_t done, uint64_t tot) {
+            [weakSelf, fname, lp](uint32_t cbTid, uint64_t done, uint64_t tot) {
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    [self->_fileManager updateTransferProgressBytes:done total:tot label:@"Uploading..."];
+                    NDStreamWindowController* s = weakSelf;
+                    if (!s) return;
+                    [s->_fileManager updateTransferProgressBytes:done total:tot label:@"Uploading..."];
+                    if (s.onTransferProgress) {
+                        s.onTransferProgress(cbTid, safeNSString(fname), safeNSString(lp),
+                                             NO, done, tot, NO, NO);
+                    }
                 });
             },
             &self->_cancelTransfers);
         if (!ok && self->_running) {
+            {
+                std::lock_guard<std::mutex> lk(self->_txFileMu);
+                self->_txFiles.erase(tid);
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
-                [self->_fileManager handleTransferFinishedOk:NO message:@"Upload failed"];
+                NDStreamWindowController* s = weakSelf;
+                if (!s) return;
+                [s->_fileManager handleTransferFinishedOk:NO message:@"Upload failed"];
+                if (s.onTransferProgress) {
+                    s.onTransferProgress(tid, safeNSString(fname), safeNSString(lp),
+                                         NO, 0, sz, NO, YES);
+                }
             });
         }
     }).detach();

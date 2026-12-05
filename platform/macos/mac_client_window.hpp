@@ -20,11 +20,20 @@ struct MacConnectOptions {
 @interface NDStreamWindowController : NSWindowController <NSWindowDelegate>
 
 @property(nonatomic, copy) void (^onDevicePaired)(void);
+@property(nonatomic, copy) void (^onTransferProgress)(uint32_t transferId,
+                                                     NSString* filename,
+                                                     NSString* fullPath,
+                                                     BOOL incoming,
+                                                     uint64_t bytesDone,
+                                                     uint64_t totalBytes,
+                                                     BOOL completed,
+                                                     BOOL failed);
 
 - (instancetype)initWithOptions:(const novadesk::MacConnectOptions&)opts
                        onClosed:(void (^)(NSString* errorMsg))onClosed;
 
 // Non-blocking connection on background thread; invokes completion on main queue
 - (void)connectAsyncWithCompletion:(void (^)(BOOL ok, NSString* errorMsg))completion;
+- (void)sendLocalFile:(NSString*)localPath;
 
 @end

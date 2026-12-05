@@ -1,4 +1,5 @@
 #import "mac_file_manager.hpp"
+#import <QuartzCore/QuartzCore.h>
 
 #include "../../core/net_socket.hpp"
 #include "../../core/session.hpp"
@@ -13,6 +14,10 @@
 #include <thread>
 
 namespace {
+NSColor* fmColor(double r, double g, double b, double a = 1.0) {
+    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
+}
+
 NSString* formatByteSize(uint64_t bytes) {
     if (bytes < 1024ULL) return [NSString stringWithFormat:@"%llu B", bytes];
     if (bytes < 1024ULL * 1024ULL) return [NSString stringWithFormat:@"%.1f KB", bytes / 1024.0];
@@ -34,13 +39,176 @@ NSString* safeNSString(const std::string& s) {
 }
 } // namespace
 
+@interface NDFMProgressBar : NSView
+@property(nonatomic, assign) double doubleValue;
+@end
+
+@implementation NDFMProgressBar {
+    NSView* _fill;
+    NSLayoutConstraint* _fillW;
+}
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.backgroundColor = fmColor(0x1F / 255.0, 0x29 / 255.0, 0x37 / 255.0).CGColor;
+        self.layer.cornerRadius = 2.5;
+        self.layer.masksToBounds = YES;
+
+        _fill = [[NSView alloc] init];
+        _fill.wantsLayer = YES;
+        _fill.layer.backgroundColor = fmColor(0x22 / 255.0, 0xC5 / 255.0, 0x94 / 255.0).CGColor;
+        _fill.layer.cornerRadius = 2.5;
+        _fill.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:_fill];
+
+        _fillW = [_fill.widthAnchor constraintEqualToConstant:0];
+        [NSLayoutConstraint activateConstraints:@[
+            [_fill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [_fill.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [_fill.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            _fillW
+        ]];
+    }
+    return self;
+}
+
+- (void)setDoubleValue:(double)doubleValue {
+    _doubleValue = std::clamp(doubleValue, 0.0, 100.0);
+    [self updateFillWidth];
+}
+
+- (void)layout {
+    [super layout];
+    [self updateFillWidth];
+}
+
+- (void)updateFillWidth {
+    CGFloat w = self.bounds.size.width;
+    _fillW.constant = (w > 0.0) ? (w * (_doubleValue / 100.0)) : 0.0;
+}
+
+@end
+
+@interface NDFMButton : NSButton
+@property(nonatomic, assign) BOOL primaryCoral;
+@end
+
+@implementation NDFMButton {
+    CAGradientLayer* _grad;
+    NSTrackingArea* _track;
+    BOOL _hovered;
+}
+
++ (instancetype)buttonWithTitle:(NSString*)title
+                         symbol:(NSString*)sym
+                   primaryCoral:(BOOL)coral
+                         target:(id)target
+                         action:(SEL)action {
+    NDFMButton* b = [[NDFMButton alloc] initWithFrame:NSZeroRect];
+    b.primaryCoral = coral;
+    b.bordered = NO;
+    b.bezelStyle = NSBezelStyleRegularSquare;
+    b.target = target;
+    b.action = action;
+    b.title = title ?: @"";
+    if (sym.length > 0) {
+        if (@available(macOS 11.0, *)) {
+            NSImage* img = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
+            b.image = img;
+            b.imagePosition = NSImageLeading;
+        }
+    }
+    b.font = [NSFont systemFontOfSize:(coral ? 12 : 11) weight:NSFontWeightSemibold];
+    b.wantsLayer = YES;
+    b.layer.cornerRadius = 8.0;
+    [b refreshStyle];
+    return b;
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_track) [self removeTrackingArea:_track];
+    _track = [[NSTrackingArea alloc]
+        initWithRect:self.bounds
+             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
+               owner:self
+            userInfo:nil];
+    [self addTrackingArea:_track];
+}
+
+- (void)mouseEntered:(NSEvent*)event {
+    [super mouseEntered:event];
+    _hovered = YES;
+    [self refreshStyle];
+}
+
+- (void)mouseExited:(NSEvent*)event {
+    [super mouseExited:event];
+    _hovered = NO;
+    [self refreshStyle];
+}
+
+- (void)layout {
+    [super layout];
+    if (_grad) _grad.frame = self.bounds;
+}
+
+- (void)refreshStyle {
+    self.wantsLayer = YES;
+    if (_primaryCoral) {
+        if (!_grad) {
+            _grad = [CAGradientLayer layer];
+            _grad.startPoint = CGPointMake(0.0, 0.5);
+            _grad.endPoint = CGPointMake(1.0, 0.5);
+            _grad.cornerRadius = 8.0;
+            [self.layer insertSublayer:_grad atIndex:0];
+        }
+        _grad.colors = @[
+            (id)fmColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0).CGColor,
+            (id)fmColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0).CGColor
+        ];
+        _grad.opacity = _hovered ? 0.90f : 1.0f;
+        _grad.frame = self.bounds;
+        self.layer.borderWidth = 0.0;
+        self.contentTintColor = [NSColor whiteColor];
+        self.attributedTitle = [[NSAttributedString alloc]
+            initWithString:(self.title ?: @"")
+                attributes:@{
+                    NSFontAttributeName: self.font,
+                    NSForegroundColorAttributeName: [NSColor whiteColor]
+                }];
+    } else {
+        if (_grad) {
+            [_grad removeFromSuperlayer];
+            _grad = nil;
+        }
+        NSColor* bg = _hovered ? fmColor(0x29 / 255.0, 0x33 / 255.0, 0x47 / 255.0)
+                               : fmColor(0x20 / 255.0, 0x28 / 255.0, 0x38 / 255.0);
+        self.layer.backgroundColor = bg.CGColor;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = fmColor(1.0, 1.0, 1.0, _hovered ? 0.18 : 0.10).CGColor;
+        NSColor* fg = fmColor(0xE2 / 255.0, 0xE8 / 255.0, 0xF0 / 255.0);
+        self.contentTintColor = fg;
+        self.attributedTitle = [[NSAttributedString alloc]
+            initWithString:(self.title ?: @"")
+                attributes:@{
+                    NSFontAttributeName: self.font,
+                    NSForegroundColorAttributeName: fg
+                }];
+    }
+}
+
+@end
+
 @implementation NDFileManagerWindowController {
     NSString* _hostName;
     NSTextField* _localPathLabel;
     NSTextField* _remotePathLabel;
     NSTableView* _localTable;
     NSTableView* _remoteTable;
-    NSProgressIndicator* _progressBar;
+    NDFMProgressBar* _progressBar;
     NSTextField* _statusLabel;
 
     std::mutex _localDirMu;
@@ -70,7 +238,7 @@ NSString* safeNSString(const std::string& s) {
                     backing:NSBackingStoreBuffered
                       defer:NO];
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    win.backgroundColor = [NSColor colorWithSRGBRed:0x0B / 255.0 green:0x0D / 255.0 blue:0x11 / 255.0 alpha:1.0];
+    win.backgroundColor = fmColor(0x0E / 255.0, 0x13 / 255.0, 0x1D / 255.0);
     win.title = [NSString stringWithFormat:@"RaguDesk File Manager — %@", hostName ?: @"Remote"];
 
     self = [super initWithWindow:win];
@@ -105,13 +273,13 @@ NSString* safeNSString(const std::string& s) {
     // Header
     NSTextField* hdr = [NSTextField labelWithString:@"Bidirectional File Manager"];
     hdr.font = [NSFont systemFontOfSize:17 weight:NSFontWeightBold];
-    hdr.textColor = [NSColor whiteColor];
+    hdr.textColor = fmColor(0xF8 / 255.0, 0xFA / 255.0, 0xFC / 255.0);
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:hdr];
 
     NSTextField* sub = [NSTextField labelWithString:@"Drag & drop or select files to transfer in either direction (E2EE ChaCha20-Poly1305)"];
     sub.font = [NSFont systemFontOfSize:11];
-    sub.textColor = [NSColor secondaryLabelColor];
+    sub.textColor = fmColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255.0);
     sub.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:sub];
 
@@ -129,26 +297,20 @@ NSString* safeNSString(const std::string& s) {
     midStack.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:midStack];
 
-    NSButton* btnUpload = [self makeAccentButton:@"Upload →" symbol:@"arrow.right.circle.fill" action:@selector(uploadSelected:)];
-    if (@available(macOS 10.14, *)) {
-        btnUpload.bezelColor = [NSColor colorWithSRGBRed:0xEF / 255.0 green:0x44 / 255.0 blue:0x44 / 255.0 alpha:1.0];
-    }
-    NSButton* btnDownload = [self makeAccentButton:@"← Download" symbol:@"arrow.left.circle.fill" action:@selector(downloadSelected:)];
+    NSButton* btnUpload = [self makeAccentButton:@"Upload →" symbol:@"arrow.right.circle.fill" primary:YES action:@selector(uploadSelected:)];
+    NSButton* btnDownload = [self makeAccentButton:@"← Download" symbol:@"arrow.left.circle.fill" primary:NO action:@selector(downloadSelected:)];
     [midStack addArrangedSubview:btnUpload];
     [midStack addArrangedSubview:btnDownload];
 
     // Bottom Progress Strip
-    _progressBar = [[NSProgressIndicator alloc] init];
-    _progressBar.indeterminate = NO;
-    _progressBar.minValue = 0.0;
-    _progressBar.maxValue = 100.0;
-    _progressBar.doubleValue = 0.0;
+    _progressBar = [[NDFMProgressBar alloc] initWithFrame:NSMakeRect(0, 0, 400, 5)];
     _progressBar.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:_progressBar];
+    [_progressBar.heightAnchor constraintEqualToConstant:5].active = YES;
 
     _statusLabel = [NSTextField labelWithString:@"Ready for transfers."];
     _statusLabel.font = [NSFont systemFontOfSize:12];
-    _statusLabel.textColor = [NSColor secondaryLabelColor];
+    _statusLabel.textColor = fmColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0);
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:_statusLabel];
 
@@ -193,24 +355,19 @@ NSString* safeNSString(const std::string& s) {
     NSBox* box = [[NSBox alloc] init];
     box.titlePosition = NSNoTitle;
     box.boxType = NSBoxCustom;
-    box.cornerRadius = 10.0;
-    box.fillColor = [NSColor colorWithSRGBRed:0x13 / 255.0 green:0x16 / 255.0 blue:0x1D / 255.0 alpha:1.0];
-    box.borderColor = [NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.10];
+    box.cornerRadius = 13.0;
+    box.fillColor = fmColor(0x16 / 255.0, 0x1E / 255.0, 0x2B / 255.0);
+    box.borderColor = fmColor(1.0, 1.0, 1.0, 0.08);
     box.borderWidth = 1.0;
+    box.contentViewMargins = NSZeroSize;
     box.translatesAutoresizingMaskIntoConstraints = NO;
     return box;
 }
 
-- (NSButton*)makeAccentButton:(NSString*)title symbol:(NSString*)sym action:(SEL)act {
-    NSButton* b = [NSButton buttonWithTitle:title target:self action:act];
-    b.bezelStyle = NSBezelStyleRounded;
-    if (@available(macOS 11.0, *)) {
-        b.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
-        b.imagePosition = NSImageLeading;
-    }
-    b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+- (NSButton*)makeAccentButton:(NSString*)title symbol:(NSString*)sym primary:(BOOL)primary action:(SEL)act {
+    NDFMButton* b = [NDFMButton buttonWithTitle:title symbol:sym primaryCoral:primary target:self action:act];
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    [b.widthAnchor constraintEqualToConstant:120].active = YES;
+    [b.widthAnchor constraintEqualToConstant:124].active = YES;
     [b.heightAnchor constraintEqualToConstant:34].active = YES;
     return b;
 }
@@ -218,9 +375,11 @@ NSString* safeNSString(const std::string& s) {
 - (NSTableView*)makeFileTableWithDoubleAction:(SEL)dblAct {
     NSTableView* tv = [[NSTableView alloc] init];
     tv.allowsMultipleSelection = YES;
-    tv.rowHeight = 24.0;
-    tv.usesAlternatingRowBackgroundColors = YES;
-    tv.backgroundColor = [NSColor colorWithSRGBRed:0x0E / 255.0 green:0x11 / 255.0 blue:0x17 / 255.0 alpha:1.0];
+    tv.rowHeight = 25.0;
+    tv.usesAlternatingRowBackgroundColors = NO;
+    tv.backgroundColor = fmColor(0x11 / 255.0, 0x17 / 255.0, 0x22 / 255.0);
+    tv.gridColor = fmColor(1.0, 1.0, 1.0, 0.05);
+    tv.gridStyleMask = NSTableViewSolidHorizontalGridLineMask;
     tv.columnAutoresizingStyle = NSTableViewFirstColumnOnlyAutoresizingStyle;
 
     NSTableColumn* nameCol = [[NSTableColumn alloc] initWithIdentifier:@"name"];
@@ -251,13 +410,13 @@ NSString* safeNSString(const std::string& s) {
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     [cv addSubview:titleLbl];
 
-    NSButton* bHome = [NSButton buttonWithTitle:@"Home" target:self action:@selector(localHome:)];
-    NSButton* bDesk = [NSButton buttonWithTitle:@"Desktop" target:self action:@selector(localDesktop:)];
-    NSButton* bDl = [NSButton buttonWithTitle:@"Downloads" target:self action:@selector(localDownloads:)];
-    NSButton* bUp = [NSButton buttonWithTitle:@"Up" target:self action:@selector(localUp:)];
+    NDFMButton* bHome = [NDFMButton buttonWithTitle:@"Home" symbol:nil primaryCoral:NO target:self action:@selector(localHome:)];
+    NDFMButton* bDesk = [NDFMButton buttonWithTitle:@"Desktop" symbol:nil primaryCoral:NO target:self action:@selector(localDesktop:)];
+    NDFMButton* bDl = [NDFMButton buttonWithTitle:@"Downloads" symbol:nil primaryCoral:NO target:self action:@selector(localDownloads:)];
+    NDFMButton* bUp = [NDFMButton buttonWithTitle:@"Up" symbol:nil primaryCoral:NO target:self action:@selector(localUp:)];
     for (NSButton* b in @[bHome, bDesk, bDl, bUp]) {
-        b.bezelStyle = NSBezelStyleRounded;
-        b.font = [NSFont systemFontOfSize:11];
+        [b.heightAnchor constraintEqualToConstant:24].active = YES;
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:52].active = YES;
     }
 
     NSStackView* bar = [NSStackView stackViewWithViews:@[bHome, bDesk, bDl, bUp]];
@@ -267,13 +426,18 @@ NSString* safeNSString(const std::string& s) {
 
     _localPathLabel = [NSTextField labelWithString:@""];
     _localPathLabel.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    _localPathLabel.textColor = [NSColor colorWithSRGBRed:0x9C / 255.0 green:0xA3 / 255.0 blue:0xAF / 255.0 alpha:1.0];
+    _localPathLabel.textColor = fmColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0);
     _localPathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _localPathLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [cv addSubview:_localPathLabel];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.drawsBackground = NO;
+    scroll.wantsLayer = YES;
+    scroll.layer.cornerRadius = 8.0;
+    scroll.layer.borderWidth = 1.0;
+    scroll.layer.borderColor = fmColor(1.0, 1.0, 1.0, 0.06).CGColor;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     _localTable = [self makeFileTableWithDoubleAction:@selector(localDoubleClicked:)];
     scroll.documentView = _localTable;
@@ -305,14 +469,14 @@ NSString* safeNSString(const std::string& s) {
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     [cv addSubview:titleLbl];
 
-    NSButton* bHome = [NSButton buttonWithTitle:@"Home" target:self action:@selector(remoteHome:)];
-    NSButton* bUp = [NSButton buttonWithTitle:@"Up" target:self action:@selector(remoteUp:)];
-    NSButton* bMkdir = [NSButton buttonWithTitle:@"New Folder" target:self action:@selector(remoteMkdir:)];
-    NSButton* bDel = [NSButton buttonWithTitle:@"Delete" target:self action:@selector(remoteDelete:)];
-    NSButton* bRef = [NSButton buttonWithTitle:@"Refresh" target:self action:@selector(remoteRefresh:)];
+    NDFMButton* bHome = [NDFMButton buttonWithTitle:@"Home" symbol:nil primaryCoral:NO target:self action:@selector(remoteHome:)];
+    NDFMButton* bUp = [NDFMButton buttonWithTitle:@"Up" symbol:nil primaryCoral:NO target:self action:@selector(remoteUp:)];
+    NDFMButton* bMkdir = [NDFMButton buttonWithTitle:@"New Folder" symbol:nil primaryCoral:NO target:self action:@selector(remoteMkdir:)];
+    NDFMButton* bDel = [NDFMButton buttonWithTitle:@"Delete" symbol:nil primaryCoral:NO target:self action:@selector(remoteDelete:)];
+    NDFMButton* bRef = [NDFMButton buttonWithTitle:@"Refresh" symbol:nil primaryCoral:NO target:self action:@selector(remoteRefresh:)];
     for (NSButton* b in @[bHome, bUp, bMkdir, bDel, bRef]) {
-        b.bezelStyle = NSBezelStyleRounded;
-        b.font = [NSFont systemFontOfSize:11];
+        [b.heightAnchor constraintEqualToConstant:24].active = YES;
+        [b.widthAnchor constraintGreaterThanOrEqualToConstant:46].active = YES;
     }
 
     NSStackView* bar = [NSStackView stackViewWithViews:@[bHome, bUp, bMkdir, bDel, bRef]];
@@ -322,13 +486,18 @@ NSString* safeNSString(const std::string& s) {
 
     _remotePathLabel = [NSTextField labelWithString:@"Loading..."];
     _remotePathLabel.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    _remotePathLabel.textColor = [NSColor colorWithSRGBRed:0x9C / 255.0 green:0xA3 / 255.0 blue:0xAF / 255.0 alpha:1.0];
+    _remotePathLabel.textColor = fmColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0);
     _remotePathLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
     _remotePathLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [cv addSubview:_remotePathLabel];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.drawsBackground = NO;
+    scroll.wantsLayer = YES;
+    scroll.layer.cornerRadius = 8.0;
+    scroll.layer.borderWidth = 1.0;
+    scroll.layer.borderColor = fmColor(1.0, 1.0, 1.0, 0.06).CGColor;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     _remoteTable = [self makeFileTableWithDoubleAction:@selector(remoteDoubleClicked:)];
     scroll.documentView = _remoteTable;
@@ -859,6 +1028,20 @@ NSString* safeNSString(const std::string& s) {
         return [NSString stringWithFormat:@"%@%@", e.is_dir ? @"[DIR]  " : @"       ", safeNSString(e.name)];
     }
     return e.is_dir ? @"Folder" : formatByteSize(e.size);
+}
+
+- (void)tableView:(NSTableView*)tableView
+  willDisplayCell:(id)cell
+   forTableColumn:(NSTableColumn*)col
+              row:(NSInteger)row {
+    (void)tableView;
+    (void)row;
+    if ([cell isKindOfClass:[NSTextFieldCell class]]) {
+        NSTextFieldCell* tc = (NSTextFieldCell*)cell;
+        tc.textColor = [col.identifier isEqualToString:@"name"]
+            ? fmColor(0xF1 / 255.0, 0xF5 / 255.0, 0xF9 / 255.0)
+            : fmColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0);
+    }
 }
 
 - (void)windowWillClose:(NSNotification*)notification {
