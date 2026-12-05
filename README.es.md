@@ -163,6 +163,17 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 
 ---
 
+## Registro de cambios y errores corregidos (v1.2.1)
+
+- **Corregido crash de PipeWire en Wayland al conectar**: Se asignó y gestionó un `spa_hook` válido en `pw_stream_add_listener` (con limpieza `spa_hook_remove`) en lugar de `nullptr`, eliminando el `SIGSEGV` dentro de `libpipewire-0.3` al iniciar el stream.
+- **Corregido cambio de resoluciones en Wayland y `buffer constraint mismatch`**: Se conservan los nombres reales de `wl_output` (`HDMI-A-1`, etc.), se declaran `SPA_PARAM_BUFFERS_size`/`stride`/`align` exactos para forzar la reasignación de buffers `MemFd` en PipeWire, se añade soporte `wlr-randr --custom-mode` (`@60Hz`/`@50Hz`/`@30Hz`) + `--preferred` al restaurar, y se resincroniza el stream automáticamente al cambiar de modo.
+- **Corregida caída/oscilación a 30–45 FPS en Wayland**: Se eliminó el bloqueo de `24 ms` por frame en régimen estable en `WaylandScreenCapture::capture_frame()`, se negoció `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, se movió la conversión 32-bit `RGBx/BGRx -> BGRA` fuera del mutex con triple-buffer en `O(1)` (`swap`) y se reemplazó el pacing relativo por `steady_clock::sleep_until` libre de deriva en `HostEngine`.
+- **Corregido cursor oculto o atrapado detrás del HUD / Control Center en macOS**: Se prioriza `cursor_mode = 1` (`HIDDEN`) en el portal Wayland para renderizar el cursor nativo siempre encima del menú sin doble cursor, y se añadió detección de overlays en `NDMetalView` para restaurar `[NSCursor arrowCursor]` sobre `_orbPill` y `_controlPanel`.
+- **Corregido redondeo a 8 px de `cvt` y desfase de `picom` en monitor virtual X11**: Generador puro en C++20 de modelines **VESA CVT-RBv2** exactos a nivel de píxel par más resincronización `SIGUSR1`.
+- **Corregidas desincronizaciones ABI incrementales al compilar**: Se activó el seguimiento de headers `-MMD -MP` en el [Makefile](Makefile).
+
+---
+
 ## Apoya el proyecto (Ko-fi)
 
 Si **RaguDesk** te resulta útil en tu flujo diario entre Linux y Mac, puedes invitar un café en **Ko-fi** para mantener el proyecto **100% gratis, sin anuncios y open-source**, e impulsar la próxima versión nativa para **Windows (DXGI / D3D11)**:
@@ -182,6 +193,7 @@ Si **RaguDesk** te resulta útil en tu flujo diario entre Linux y Mac, puedes in
 - [x] Motor C++20 cifrado E2EE (X25519 + ChaCha20-Poly1305) y transporte UDP NACK/PLI
 - [x] Cliente macOS nativo Metal NV12 zero-copy + VideoToolbox + AudioToolbox + UI 3 paneles
 - [x] Monitor virtual Linux VKMS con CVT-RBv2 exacto y sincronización automática de `picom`
+- [x] Soporte nativo en Linux Wayland (PipeWire + `xdg-desktop-portal` + `/dev/uinput` + `wl-clipboard`)
 - [x] Emparejamiento 1-Click persistente y File Transfers cifrado con SHA-256
 - [ ] **Windows 10/11 (Coming Soon — v1.3)**: Captura DXGI Desktop Duplication, renderizado D3D11, NVENC / AMF / QuickSync, audio WASAPI y driver de monitor virtual IDD.
 

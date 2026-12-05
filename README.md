@@ -163,6 +163,17 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 
 ---
 
+## Changelog & Bugs Fixed (v1.2.1)
+
+- **Fixed Wayland PipeWire crash on client connect**: Passed a tracked `spa_hook` to `pw_stream_add_listener` (with safe `spa_hook_remove` teardown) instead of `nullptr`, eliminating the `SIGSEGV` inside `libpipewire-0.3` on connection.
+- **Fixed Wayland resolution switching & `buffer constraint mismatch`**: Preserved real `wl_output` connector names (`HDMI-A-1`, etc.), declared explicit `SPA_PARAM_BUFFERS_size`/`stride`/`align` constraints so PipeWire reallocates `MemFd` buffers cleanly, added `wlr-randr --custom-mode` (`@60Hz`/`@50Hz`/`@30Hz`) + `--preferred` restore, and added automatic PipeWire/portal resync on resolution transitions.
+- **Fixed Wayland 30–45 FPS oscillation**: Removed the blocking `24 ms` steady-state wait in `WaylandScreenCapture::capture_frame()`, advertised `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, moved 32-bit `RGBx/BGRx -> BGRA` conversion outside mutexes with `O(1)` triple-buffer swaps, and replaced relative `sleep_for` pacing in `HostEngine` with drift-free `steady_clock::sleep_until`.
+- **Fixed cursor hidden/trapped behind macOS HUD & Control Center**: Preferred `cursor_mode = 1` (`HIDDEN`) on Wayland portals so the client renders a responsive hardware cursor cleanly above overlays with zero double cursor, plus `NDMetalView` hit-testing so hovering `_orbPill` / `_controlPanel` always restores `[NSCursor arrowCursor]`.
+- **Fixed X11 virtual monitor 8 px `cvt` rounding & `picom` viewport desync**: Pure C++20 VESA **CVT-RBv2** exact even-pixel modelines plus `SIGUSR1` compositor resync.
+- **Fixed incremental header ABI skew**: Added `-MMD -MP` dependency tracking to [Makefile](Makefile).
+
+---
+
 ## Support RaguDesk
 
 If **RaguDesk** saves you time or powers your Linux + Mac setup, consider buying a coffee to keep the project **100% free, ad-free, and open-source**, and help fund the upcoming **Windows (DXGI / D3D11)** release:
@@ -182,6 +193,7 @@ If **RaguDesk** saves you time or powers your Linux + Mac setup, consider buying
 - [x] Portable E2EE C++20 engine (X25519 + ChaCha20-Poly1305) & NACK/PLI UDP transport
 - [x] Native macOS Metal NV12 zero-copy client + VideoToolbox + AudioToolbox + 3-pane Cocoa UI
 - [x] Dedicated Linux VKMS virtual monitor with exact CVT-RBv2 timings & `picom` sync
+- [x] Native Linux Wayland host support (PipeWire + `xdg-desktop-portal` + `/dev/uinput` + `wl-clipboard`)
 - [x] 1-Click persistent pairing & SHA-256 encrypted bidirectional File Transfers
 - [ ] **Windows 10/11 (Coming Soon — v1.3)**: DXGI Desktop Duplication capture, D3D11 zero-copy rendering, NVENC / AMF / QuickSync, WASAPI loopback audio, and IDD virtual monitor driver.
 

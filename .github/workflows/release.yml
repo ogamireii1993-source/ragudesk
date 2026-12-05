@@ -124,6 +124,12 @@ jobs:
           - **Dedicated X11 Virtual Monitor (VKMS Solo / Extend)**: Pure C++20 exact even-pixel **VESA CVT-RBv2** modelines & automatic `picom` GLX resync.
           - **Security & Workflow**: Ephemeral **X25519 + ChaCha20-Poly1305** E2EE, 1-Click persistent pairing, bidirectional **SHA-256** File Transfers, and 48 kHz stereo IMA-ADPCM audio.
 
+          ### Bugs Fixed / Errores corregidos
+          - Fixed Wayland `pw_stream_add_listener` null `spa_hook` `SIGSEGV` on first client connect / Corregido `SIGSEGV` al conectar en Wayland.
+          - Fixed Wayland `xdg-desktop-portal-wlr` `buffer constraint mismatch` & custom resolution switching via real `wl_output` names, `SPA_PARAM_BUFFERS_size`/`stride`/`align`, and `wlr-randr --custom-mode` (`@60Hz`/`@50Hz`/`@30Hz`).
+          - Eliminated 30–45 FPS Wayland oscillation with non-blocking steady-state `capture_frame()`, off-lock 32-bit pixel conversion + `O(1)` triple-buffer swaps, `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, and drift-free `sleep_until` pacing.
+          - Fixed cursor trapped behind macOS HUD / Control Center via `cursor_mode = 1` (HIDDEN) preference + `NDMetalView` overlay hit-testing.
+
           > **macOS Gatekeeper note**: First launch on ad-hoc builds may require running `xattr -cr /Applications/RaguDesk.app`.
           > **Support RaguDesk**: [https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)
           NOTES
