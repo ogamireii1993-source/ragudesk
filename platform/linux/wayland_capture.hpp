@@ -57,6 +57,8 @@ public:
 private:
     bool ensure_pipewire_started();
     void stop_pipewire();
+    void resync_stream_after_mode_change(uint32_t expected_w, uint32_t expected_h);
+    void restore_resolution_internal(bool resync_stream);
 
     std::shared_ptr<WaylandPortalSession> portal_;
 

@@ -377,6 +377,8 @@ void HostEngine::video_loop() {
     auto last_cursor_check = std::chrono::steady_clock::now();
 
     auto fps_window_start = std::chrono::steady_clock::now();
+    auto next_frame_due = fps_window_start;
+    uint32_t paced_fps = 0;
     uint32_t fps_counter = 0;
     uint64_t bytes_window = 0;
 
@@ -504,12 +506,16 @@ void HostEngine::video_loop() {
         }
 
         auto frame_interval = std::chrono::microseconds(1000000 / target_fps);
-        auto iter_start = std::chrono::steady_clock::now();
+        if (target_fps != paced_fps) {
+            paced_fps = target_fps;
+            next_frame_due = std::chrono::steady_clock::now();
+        }
 
         CapturedFrame cf;
         uint64_t t_cap0 = steady_now_us();
         if (!capture_ || !capture_->capture_frame(cf)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(4));
+            next_frame_due = std::chrono::steady_clock::now();
             continue;
         }
         uint64_t t_cap1 = steady_now_us();
@@ -618,9 +624,12 @@ void HostEngine::video_loop() {
             fps_window_start = now;
         }
 
-        auto elapsed = std::chrono::steady_clock::now() - iter_start;
-        if (elapsed < frame_interval) {
-            std::this_thread::sleep_for(frame_interval - elapsed);
+        next_frame_due += frame_interval;
+        auto after_frame = std::chrono::steady_clock::now();
+        if (next_frame_due > after_frame) {
+            std::this_thread::sleep_until(next_frame_due);
+        } else if (after_frame - next_frame_due > frame_interval * 2) {
+            next_frame_due = after_frame;
         }
     }
 }
