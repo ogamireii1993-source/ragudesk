@@ -87,6 +87,10 @@ NSString* safeNSString(const std::string& s) {
     BOOL _panelExpanded;
     BOOL _audioMuted;
     BOOL _privacyOn;
+    id _keyMonitor;
+    BOOL _manualMouseLock;
+    BOOL _autoLockedByHost;
+    BOOL _autoGameLockEnabled;
 
     NDFileManagerWindowController* _fileManager;
     std::mutex _dlDirMu;
@@ -166,6 +170,9 @@ NSString* safeNSString(const std::string& s) {
         _panelExpanded = NO;
         _audioMuted = (opts.stream.audio_enabled == 0);
         _privacyOn = NO;
+        _manualMouseLock = NO;
+        _autoLockedByHost = NO;
+        _autoGameLockEnabled = YES;
         _udpTxSeq = 1;
         _mouseSeq = 1;
         _fileTid = 1;
@@ -176,8 +183,42 @@ NSString* safeNSString(const std::string& s) {
         _activeDownloadDir = novadesk::default_downloads_dir();
         win.delegate = self;
         [self buildUI];
+        [self installKeyMonitor];
     }
     return self;
+}
+
+- (void)installKeyMonitor {
+    if (_keyMonitor) return;
+    __weak NDStreamWindowController* weakSelf = self;
+    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
+        (NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged)
+        handler:^NSEvent*(NSEvent* ev) {
+            NDStreamWindowController* s = weakSelf;
+            if (!s || !s->_running || !s.window || ev.window != s.window ||
+                !s.window.isKeyWindow || !s->_metalView) {
+                return ev;
+            }
+            id fr = s.window.firstResponder;
+            BOOL editingText = ([fr isKindOfClass:[NSText class]] ||
+                                [fr isKindOfClass:[NSTextView class]]);
+            if (editingText && !s->_metalView.relativeMouseMode) {
+                return ev;
+            }
+            switch (ev.type) {
+                case NSEventTypeKeyDown:
+                    [s->_metalView handleKeyDownEvent:ev];
+                    return nil;
+                case NSEventTypeKeyUp:
+                    [s->_metalView handleKeyUpEvent:ev];
+                    return nil;
+                case NSEventTypeFlagsChanged:
+                    [s->_metalView handleFlagsChangedEvent:ev];
+                    return nil;
+                default:
+                    return ev;
+            }
+        }];
 }
 
 - (void)buildUI {
@@ -909,9 +950,27 @@ NSString* safeNSString(const std::string& s) {
                     std::vector<uint8_t> rgba(bytes);
                     if (bytes > 0) r.read_bytes(rgba.data(), bytes);
                     if (r.ok()) {
+                        BOOL wantAutoLock = (!vis && hx == 1);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             [self->_metalView updateRemoteCursorRGBA:rgba.data()
                                                                width:w height:h hotX:hx hotY:hy visible:vis];
+                            if (wantAutoLock) {
+                                if (self->_autoGameLockEnabled && !self->_manualMouseLock &&
+                                    !self->_panelExpanded && self.window.isKeyWindow &&
+                                    !self->_metalView.relativeMouseMode) {
+                                    self->_autoLockedByHost = YES;
+                                    self->_metalView.relativeMouseMode = YES;
+                                    self->_btnLock.title = @"Unlock";
+                                    [self updateHudTimer];
+                                }
+                            } else if (vis && self->_autoLockedByHost) {
+                                self->_autoLockedByHost = NO;
+                                if (!self->_manualMouseLock && self->_metalView.relativeMouseMode) {
+                                    self->_metalView.relativeMouseMode = NO;
+                                    self->_btnLock.title = @"Mouse Lock";
+                                    [self updateHudTimer];
+                                }
+                            }
                         });
                     }
                     break;
@@ -1135,11 +1194,15 @@ NSString* safeNSString(const std::string& s) {
 }
 
 - (void)updateHudTimer {
+    BOOL locked = _metalView ? _metalView.relativeMouseMode : NO;
     std::lock_guard<std::mutex> lk(_statsMu);
     NSString* resTag = (_streamWidth > 0 && _streamHeight > 0)
         ? [NSString stringWithFormat:@"  ·  %u×%u", _streamWidth, _streamHeight]
         : @"";
-    NSString* lockTag = _metalView.relativeMouseMode ? @"  ·  GAME LOCK" : @"";
+    NSString* lockTag = locked ? @"  ·  GAME LOCK (Ctrl+Opt+G)" : @"";
+    if (_orbDot) {
+        _orbDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+    }
     _orbButton.title = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@%@  %@",
                         _clientFps, _rttUs / 1000.0, resTag, lockTag, _panelExpanded ? @"▴" : @"▾"];
     _tileFpsVal.stringValue = [NSString stringWithFormat:@"%u", _clientFps];
@@ -1461,6 +1524,11 @@ NSString* safeNSString(const std::string& s) {
     if (nextLock) {
         _panelExpanded = NO;
         _controlPanel.hidden = YES;
+        _manualMouseLock = YES;
+        _autoLockedByHost = NO;
+    } else {
+        _manualMouseLock = NO;
+        _autoLockedByHost = NO;
     }
     _metalView.relativeMouseMode = nextLock;
     _btnLock.title = nextLock ? @"Unlock" : @"Mouse Lock";
@@ -1522,6 +1590,8 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
+    _manualMouseLock = NO;
+    _autoLockedByHost = NO;
     if (_metalView.relativeMouseMode) {
         _metalView.relativeMouseMode = NO;
         _btnLock.title = @"Mouse Lock";
@@ -1533,6 +1603,10 @@ NSString* safeNSString(const std::string& s) {
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     _closed = true;
+    if (_keyMonitor) {
+        [NSEvent removeMonitor:_keyMonitor];
+        _keyMonitor = nil;
+    }
     [_hudTimer invalidate];
     _hudTimer = nil;
     [_clipTimer invalidate];

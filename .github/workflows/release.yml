@@ -49,7 +49,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel pkgconf git gtk4 sdl3 ffmpeg libpulse \
-            libx11 libxext libxtst libxfixes libxrandr libpipewire wayland
+            libx11 libxext libxtst libxfixes libxrandr libpipewire wayland libxkbcommon
 
       - uses: actions/checkout@v4
 

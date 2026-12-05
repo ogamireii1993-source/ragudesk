@@ -29,6 +29,10 @@
                           hotY:(uint16_t)hotY
                        visible:(BOOL)visible;
 
+- (void)handleKeyDownEvent:(NSEvent*)event;
+- (void)handleKeyUpEvent:(NSEvent*)event;
+- (void)handleFlagsChangedEvent:(NSEvent*)event;
+
 - (void)releaseAllPressedKeys;
 - (void)shutdown;
 

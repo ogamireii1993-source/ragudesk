@@ -5,15 +5,18 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <wayland-client.h>
+#include <xkbcommon/xkbcommon.h>
 
 namespace novadesk {
 
@@ -26,7 +29,7 @@ uint32_t monotonic_ms() {
 }
 
 // Inline wl_interface definitions for wlr-virtual-pointer-unstable-v1 (v2)
-// so no external wayland-scanner protocol headers are required.
+// and zwp_virtual_keyboard_v1 (v1) so no external wayland-scanner headers are needed.
 const wl_interface* kWlrVpNullTypes[5] = {
     nullptr, nullptr, nullptr, nullptr, nullptr
 };
@@ -68,17 +71,55 @@ const wl_interface kWlrVpMgrInterface = {
     0, nullptr
 };
 
+const wl_message kZwpVkRequests[4] = {
+    {"keymap", "uhu", kWlrVpNullTypes},
+    {"key", "uuu", kWlrVpNullTypes},
+    {"modifiers", "uuuu", kWlrVpNullTypes},
+    {"destroy", "", kWlrVpNullTypes},
+};
+
+const wl_interface kZwpVkInterface = {
+    "zwp_virtual_keyboard_v1", 1,
+    4, kZwpVkRequests,
+    0, nullptr
+};
+
+const wl_interface* kCreateVkTypes[2] = {
+    &wl_seat_interface, &kZwpVkInterface
+};
+
+const wl_message kZwpVkMgrRequests[1] = {
+    {"create_virtual_keyboard", "on", kCreateVkTypes},
+};
+
+const wl_interface kZwpVkMgrInterface = {
+    "zwp_virtual_keyboard_manager_v1", 1,
+    1, kZwpVkMgrRequests,
+    0, nullptr
+};
+
 struct WlrRegDiscover {
-    uint32_t name = 0;
-    uint32_t version = 0;
+    uint32_t seat_name = 0;
+    uint32_t seat_ver = 0;
+    uint32_t vp_name = 0;
+    uint32_t vp_ver = 0;
+    uint32_t vk_name = 0;
+    uint32_t vk_ver = 0;
 };
 
 void on_wlr_reg_global(void* data, wl_registry*, uint32_t name,
                        const char* interface, uint32_t version) {
     auto* d = static_cast<WlrRegDiscover*>(data);
-    if (interface && std::strcmp(interface, kWlrVpMgrInterface.name) == 0) {
-        d->name = name;
-        d->version = std::min<uint32_t>(version, 2u);
+    if (!interface) return;
+    if (std::strcmp(interface, wl_seat_interface.name) == 0 && d->seat_name == 0) {
+        d->seat_name = name;
+        d->seat_ver = std::min<uint32_t>(version, 1u);
+    } else if (std::strcmp(interface, kWlrVpMgrInterface.name) == 0) {
+        d->vp_name = name;
+        d->vp_ver = std::min<uint32_t>(version, 2u);
+    } else if (std::strcmp(interface, kZwpVkMgrInterface.name) == 0) {
+        d->vk_name = name;
+        d->vk_ver = std::min<uint32_t>(version, 1u);
     }
 }
 
@@ -140,7 +181,7 @@ WaylandInputInjector::WaylandInputInjector(std::shared_ptr<WaylandPortalSession>
 WaylandInputInjector::~WaylandInputInjector() {
     release_all();
     std::lock_guard<std::mutex> lk(mu_);
-    close_wlr_pointer_locked();
+    close_wlr_locked();
     close_uinput_locked();
 }
 
@@ -162,7 +203,28 @@ void WaylandInputInjector::emit_event(int fd, uint16_t type, uint16_t code, int3
     (void)unused;
 }
 
-void WaylandInputInjector::close_wlr_pointer_locked() {
+void WaylandInputInjector::close_wlr_locked() {
+    if (wlr_vk_) {
+        wl_proxy_marshal_flags(wlr_vk_, 3 /* destroy */, nullptr,
+                               wl_proxy_get_version(wlr_vk_), WL_MARSHAL_FLAG_DESTROY);
+        wlr_vk_ = nullptr;
+    }
+    if (wlr_vk_mgr_) {
+        wl_proxy_destroy(wlr_vk_mgr_);
+        wlr_vk_mgr_ = nullptr;
+    }
+    if (xkb_state_) {
+        xkb_state_unref(xkb_state_);
+        xkb_state_ = nullptr;
+    }
+    if (xkb_keymap_) {
+        xkb_keymap_unref(xkb_keymap_);
+        xkb_keymap_ = nullptr;
+    }
+    if (xkb_ctx_) {
+        xkb_context_unref(xkb_ctx_);
+        xkb_ctx_ = nullptr;
+    }
     if (wlr_vp_) {
         wl_proxy_marshal_flags(wlr_vp_, 8 /* destroy */, nullptr,
                                wl_proxy_get_version(wlr_vp_), WL_MARSHAL_FLAG_DESTROY);
@@ -173,6 +235,10 @@ void WaylandInputInjector::close_wlr_pointer_locked() {
                                wl_proxy_get_version(wlr_vp_mgr_), WL_MARSHAL_FLAG_DESTROY);
         wlr_vp_mgr_ = nullptr;
     }
+    if (wlr_seat_) {
+        wl_seat_destroy(wlr_seat_);
+        wlr_seat_ = nullptr;
+    }
     if (wlr_reg_) {
         wl_registry_destroy(wlr_reg_);
         wlr_reg_ = nullptr;
@@ -181,20 +247,23 @@ void WaylandInputInjector::close_wlr_pointer_locked() {
         wl_display_disconnect(wlr_dpy_);
         wlr_dpy_ = nullptr;
     }
+    wlr_seat_name_ = 0;
+    wlr_seat_ver_ = 0;
     wlr_vp_mgr_name_ = 0;
     wlr_vp_mgr_ver_ = 0;
+    wlr_vk_mgr_name_ = 0;
+    wlr_vk_mgr_ver_ = 0;
 }
 
-bool WaylandInputInjector::ensure_wlr_pointer_locked() {
-    if (wlr_vp_ && wlr_dpy_) {
+bool WaylandInputInjector::ensure_wlr_connection_locked() {
+    if (wlr_dpy_) {
         if (wl_display_get_error(wlr_dpy_) == 0) {
             return true;
         }
-        close_wlr_pointer_locked();
+        close_wlr_locked();
         wlr_vp_checked_ = false;
+        wlr_vk_checked_ = false;
     }
-    if (wlr_vp_checked_) return false;
-    wlr_vp_checked_ = true;
 
     wlr_dpy_ = wl_display_connect(nullptr);
     if (!wlr_dpy_) {
@@ -203,36 +272,139 @@ bool WaylandInputInjector::ensure_wlr_pointer_locked() {
 
     wlr_reg_ = wl_display_get_registry(wlr_dpy_);
     if (!wlr_reg_) {
-        close_wlr_pointer_locked();
+        close_wlr_locked();
         return false;
     }
 
     WlrRegDiscover disc{};
     wl_registry_add_listener(wlr_reg_, &kWlrRegListener, &disc);
-    if (wl_display_roundtrip(wlr_dpy_) < 0 || disc.name == 0 || disc.version == 0) {
-        close_wlr_pointer_locked();
+    if (wl_display_roundtrip(wlr_dpy_) < 0 || wl_display_get_error(wlr_dpy_) != 0) {
+        close_wlr_locked();
         return false;
     }
 
-    wlr_vp_mgr_name_ = disc.name;
-    wlr_vp_mgr_ver_ = disc.version;
+    wlr_seat_name_ = disc.seat_name;
+    wlr_seat_ver_ = disc.seat_ver;
+    wlr_vp_mgr_name_ = disc.vp_name;
+    wlr_vp_mgr_ver_ = disc.vp_ver;
+    wlr_vk_mgr_name_ = disc.vk_name;
+    wlr_vk_mgr_ver_ = disc.vk_ver;
+
+    if (wlr_seat_name_ != 0 && wlr_seat_ver_ != 0) {
+        wlr_seat_ = static_cast<wl_seat*>(
+            wl_registry_bind(wlr_reg_, wlr_seat_name_, &wl_seat_interface, wlr_seat_ver_));
+    }
+    return true;
+}
+
+bool WaylandInputInjector::ensure_wlr_pointer_locked() {
+    if (wlr_vp_ && ensure_wlr_connection_locked()) {
+        return true;
+    }
+    if (wlr_vp_checked_) return false;
+    wlr_vp_checked_ = true;
+
+    if (!ensure_wlr_connection_locked() || wlr_vp_mgr_name_ == 0 || wlr_vp_mgr_ver_ == 0) {
+        return false;
+    }
+
     wlr_vp_mgr_ = static_cast<wl_proxy*>(
-        wl_registry_bind(wlr_reg_, disc.name, &kWlrVpMgrInterface, disc.version));
+        wl_registry_bind(wlr_reg_, wlr_vp_mgr_name_, &kWlrVpMgrInterface, wlr_vp_mgr_ver_));
     if (!wlr_vp_mgr_) {
-        close_wlr_pointer_locked();
         return false;
     }
 
     wlr_vp_ = wl_proxy_marshal_flags(
         wlr_vp_mgr_, 0 /* create_virtual_pointer */,
-        &kWlrVpInterface, wlr_vp_mgr_ver_, 0, nullptr, nullptr);
+        &kWlrVpInterface, wlr_vp_mgr_ver_, 0, wlr_seat_, nullptr);
     if (!wlr_vp_ || wl_display_roundtrip(wlr_dpy_) < 0 || wl_display_get_error(wlr_dpy_) != 0) {
-        close_wlr_pointer_locked();
+        if (wlr_vp_) {
+            wl_proxy_destroy(wlr_vp_);
+            wlr_vp_ = nullptr;
+        }
         return false;
     }
 
     std::cout << "[WaylandInput] Using native wlroots zwlr_virtual_pointer_v1 "
                  "(zero js0, sub-pixel gaming pointer)"
+              << std::endl;
+    return true;
+}
+
+bool WaylandInputInjector::ensure_wlr_keyboard_locked() {
+    if (wlr_vk_ && xkb_state_ && ensure_wlr_connection_locked()) {
+        return true;
+    }
+    if (wlr_vk_checked_) return false;
+    wlr_vk_checked_ = true;
+
+    if (!ensure_wlr_connection_locked() || !wlr_seat_ ||
+        wlr_vk_mgr_name_ == 0 || wlr_vk_mgr_ver_ == 0) {
+        return false;
+    }
+
+    wlr_vk_mgr_ = static_cast<wl_proxy*>(
+        wl_registry_bind(wlr_reg_, wlr_vk_mgr_name_, &kZwpVkMgrInterface, wlr_vk_mgr_ver_));
+    if (!wlr_vk_mgr_) {
+        return false;
+    }
+
+    wlr_vk_ = wl_proxy_marshal_flags(
+        wlr_vk_mgr_, 0 /* create_virtual_keyboard */,
+        &kZwpVkInterface, wlr_vk_mgr_ver_, 0, wlr_seat_, nullptr);
+    if (!wlr_vk_) {
+        return false;
+    }
+
+    xkb_ctx_ = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+    if (xkb_ctx_) {
+        xkb_keymap_ = xkb_keymap_new_from_names(xkb_ctx_, nullptr, XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
+    if (xkb_keymap_) {
+        xkb_state_ = xkb_state_new(xkb_keymap_);
+    }
+    char* km_str = xkb_keymap_
+        ? xkb_keymap_get_as_string(xkb_keymap_, XKB_KEYMAP_FORMAT_TEXT_V1)
+        : nullptr;
+    if (!xkb_state_ || !km_str) {
+        if (km_str) std::free(km_str);
+        if (wlr_vk_) { wl_proxy_destroy(wlr_vk_); wlr_vk_ = nullptr; }
+        return false;
+    }
+
+    size_t km_size = std::strlen(km_str) + 1;
+    int fd = ::memfd_create("ragudesk-xkb", MFD_CLOEXEC);
+    bool wrote_ok = false;
+    if (fd >= 0) {
+        size_t off = 0;
+        while (off < km_size) {
+            ssize_t w = ::write(fd, km_str + off, km_size - off);
+            if (w <= 0) break;
+            off += static_cast<size_t>(w);
+        }
+        wrote_ok = (off == km_size) && (::lseek(fd, 0, SEEK_SET) == 0);
+    }
+    std::free(km_str);
+
+    if (!wrote_ok) {
+        if (fd >= 0) ::close(fd);
+        if (wlr_vk_) { wl_proxy_destroy(wlr_vk_); wlr_vk_ = nullptr; }
+        return false;
+    }
+
+    wl_proxy_marshal_flags(
+        wlr_vk_, 0 /* keymap */, nullptr, wlr_vk_mgr_ver_, 0,
+        1u /* WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 */, fd, static_cast<uint32_t>(km_size));
+    bool ok = (wl_display_roundtrip(wlr_dpy_) >= 0 && wl_display_get_error(wlr_dpy_) == 0);
+    ::close(fd);
+
+    if (!ok) {
+        if (wlr_vk_) { wl_proxy_destroy(wlr_vk_); wlr_vk_ = nullptr; }
+        return false;
+    }
+
+    std::cout << "[WaylandInput] Using native wlroots zwp_virtual_keyboard_v1 "
+                 "(compositor-native XKB keyboard)"
               << std::endl;
     return true;
 }
@@ -292,7 +464,6 @@ bool WaylandInputInjector::ensure_uinput_kbd_locked() {
     }
 
     uinput_kbd_fd_ = kbd_fd;
-    // Brief pause so udev/libinput register the new keyboard before the first keystroke
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     return true;
 }
@@ -500,7 +671,6 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
         return;
     }
 
-    // Uinput fallback: move abs pointer only when norm_x >= 0, emit clicks on pure mouse device!
     if (norm_x >= 0.0f && norm_y >= 0.0f && ensure_uinput_abs_locked()) {
         int32_t ax = static_cast<int32_t>(std::lround(std::clamp(norm_x, 0.0f, 1.0f) * 65535.0f));
         int32_t ay = static_cast<int32_t>(std::lround(std::clamp(norm_y, 0.0f, 1.0f) * 65535.0f));
@@ -520,7 +690,6 @@ void WaylandInputInjector::inject_mouse_wheel(float dx, float dy) {
 
     std::lock_guard<std::mutex> lk(mu_);
     if (use_portal) {
-        // Portal Vertical Axis: + is scroll DOWN, - is scroll UP
         int32_t vsteps = wayland_portal_wheel_steps(wheel_accum_y_, dy, true);
         int32_t hsteps = wayland_portal_wheel_steps(wheel_accum_x_, dx, false);
         if (vsteps != 0) portal_->notify_pointer_axis_discrete(0u, vsteps);
@@ -529,7 +698,6 @@ void WaylandInputInjector::inject_mouse_wheel(float dx, float dy) {
     }
 
     if (ensure_wlr_pointer_locked()) {
-        // Wayland wl_pointer vertical axis: + is scroll DOWN, - is scroll UP
         int32_t vsteps = wayland_portal_wheel_steps(wheel_accum_y_, dy, true);
         int32_t hsteps = wayland_portal_wheel_steps(wheel_accum_x_, dx, false);
         if (vsteps != 0 || hsteps != 0) {
@@ -578,6 +746,26 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+    if (ensure_wlr_keyboard_locked()) {
+        uint32_t t = monotonic_ms();
+        wl_proxy_marshal_flags(
+            wlr_vk_, 1 /* key */, nullptr, wlr_vk_mgr_ver_, 0,
+            t, static_cast<uint32_t>(evdev), down ? 1u : 0u);
+        xkb_state_update_key(xkb_state_, static_cast<xkb_keycode_t>(evdev + 8),
+                             down ? XKB_KEY_DOWN : XKB_KEY_UP);
+        uint32_t depressed = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_DEPRESSED);
+        uint32_t latched = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_LATCHED);
+        uint32_t locked = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_LOCKED);
+        uint32_t group = xkb_state_serialize_layout(xkb_state_, XKB_STATE_LAYOUT_EFFECTIVE);
+        wl_proxy_marshal_flags(
+            wlr_vk_, 2 /* modifiers */, nullptr, wlr_vk_mgr_ver_, 0,
+            depressed, latched, locked, group);
+        wl_display_flush(wlr_dpy_);
+        if (down) pressed_keys_.insert(evdev);
+        else pressed_keys_.erase(evdev);
+        return;
+    }
+
     if (!ensure_uinput_kbd_locked()) return;
     emit_event(uinput_kbd_fd_, EV_MSC, MSC_SCAN, static_cast<int32_t>(evdev));
     emit_event(uinput_kbd_fd_, EV_KEY, evdev, down ? 1 : 0);
@@ -601,7 +789,23 @@ void WaylandInputInjector::release_all() {
         for (int32_t k : keys) portal_->notify_keyboard_keycode(k, 0u);
     } else {
         std::lock_guard<std::mutex> lk(mu_);
-        if (uinput_kbd_fd_ >= 0 && !keys.empty()) {
+        if (wlr_vk_ && wlr_dpy_ && xkb_state_ && !keys.empty()) {
+            uint32_t t = monotonic_ms();
+            for (int32_t k : keys) {
+                wl_proxy_marshal_flags(
+                    wlr_vk_, 1 /* key */, nullptr, wlr_vk_mgr_ver_, 0,
+                    t, static_cast<uint32_t>(k), 0u);
+                xkb_state_update_key(xkb_state_, static_cast<xkb_keycode_t>(k + 8), XKB_KEY_UP);
+            }
+            uint32_t depressed = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_DEPRESSED);
+            uint32_t latched = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_LATCHED);
+            uint32_t locked = xkb_state_serialize_mods(xkb_state_, XKB_STATE_MODS_LOCKED);
+            uint32_t group = xkb_state_serialize_layout(xkb_state_, XKB_STATE_LAYOUT_EFFECTIVE);
+            wl_proxy_marshal_flags(
+                wlr_vk_, 2 /* modifiers */, nullptr, wlr_vk_mgr_ver_, 0,
+                depressed, latched, locked, group);
+            wl_display_flush(wlr_dpy_);
+        } else if (uinput_kbd_fd_ >= 0 && !keys.empty()) {
             for (int32_t k : keys) {
                 emit_event(uinput_kbd_fd_, EV_MSC, MSC_SCAN, k);
                 emit_event(uinput_kbd_fd_, EV_KEY, static_cast<uint16_t>(k), 0);

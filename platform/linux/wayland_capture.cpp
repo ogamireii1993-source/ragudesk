@@ -1,4 +1,5 @@
 #include "wayland_capture.hpp"
+#include "x11_capture.hpp"
 
 extern "C" {
 #include <pipewire/pipewire.h>
@@ -8,6 +9,8 @@ extern "C" {
 #include <spa/param/video/raw-utils.h>
 #include <spa/pod/builder.h>
 #include <wayland-client.h>
+#include <X11/Xlib.h>
+#include <X11/extensions/Xfixes.h>
 }
 
 #include <algorithm>
@@ -385,6 +388,10 @@ WaylandScreenCapture::WaylandScreenCapture(std::shared_ptr<WaylandPortalSession>
 WaylandScreenCapture::~WaylandScreenCapture() {
     restore_resolution_internal(false);
     stop_pipewire();
+    if (xwayland_dpy_) {
+        XCloseDisplay(static_cast<Display*>(xwayland_dpy_));
+        xwayland_dpy_ = nullptr;
+    }
     if (portal_) portal_->close();
 }
 
@@ -920,6 +927,66 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
             out_cursor.rgba.clear();
             return true;
         }
+        return false;
+    }
+
+    // With cursor_mode = HIDDEN on wlroots/labwc, probe XWayland XFixes + active focus
+    // to detect when a Proton/Steam/X11 game hides or unlocks the mouse cursor.
+    std::lock_guard<std::mutex> lk(state_mu_);
+    if (!xwayland_checked_) {
+        xwayland_checked_ = true;
+        const char* disp = std::getenv("DISPLAY");
+        if (disp && *disp) {
+            ensure_x11_threads();
+            Display* xd = XOpenDisplay(disp);
+            if (xd) {
+                int ev = 0, err = 0;
+                if (XFixesQueryExtension(xd, &ev, &err)) {
+                    xwayland_dpy_ = xd;
+                    xwayland_xfixes_ok_ = true;
+                } else {
+                    XCloseDisplay(xd);
+                }
+            }
+        }
+    }
+    if (!xwayland_dpy_ || !xwayland_xfixes_ok_) {
+        return false;
+    }
+
+    Display* xd = static_cast<Display*>(xwayland_dpy_);
+    Window focus_win = None;
+    int revert_to = 0;
+    XGetInputFocus(xd, &focus_win, &revert_to);
+    bool xwayland_focused = (focus_win != None && focus_win != PointerRoot);
+
+    XFixesCursorImage* ci = XFixesGetCursorImage(xd);
+    bool has_visible_pixel = false;
+    if (ci && ci->pixels && ci->width > 0 && ci->height > 0) {
+        size_t count = static_cast<size_t>(ci->width) * ci->height;
+        for (size_t i = 0; i < count; ++i) {
+            if (((static_cast<uint32_t>(ci->pixels[i]) >> 24) & 0xFFu) != 0u) {
+                has_visible_pixel = true;
+                break;
+            }
+        }
+    }
+    bool game_cursor_hidden = xwayland_focused &&
+                              (!ci || ci->width == 0 || ci->height == 0 || !has_visible_pixel);
+    if (ci) XFree(ci);
+
+    if (game_cursor_hidden != last_game_cursor_hidden_) {
+        last_game_cursor_hidden_ = game_cursor_hidden;
+        ++last_serial;
+        if (last_serial == 0) ++last_serial;
+        out_cursor.serial = last_serial;
+        out_cursor.width = 0;
+        out_cursor.height = 0;
+        out_cursor.hot_x = game_cursor_hidden ? 1 : 0; // hot_x=1 distinguishes game lock from embed-cursor
+        out_cursor.hot_y = 0;
+        out_cursor.visible = !game_cursor_hidden;
+        out_cursor.rgba.clear();
+        return true;
     }
     return false;
 }

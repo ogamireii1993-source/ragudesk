@@ -68,6 +68,11 @@ private:
     bool paused_ = false;
     bool cursor_hidden_sent_ = false;
 
+    void* xwayland_dpy_ = nullptr;
+    bool xwayland_checked_ = false;
+    bool xwayland_xfixes_ok_ = false;
+    bool last_game_cursor_hidden_ = false;
+
     pw_thread_loop* pw_loop_ = nullptr;
     pw_context* pw_ctx_ = nullptr;
     pw_core* pw_core_ = nullptr;

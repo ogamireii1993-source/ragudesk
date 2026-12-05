@@ -252,6 +252,8 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
         [_invisibleCursor set];
     } else if (_remoteCursor) {
         [_remoteCursor set];
+    } else {
+        [[NSCursor arrowCursor] set];
     }
 }
 
@@ -423,7 +425,7 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
         NSPoint winPt = [self.window mouseLocationOutsideOfEventStream];
         overOverlay = [self isPointOverOverlaySubview:winPt];
     }
-    if (!visible || !rgba || width == 0 || height == 0) {
+    if (!visible) {
         _cursorHidden = YES;
         if (!_relativeMouseMode) {
             if (overOverlay) {
@@ -431,6 +433,14 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
             } else if (_invisibleCursor) {
                 [_invisibleCursor set];
             }
+        }
+        return;
+    }
+    if (!rgba || width == 0 || height == 0) {
+        _cursorHidden = NO;
+        _remoteCursor = nil;
+        if (!_relativeMouseMode) {
+            [[NSCursor arrowCursor] set];
         }
         return;
     }
@@ -572,22 +582,27 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     uint16_t hid = novadesk::macos_vk_to_hid(event.keyCode);
 
     if (ctrlOpt && hid == novadesk::ND_KEY_F) {
+        [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"fullscreen");
         return YES;
     }
-    if (ctrlOpt && hid == novadesk::ND_KEY_G) {
+    if (ctrlOpt && (hid == novadesk::ND_KEY_G || (_relativeMouseMode && hid == novadesk::ND_KEY_ESCAPE))) {
+        [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"mouselock");
         return YES;
     }
     if (ctrlOpt && hid == novadesk::ND_KEY_H) {
+        [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"hud");
         return YES;
     }
     if (ctrlOpt && hid == novadesk::ND_KEY_M) {
+        [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"mute");
         return YES;
     }
     if (ctrlOpt && hid == novadesk::ND_KEY_Q) {
+        [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"quit");
         return YES;
     }
@@ -601,13 +616,13 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
         if (fr != self) {
             [self.window makeFirstResponder:self];
         }
-        [self keyDown:event];
+        [self handleKeyDownEvent:event];
         return YES;
     }
     return [super performKeyEquivalent:event];
 }
 
-- (void)keyDown:(NSEvent*)event {
+- (void)handleKeyDownEvent:(NSEvent*)event {
     if ([self handleLocalHotkeys:event]) return;
     if (event.isARepeat) return;
     uint16_t hid = [self remapHidIfCmd:novadesk::macos_vk_to_hid(event.keyCode)];
@@ -619,7 +634,7 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     }
 }
 
-- (void)keyUp:(NSEvent*)event {
+- (void)handleKeyUpEvent:(NSEvent*)event {
     uint16_t hid = [self remapHidIfCmd:novadesk::macos_vk_to_hid(event.keyCode)];
     if (hid != novadesk::ND_KEY_UNKNOWN) {
         _pressedKeys.erase(hid);
@@ -629,7 +644,7 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     }
 }
 
-- (void)flagsChanged:(NSEvent*)event {
+- (void)handleFlagsChangedEvent:(NSEvent*)event {
     uint16_t vk = event.keyCode;
     uint16_t hid = [self remapHidIfCmd:novadesk::macos_vk_to_hid(vk)];
     if (hid == novadesk::ND_KEY_UNKNOWN) return;
@@ -656,6 +671,18 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     if (_onKeyEvent) {
         _onKeyEvent(hid, down, [self mapEventModifiers:f]);
     }
+}
+
+- (void)keyDown:(NSEvent*)event {
+    [self handleKeyDownEvent:event];
+}
+
+- (void)keyUp:(NSEvent*)event {
+    [self handleKeyUpEvent:event];
+}
+
+- (void)flagsChanged:(NSEvent*)event {
+    [self handleFlagsChangedEvent:event];
 }
 
 - (void)releaseAllPressedKeys {

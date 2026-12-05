@@ -456,15 +456,16 @@ bool X11ScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_seri
     out_cursor.height = static_cast<uint16_t>(std::min<unsigned short>(ci->height, 256));
     out_cursor.hot_x = ci->xhot;
     out_cursor.hot_y = ci->yhot;
-    out_cursor.visible = (ci->width > 0 && ci->height > 0);
     out_cursor.rgba.resize(static_cast<size_t>(out_cursor.width) * out_cursor.height * 4);
 
     // XFixesCursorImage pixels are unsigned long (64-bit on x86_64) in ARGB (0xAARRGGBB).
     // Un-premultiply to straight RGBA8888 for SDL3 / Cocoa.
+    bool has_visible_pixel = false;
     for (uint16_t y = 0; y < out_cursor.height; ++y) {
         for (uint16_t x = 0; x < out_cursor.width; ++x) {
             uint32_t px = static_cast<uint32_t>(ci->pixels[y * ci->width + x]);
             uint8_t a = static_cast<uint8_t>((px >> 24) & 0xFF);
+            if (a > 0) has_visible_pixel = true;
             uint8_t r = static_cast<uint8_t>((px >> 16) & 0xFF);
             uint8_t g = static_cast<uint8_t>((px >> 8) & 0xFF);
             uint8_t b = static_cast<uint8_t>(px & 0xFF);
@@ -479,6 +480,14 @@ bool X11ScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_seri
             out_cursor.rgba[dst + 2] = b;
             out_cursor.rgba[dst + 3] = a;
         }
+    }
+    out_cursor.visible = (ci->width > 0 && ci->height > 0 && has_visible_pixel);
+    if (!out_cursor.visible) {
+        out_cursor.width = 0;
+        out_cursor.height = 0;
+        out_cursor.hot_x = 1; // Signal hidden/locked game cursor for Auto Game Lock
+        out_cursor.hot_y = 0;
+        out_cursor.rgba.clear();
     }
     XFree(ci);
     return true;

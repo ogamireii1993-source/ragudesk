@@ -11,6 +11,10 @@
 struct wl_display;
 struct wl_proxy;
 struct wl_registry;
+struct wl_seat;
+struct xkb_context;
+struct xkb_keymap;
+struct xkb_state;
 
 namespace novadesk {
 
@@ -33,8 +37,10 @@ public:
     void release_all() override;
 
 private:
+    bool ensure_wlr_connection_locked();
     bool ensure_wlr_pointer_locked();
-    void close_wlr_pointer_locked();
+    bool ensure_wlr_keyboard_locked();
+    void close_wlr_locked();
 
     bool ensure_uinput_kbd_locked();
     bool ensure_uinput_mouse_locked();
@@ -58,14 +64,28 @@ private:
     std::unordered_set<int32_t> pressed_keys_;
     std::unordered_set<int32_t> pressed_buttons_;
 
-    // Native wlroots zwlr_virtual_pointer_v1 (compositor-native, sub-pixel, zero js0)
+    // Native wlroots protocols (compositor-native pointer + XKB virtual keyboard)
     struct wl_display* wlr_dpy_ = nullptr;
     struct wl_registry* wlr_reg_ = nullptr;
+    struct wl_seat* wlr_seat_ = nullptr;
+    uint32_t wlr_seat_name_ = 0;
+    uint32_t wlr_seat_ver_ = 0;
+
     struct wl_proxy* wlr_vp_mgr_ = nullptr;
     struct wl_proxy* wlr_vp_ = nullptr;
     bool wlr_vp_checked_ = false;
     uint32_t wlr_vp_mgr_name_ = 0;
     uint32_t wlr_vp_mgr_ver_ = 0;
+
+    struct wl_proxy* wlr_vk_mgr_ = nullptr;
+    struct wl_proxy* wlr_vk_ = nullptr;
+    bool wlr_vk_checked_ = false;
+    uint32_t wlr_vk_mgr_name_ = 0;
+    uint32_t wlr_vk_mgr_ver_ = 0;
+
+    struct xkb_context* xkb_ctx_ = nullptr;
+    struct xkb_keymap* xkb_keymap_ = nullptr;
+    struct xkb_state* xkb_state_ = nullptr;
 
     // Cleanly separated fallback /dev/uinput devices
     int uinput_kbd_fd_ = -1;
