@@ -48,6 +48,10 @@
 <br/>
 <sub><b>Live Session HUD &amp; Control Center (macOS → Linux):</b> Floating telemetry pill (<code>60 FPS · 2.3 ms · 1636×1024</code>), live bitrate/FPS/codec controls (<code>H.264 HW</code> / <code>HEVC HW</code>), dedicated <code>Virtual-1-1</code> display selector, audio/privacy toggles, and 1-click file transfer access.</sub>
 <br/><br/>
+<img src="docs/images/game-mode-overwatch.jpg" alt="RaguDesk Game Mode streaming Overwatch at 60 FPS and 2.9 ms from Linux Wayland to macOS" width="92%" />
+<br/>
+<sub><b>Game Mode in Action (<code>60 FPS · 2.9 ms · 1636×1024</code> — Overwatch via Steam Proton on Linux Wayland/PipeWire + VAAPI → macOS Metal):</b> Pre-warmed kernel USB keyboard &amp; mouse passthrough with automatic <code>WM_TAKE_FOCUS</code> handling and raw relative aim lock.</sub>
+<br/><br/>
 <img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 3-Pane UI" width="92%" />
 <br/>
 <sub><b>RaguDesk Host on Linux (GTK4 — 3-pane layout):</b> Coral-Obsidian sidebar navigation, individual PIN keycaps, live telemetry with sparklines (exact CVT-RBv2 virtual resolution, FPS, encode latency, bitrate), integrated <i>File Transfers</i> drawer, and clean minimize-to-background.</sub>
@@ -56,6 +60,7 @@
 ### Key Features
 
 - **Real 60–120 FPS with ultra-low latency**: Direct **Metal** rendering from `CVPixelBuffer` NV12 (BT.709 GPU shader, **zero CPU copies**) on macOS and hardware **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** or native **Wayland (PipeWire + xdg-desktop-portal)** on Linux.
+- **Low-Latency Game Mode (`Ctrl+Opt+G` / `Ctrl+Alt+G`)**: Pre-warmed kernel USB keyboard &amp; relative gaming mouse passthrough, zero phantom `/dev/input/js0`, XWayland Wine/Proton `WM_TAKE_FOCUS` support, and Auto Game Lock when games hide the cursor.
 - **Native Wayland & X11 Auto-Detection**:
   - Automatically detects Wayland (`XDG_SESSION_TYPE=wayland` / `WAYLAND_DISPLAY`, or force via `--backend auto|x11|wayland` / `RAGUDESK_BACKEND`).
   - Uses `xdg-desktop-portal` (**RemoteDesktop + ScreenCast**) with **PipeWire** low-latency frame capture (`BGRx`/`BGRA`/`RGBx`/`RGBA` + DMA-BUF) and persistent `restore_token` on **GNOME** and **KDE Plasma**, plus automatic `/dev/uinput` + `wl-clipboard` fallback on **Hyprland, Sway, and wlroots**.
@@ -77,7 +82,7 @@
 <img src="docs/images/architecture.png" alt="RaguDesk Zero-Copy Pipeline Architecture" width="100%" />
 
 ```text
-v1.2/
+ragudesk/
 ├── core/                    # Portable C++20 engine (zero external dependencies)
 │   ├── crypto.*             # X25519, ChaCha20-Poly1305, SHA-256, HMAC-SHA256
 │   ├── session.*            # Handshake, encrypted TCP channel, file transfers + SHA-256
@@ -86,6 +91,9 @@ v1.2/
 │   ├── trust_store.*        # Persistent PIN + trusted device tokens (with legacy migration)
 │   ├── discovery.*          # LAN auto-discovery UDP beacon (port 47988)
 │   └── host_engine.*        # Capture->Encode->UDP loop, remote input & file events
+├── docs/
+│   ├── images/              # Architecture diagrams, banners & UI/Game Mode screenshots
+│   └── posts/               # Release notes & launch announcements (EN / ES)
 ├── platform/
 │   ├── linux/               # X11 MIT-SHM, Wayland PipeWire/Portal + uinput, VAAPI, GTK4, SDL3
 │   └── macos/               # Metal NV12 shader, VideoToolbox, AudioToolbox, Cocoa 3-pane UI
@@ -154,7 +162,7 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 | Action | Linux (SDL3) | macOS (Metal) |
 |---|---|---|
 | Toggle Fullscreen | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` |
-| Mouse Lock (FPS / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` |
+| Game Mode (FPS / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` (`Ctrl+Opt+Esc` to unlock) |
 | Toggle HUD Pill | `Ctrl+Alt+H` | `Ctrl+Opt+H` |
 | Mute / Unmute Audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` |
 | Switch Remote Monitor | `Ctrl+Alt+D` | HUD Display picker |
@@ -172,6 +180,8 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 - **Fixed X11 virtual monitor 8 px `cvt` rounding & `picom` viewport desync**: Pure C++20 VESA **CVT-RBv2** exact even-pixel modelines plus `SIGUSR1` compositor resync.
 - **Fixed keyboard focus inside Steam Proton/Wine games on Wayland (`labwc` / `wlroots`)**: Detected XWayland Wine/Proton windows advertising `WM_TAKE_FOCUS` with `WM_HINTS.input=False` (such as Overwatch) and promoted `WM_HINTS.input=True` (plus safe click-focus fallback), letting the compositor route keyboard events directly without altering Wine prefixes.
 - **Fixed incremental header ABI skew**: Added `-MMD -MP` dependency tracking to [Makefile](Makefile).
+
+📖 [Full v1.2.1 Release Notes (EN)](docs/posts/v1.2.1-launch-en.md) · [Notas de lanzamiento v1.2.1 (ES)](docs/posts/v1.2.1-launch-es.md)
 
 ---
 

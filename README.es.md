@@ -48,6 +48,10 @@
 <br/>
 <sub><b>HUD y Centro de Control en sesión activa (macOS → Linux):</b> Píldora flotante de telemetría (<code>60 FPS · 2.3 ms · 1636×1024</code>), cambio en vivo de bitrate/FPS/códec (<code>H.264 HW</code> / <code>HEVC HW</code>), selector de monitor virtual <code>Virtual-1-1</code>, audio/privacidad y acceso directo a transferencia de archivos.</sub>
 <br/><br/>
+<img src="docs/images/game-mode-overwatch.jpg" alt="RaguDesk Modo Juego transmitiendo Overwatch a 60 FPS y 2.9 ms desde Linux Wayland a macOS" width="92%" />
+<br/>
+<sub><b>Modo Juego en acción (<code>60 FPS · 2.9 ms · 1636×1024</code> — Overwatch en Steam Proton bajo Linux Wayland/PipeWire + VAAPI → macOS Metal):</b> Passthrough USB por kernel de teclado y ratón con soporte automático de foco <code>WM_TAKE_FOCUS</code> y captura relativa sin aceleración.</sub>
+<br/><br/>
 <img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4" width="92%" />
 <br/>
 <sub><b>RaguDesk Host en Linux (GTK4 — 3 paneles):</b> Barra lateral Coral-Obsidian, tarjeta PIN con keycaps individuales, telemetría en vivo con sparklines (resolución virtual CVT-RBv2 exacta, FPS, latencia de encode y bitrate), panel de <i>File Transfers</i> y cierre limpio a segundo plano.</sub>
@@ -56,6 +60,7 @@
 ### Características clave
 
 - **60–120 FPS reales con baja latencia**: Renderizado **Metal** directo desde `CVPixelBuffer` NV12 (shader BT.709 en GPU, **cero copias CPU**) en macOS y **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** o **Wayland nativo (PipeWire + xdg-desktop-portal)** en Linux.
+- **Modo Juego de baja latencia (`Ctrl+Opt+G` / `Ctrl+Alt+G`)**: Passthrough USB por kernel de teclado y ratón relativo para juegos, cero joysticks fantasma `/dev/input/js0`, soporte automático de foco `WM_TAKE_FOCUS` para Steam Proton/Wine en XWayland y Auto Game Lock cuando el juego oculta el cursor.
 - **Soporte nativo Wayland y autodetección X11 / Wayland**:
   - Detecta automáticamente sesiones Wayland (`XDG_SESSION_TYPE=wayland` / `WAYLAND_DISPLAY`, o selección manual con `--backend auto|x11|wayland` / `RAGUDESK_BACKEND`).
   - Usa `xdg-desktop-portal` (**RemoteDesktop + ScreenCast**) con captura **PipeWire** (`BGRx`/`BGRA`/`RGBx`/`RGBA` + DMA-BUF) y token persistente `restore_token` en **GNOME** y **KDE Plasma**, más fallback automático a `/dev/uinput` y `wl-clipboard` en **Hyprland, Sway y wlroots**.
@@ -77,7 +82,7 @@
 <img src="docs/images/architecture.png" alt="Arquitectura zero-copy de RaguDesk" width="100%" />
 
 ```text
-v1.2/
+ragudesk/
 ├── core/                    # Motor C++20 portable (0 dependencias externas)
 │   ├── crypto.*             # X25519, ChaCha20-Poly1305, SHA-256, HMAC-SHA256
 │   ├── session.*            # Handshake, canal TCP seguro, file manager + SHA-256
@@ -86,6 +91,9 @@ v1.2/
 │   ├── trust_store.*        # PIN persistente + tokens por dispositivo (con migración)
 │   ├── discovery.*          # Beacon auto-descubrimiento LAN (puerto UDP 47988)
 │   └── host_engine.*        # Loop captura->encode->UDP, input remoto y eventos
+├── docs/
+│   ├── images/              # Diagramas de arquitectura, banners y capturas de UI / Modo Juego
+│   └── posts/               # Notas de lanzamiento y publicaciones (ES / EN)
 ├── platform/
 │   ├── linux/               # X11 MIT-SHM, Wayland PipeWire/Portal + uinput, VAAPI, GTK4, SDL3
 │   └── macos/               # Shader Metal NV12, VideoToolbox, AudioToolbox, UI 3 paneles
@@ -154,7 +162,7 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 | Acción | Linux (SDL3) | macOS (Metal) |
 |---|---|---|
 | Pantalla completa | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` |
-| Bloqueo de ratón (juegos / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` |
+| Modo Juego (FPS / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` (`Ctrl+Opt+Esc` para salir) |
 | Mostrar / ocultar HUD | `Ctrl+Alt+H` | `Ctrl+Opt+H` |
 | Silenciar / activar audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` |
 | Cambiar monitor remoto | `Ctrl+Alt+D` | Selector en barra HUD |
@@ -172,6 +180,8 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 - **Corregido redondeo a 8 px de `cvt` y desfase de `picom` en monitor virtual X11**: Generador puro en C++20 de modelines **VESA CVT-RBv2** exactos a nivel de píxel par más resincronización `SIGUSR1`.
 - **Corregido el foco de teclado en juegos Steam Proton/Wine bajo Wayland (`labwc` / `wlroots`)**: Detecta ventanas Wine/Proton en XWayland con `WM_TAKE_FOCUS` y `WM_HINTS.input=False` (como Overwatch) y promueve `WM_HINTS.input=True` (más recuperación segura de foco al hacer clic), permitiendo que el compositor entregue las teclas sin modificar prefijos de Wine.
 - **Corregidas desincronizaciones ABI incrementales al compilar**: Se activó el seguimiento de headers `-MMD -MP` en el [Makefile](Makefile).
+
+📖 [Notas de lanzamiento v1.2.1 (ES)](docs/posts/v1.2.1-launch-es.md) · [Full v1.2.1 Release Notes (EN)](docs/posts/v1.2.1-launch-en.md)
 
 ---
 
