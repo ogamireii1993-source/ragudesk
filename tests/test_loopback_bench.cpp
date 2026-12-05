@@ -4,7 +4,7 @@
 #include "../core/video_transport.hpp"
 #include "../platform/linux/ffmpeg_decoder.hpp"
 #include "../platform/linux/ffmpeg_encoder.hpp"
-#include "../platform/linux/x11_capture.hpp"
+#include "../platform/linux/linux_backend.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -16,13 +16,23 @@ using namespace novadesk;
 namespace {
 
 bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
-    X11ScreenCapture cap;
+    auto backend = create_linux_host_backend(true);
+    assert(backend.capture != nullptr);
+    auto& cap = *backend.capture;
     auto disps = cap.list_displays();
     assert(!disps.empty());
     cap.select_display(0);
 
-    CapturedFrame first;
-    assert(cap.capture_frame(first));
+    CapturedFrame first{};
+    bool got_first = false;
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        if (cap.capture_frame(first) && first.width > 0 && first.height > 0) {
+            got_first = true;
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    }
+    assert(got_first);
 
     FFmpegVideoEncoder enc;
     assert(enc.init(first.width, first.height, 60, 25000, codec, true));
@@ -112,7 +122,8 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
     double avg_enc = sum_enc_ms / num_frames;
     double avg_dec = sum_dec_ms / std::max(1, decoded_cnt);
 
-    std::cout << "[BENCH " << label << "] encoder=" << enc.name()
+    std::cout << "[BENCH " << label << "] backend=" << backend.label
+              << " encoder=" << enc.name()
               << " res=" << first.width << "x" << first.height
               << " decoded=" << decoded_cnt << "/" << num_frames
               << " fps=" << fps

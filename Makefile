@@ -1,5 +1,5 @@
 CXX      := g++
-CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -pthread -I.
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -pthread -MMD -MP -I.
 BUILD    := build
 OBJ      := $(BUILD)/obj
 
@@ -133,3 +133,5 @@ macos:
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(wildcard $(OBJ)/*/*.d $(OBJ)/*/*/*.d)

@@ -17,6 +17,7 @@ struct pw_context;
 struct pw_core;
 struct pw_stream;
 struct pw_stream_events;
+struct spa_hook;
 struct spa_pod;
 
 namespace novadesk {
@@ -70,6 +71,7 @@ private:
     pw_core* pw_core_ = nullptr;
     pw_stream* pw_stream_ = nullptr;
     pw_stream_events* pw_events_ = nullptr;
+    spa_hook* pw_hook_ = nullptr;
     std::atomic<bool> stream_broken_{false};
     std::atomic<bool> stream_ready_{false};
 
@@ -78,6 +80,8 @@ private:
     uint32_t neg_format_ = 0;
     uint32_t neg_w_ = 0;
     uint32_t neg_h_ = 0;
+    uint32_t frame_w_ = 0;
+    uint32_t frame_h_ = 0;
     uint64_t frame_seq_ = 0;
     uint64_t last_delivered_seq_ = 0;
     bool has_frame_ = false;

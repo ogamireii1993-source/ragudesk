@@ -3,6 +3,7 @@
 extern "C" {
 #include <pipewire/pipewire.h>
 #include <spa/buffer/meta.h>
+#include <spa/param/buffers.h>
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/raw-utils.h>
 #include <spa/pod/builder.h>
@@ -442,6 +443,7 @@ void WaylandScreenCapture::stop_pipewire() {
     pw_core* core = nullptr;
     pw_context* ctx = nullptr;
     pw_stream_events* ev = nullptr;
+    spa_hook* hook = nullptr;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         loop = pw_loop_;
@@ -449,16 +451,21 @@ void WaylandScreenCapture::stop_pipewire() {
         core = pw_core_;
         ctx = pw_ctx_;
         ev = pw_events_;
+        hook = pw_hook_;
         pw_loop_ = nullptr;
         pw_stream_ = nullptr;
         pw_core_ = nullptr;
         pw_ctx_ = nullptr;
         pw_events_ = nullptr;
+        pw_hook_ = nullptr;
         paused_ = false;
     }
 
     if (loop) {
         pw_thread_loop_lock(loop);
+        if (hook) {
+            spa_hook_remove(hook);
+        }
         if (stream) {
             pw_stream_destroy(stream);
         }
@@ -472,6 +479,7 @@ void WaylandScreenCapture::stop_pipewire() {
         pw_thread_loop_stop(loop);
         pw_thread_loop_destroy(loop);
     }
+    delete hook;
     delete ev;
     stream_ready_ = false;
     stream_broken_ = false;
@@ -496,6 +504,10 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
     }
 
     if (!portal_ || !portal_->ensure_started(false)) {
+        if (portal_ && !portal_->last_error().empty()) {
+            std::cerr << "[WaylandCapture] Portal session failed: "
+                      << portal_->last_error() << std::endl;
+        }
         return false;
     }
 
@@ -550,6 +562,7 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
     ev->state_changed = pw_on_state_changed;
     ev->param_changed = pw_on_param_changed;
     ev->process = pw_on_process;
+    auto* hook = new spa_hook{};
 
     pw_properties* props = pw_properties_new(
         PW_KEY_MEDIA_TYPE, "Video",
@@ -559,6 +572,7 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
 
     pw_stream* stream = pw_stream_new(core, "ragudesk-screencast", props);
     if (!stream) {
+        delete hook;
         delete ev;
         pw_core_disconnect(core);
         pw_context_destroy(ctx);
@@ -568,7 +582,20 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
         return false;
     }
 
-    pw_stream_add_listener(stream, nullptr, ev, this);
+    pw_stream_add_listener(stream, hook, ev, this);
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        pw_loop_ = loop;
+        pw_ctx_ = ctx;
+        pw_core_ = core;
+        pw_stream_ = stream;
+        pw_events_ = ev;
+        pw_hook_ = hook;
+        target_node_id_ = pstream.node_id;
+        paused_ = false;
+        stream_broken_ = false;
+    }
 
     uint8_t pod_buf[1024];
     spa_pod_builder b{};
@@ -579,7 +606,18 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
     int rc = pw_stream_connect(stream, PW_DIRECTION_INPUT, pstream.node_id, flags, params, 1);
     if (rc < 0) {
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            pw_loop_ = nullptr;
+            pw_ctx_ = nullptr;
+            pw_core_ = nullptr;
+            pw_stream_ = nullptr;
+            pw_events_ = nullptr;
+            pw_hook_ = nullptr;
+        }
+        spa_hook_remove(hook);
         pw_stream_destroy(stream);
+        delete hook;
         delete ev;
         pw_core_disconnect(core);
         pw_context_destroy(ctx);
@@ -589,17 +627,6 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
         return false;
     }
 
-    {
-        std::lock_guard<std::mutex> lk(state_mu_);
-        pw_loop_ = loop;
-        pw_ctx_ = ctx;
-        pw_core_ = core;
-        pw_stream_ = stream;
-        pw_events_ = ev;
-        target_node_id_ = pstream.node_id;
-        paused_ = false;
-        stream_broken_ = false;
-    }
     pw_thread_loop_unlock(loop);
     return true;
 }
@@ -626,6 +653,47 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         neg_format_ = static_cast<uint32_t>(info.format);
         neg_w_ = info.size.width;
         neg_h_ = info.size.height;
+        if (frame_w_ == 0 || frame_h_ == 0) {
+            frame_w_ = neg_w_;
+            frame_h_ = neg_h_;
+        }
+    }
+
+    if (pw_stream_) {
+        uint8_t buf[512];
+        spa_pod_builder b{};
+        spa_pod_builder_init(&b, buf, sizeof(buf));
+
+        spa_pod_frame bf{};
+        spa_pod_builder_push_object(&b, &bf, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
+        spa_pod_frame bf_num{};
+        spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_buffers, 0);
+        spa_pod_builder_push_choice(&b, &bf_num, SPA_CHOICE_Range, 0);
+        spa_pod_builder_int(&b, 4);
+        spa_pod_builder_int(&b, 2);
+        spa_pod_builder_int(&b, 8);
+        spa_pod_builder_pop(&b, &bf_num);
+
+        spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_blocks, 0);
+        spa_pod_builder_int(&b, 1);
+
+        spa_pod_frame bf_dt{};
+        spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_dataType, 0);
+        spa_pod_builder_push_choice(&b, &bf_dt, SPA_CHOICE_Flags, 0);
+        spa_pod_builder_int(&b, (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+        spa_pod_builder_pop(&b, &bf_dt);
+        const spa_pod* p_buffers = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &bf));
+
+        spa_pod_frame mf{};
+        spa_pod_builder_push_object(&b, &mf, SPA_TYPE_OBJECT_ParamMeta, SPA_PARAM_Meta);
+        spa_pod_builder_prop(&b, SPA_PARAM_META_type, 0);
+        spa_pod_builder_id(&b, SPA_META_VideoCrop);
+        spa_pod_builder_prop(&b, SPA_PARAM_META_size, 0);
+        spa_pod_builder_int(&b, static_cast<int32_t>(sizeof(spa_meta_region)));
+        const spa_pod* p_meta = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &mf));
+
+        const spa_pod* params[2] = {p_buffers, p_meta};
+        pw_stream_update_params(pw_stream_, params, 2);
     }
 }
 
@@ -707,8 +775,8 @@ void WaylandScreenCapture::on_pw_process() {
                     uint8_t* row_dst = latest_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
                     convert_wayland_row_to_bgra(row_src, row_dst, crop_w, fmt);
                 }
-                neg_w_ = crop_w;
-                neg_h_ = crop_h;
+                frame_w_ = crop_w;
+                frame_h_ = crop_h;
                 has_frame_ = true;
                 ++frame_seq_;
                 frame_cv_.notify_one();
@@ -737,14 +805,14 @@ bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
             return frame_seq_ != last_delivered_seq_ || stream_broken_.load();
         });
     }
-    if (!has_frame_ || neg_w_ == 0 || neg_h_ == 0 || latest_bgra_.empty()) {
+    if (!has_frame_ || frame_w_ == 0 || frame_h_ == 0 || latest_bgra_.empty()) {
         return false;
     }
 
     deliver_bgra_ = latest_bgra_;
     last_delivered_seq_ = frame_seq_;
-    uint32_t w = neg_w_;
-    uint32_t h = neg_h_;
+    uint32_t w = frame_w_;
+    uint32_t h = frame_h_;
     lk.unlock();
 
     out_frame.width = w;
@@ -823,7 +891,8 @@ bool WaylandScreenCapture::has_virtual_display() const {
 
 std::string WaylandScreenCapture::virtual_display_backend_name() const {
     const char* cur = std::getenv("XDG_CURRENT_DESKTOP");
-    std::string d = cur ? cur : "";
+    const char* ses = std::getenv("XDG_SESSION_DESKTOP");
+    std::string d = std::string(cur ? cur : "") + " " + (ses ? ses : "");
     for (char& ch : d) {
         ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     }
@@ -831,6 +900,10 @@ std::string WaylandScreenCapture::virtual_display_backend_name() const {
     if (d.find("sway") != std::string::npos) return "wayland-sway";
     if (d.find("kde") != std::string::npos || d.find("plasma") != std::string::npos) return "wayland-kde";
     if (d.find("gnome") != std::string::npos) return "wayland-gnome";
+    if (d.find("wlroots") != std::string::npos || d.find("labwc") != std::string::npos ||
+        d.find("river") != std::string::npos || d.find("niri") != std::string::npos) {
+        return "wayland-wlroots";
+    }
     return "wayland-portal";
 }
 
