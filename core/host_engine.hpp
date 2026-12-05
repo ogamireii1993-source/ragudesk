@@ -16,8 +16,20 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
 namespace novadesk {
+
+struct FileTransferEvent {
+    uint32_t transfer_id = 0;
+    std::string filename;
+    std::string full_path;
+    bool incoming = true;
+    uint64_t bytes_done = 0;
+    uint64_t total_bytes = 0;
+    bool completed = false;
+    bool failed = false;
+};
 
 struct HostOptions {
     uint16_t tcp_port = kControlPort;
@@ -56,9 +68,12 @@ public:
     std::vector<TrustedClient> trusted_clients() const;
     void revoke_trusted_clients();
     void set_resolution_override(uint16_t width, uint16_t height);
+    void disconnect_client();
+    bool send_file_to_client(const std::string& local_path);
 
     std::function<void(const std::string&)> on_log;
     std::function<void(const std::string&)> on_file_received;
+    std::function<void(const FileTransferEvent&)> on_file_transfer;
 
 private:
     void accept_loop();
@@ -118,6 +133,9 @@ private:
 
     VideoFragmenter fragmenter_;
     FileReceiver file_rx_;
+    std::atomic<uint32_t> host_file_tid_{50000};
+    std::mutex rx_meta_mu_;
+    std::unordered_map<uint32_t, FileTransferEvent> rx_meta_;
 
     std::thread video_thread_;
     std::thread audio_thread_;

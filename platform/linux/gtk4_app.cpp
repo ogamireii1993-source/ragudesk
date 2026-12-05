@@ -11,8 +11,11 @@
 #include <gtk/gtk.h>
 #include <glib-unix.h>
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -22,156 +25,168 @@
 
 namespace {
 
-static const char* kObsidianCss = R"CSS(
+static const char* kObsidianCoralCss = R"CSS(
 window {
-    background-color: #0B0D11;
-    color: #F3F4F6;
+    background: linear-gradient(180deg, #0E131D 0%, #0A0E15 100%);
+    color: #F1F5F9;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
 }
 .sidebar {
-    background-color: #0E1117;
-    border-right: 1px solid rgba(255, 255, 255, 0.09);
-    padding: 16px 12px;
+    background-color: #111722;
+    border-right: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 18px 14px 14px 14px;
+}
+.drawer {
+    background-color: #111722;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 18px 14px 14px 14px;
 }
 .brand-badge {
-    background-color: #EF4444;
+    background: linear-gradient(135deg, #E9534F 0%, #F47A60 100%);
     color: #FFFFFF;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 12px;
     font-weight: 800;
-    border-radius: 7px;
-    min-width: 28px;
-    min-height: 28px;
+    border-radius: 8px;
+    min-width: 30px;
+    min-height: 30px;
 }
 .brand-name {
-    font-size: 15px;
+    font-size: 16px;
     font-weight: 700;
-    color: #F3F4F6;
+    color: #F8FAFC;
     letter-spacing: -0.2px;
 }
 .brand-ver {
-    background-color: #1B202A;
-    color: #9CA3AF;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 5px;
+    background-color: #1E2634;
+    color: #94A3B8;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
     padding: 1px 6px;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 10px;
     font-weight: 600;
 }
 .brand-sub {
-    color: #6B7280;
+    color: #7D8B9D;
     font-size: 11px;
     font-weight: 500;
 }
 .footer-cap {
-    color: #6B7280;
+    color: #64748B;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
-    font-size: 10px;
+    font-size: 9.5px;
 }
 .page-title {
-    font-size: 18px;
+    font-size: 22px;
     font-weight: 700;
-    color: #F3F4F6;
-    letter-spacing: -0.2px;
+    color: #F8FAFC;
+    letter-spacing: -0.3px;
+}
+.drawer-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #F8FAFC;
+}
+.card-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: #F1F5F9;
 }
 .section-k {
     font-size: 10px;
     font-weight: 700;
     letter-spacing: 0.9px;
-    color: #6B7280;
+    color: #7D8B9D;
 }
 .field-lbl {
     font-size: 12px;
     font-weight: 500;
-    color: #9CA3AF;
+    color: #94A3B8;
 }
 .subtitle {
-    color: #9CA3AF;
-    font-size: 11px;
+    color: #7D8B9D;
+    font-size: 11.5px;
 }
 .mono-info {
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-feature-settings: "tnum" 1;
     font-size: 11px;
-    color: #9CA3AF;
+    color: #8A96A8;
 }
-.surface {
-    background-color: #13161D;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 10px;
-    padding: 12px 14px;
-}
-.metric-tile {
-    background-color: #1B202A;
+.card-surface {
+    background-color: #161E2B;
     border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 13px;
+    padding: 13px 15px;
+}
+.pin-hero-card {
+    background-color: #161C29;
+    border: 1px solid rgba(244, 162, 132, 0.50);
+    border-radius: 14px;
+    padding: 14px 17px;
+    box-shadow: 0 0 22px rgba(233, 83, 79, 0.14);
+}
+.pin-keycap {
+    background-color: #202838;
+    border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
-    padding: 9px 11px;
+    min-width: 36px;
+    min-height: 42px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 21px;
+    font-weight: 800;
+    color: #FFFFFF;
 }
 .metric-v {
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-feature-settings: "tnum" 1;
-    font-size: 14px;
+    font-size: 16px;
     font-weight: 700;
-    color: #F3F4F6;
-}
-.pin-plate {
-    background-color: #0E1117;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 8px;
-    padding: 8px 12px;
-}
-.pin-digits {
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
-    font-feature-settings: "tnum" 1;
-    font-size: 24px;
-    font-weight: 700;
-    letter-spacing: 6px;
-    color: #F3F4F6;
+    color: #F8FAFC;
 }
 .pill-live {
-    background-color: rgba(34, 197, 94, 0.14);
-    border: 1px solid rgba(34, 197, 94, 0.32);
-    color: #22C55E;
+    background-color: #133429;
+    border: 1px solid rgba(52, 211, 153, 0.42);
+    color: #34D399;
     border-radius: 999px;
-    padding: 3px 10px;
+    padding: 3px 11px;
     font-size: 11px;
     font-weight: 600;
 }
 .pill-idle {
-    background-color: #1B202A;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: #9CA3AF;
+    background-color: #1E2634;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #94A3B8;
     border-radius: 999px;
-    padding: 3px 10px;
+    padding: 3px 11px;
     font-size: 11px;
     font-weight: 600;
 }
 button.nav-btn {
     background-color: transparent;
     background-image: none;
-    color: #9CA3AF;
+    color: #94A3B8;
     font-size: 13px;
     font-weight: 600;
-    border-radius: 8px;
-    padding: 8px 12px;
+    border-radius: 10px;
+    padding: 9px 12px;
     border: none;
-    border-left: 3px solid transparent;
     box-shadow: none;
 }
 button.nav-btn:hover {
-    background-color: #1B202A;
-    color: #F3F4F6;
+    background-color: #1A2231;
+    color: #F8FAFC;
 }
 button.nav-btn.nav-active {
-    background-color: #1B202A;
-    color: #F3F4F6;
-    border-left: 3px solid #EF4444;
+    background-image: linear-gradient(90deg, #E9534F 0%, #F47A60 100%);
+    color: #FFFFFF;
+    box-shadow: 0 4px 14px rgba(233, 83, 79, 0.25);
 }
 button.primary-btn {
-    background-color: #EF4444;
-    background-image: none;
+    background-image: linear-gradient(90deg, #E9534F 0%, #F47A60 100%);
     color: #FFFFFF;
     font-size: 12px;
     font-weight: 600;
@@ -181,43 +196,61 @@ button.primary-btn {
     box-shadow: none;
 }
 button.primary-btn:hover {
-    background-color: #F87171;
+    opacity: 0.92;
 }
-button.secondary-btn {
-    background-color: #1B202A;
+button.action-btn {
+    background-color: #202838;
     background-image: none;
-    color: #F3F4F6;
+    color: #E2E8F0;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 600;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
-    padding: 5px 11px;
+    padding: 5px 12px;
     box-shadow: none;
 }
-button.secondary-btn:hover {
-    background-color: #232936;
-    border-color: rgba(255, 255, 255, 0.16);
+button.action-btn:hover {
+    background-color: #293347;
+    border-color: rgba(255, 255, 255, 0.18);
+}
+button.action-btn:disabled {
+    opacity: 0.45;
+}
+button.icon-btn {
+    background-color: transparent;
+    background-image: none;
+    color: #8A96A8;
+    border: none;
+    border-radius: 7px;
+    padding: 4px;
+    min-width: 26px;
+    min-height: 26px;
+    box-shadow: none;
+}
+button.icon-btn:hover {
+    background-color: #1E2634;
+    color: #F8FAFC;
 }
 button.quit-btn {
-    background-color: rgba(239, 68, 68, 0.10);
+    background-color: rgba(233, 83, 79, 0.12);
     background-image: none;
-    color: #F87171;
-    font-size: 11px;
+    color: #FCA5A5;
+    font-size: 12px;
     font-weight: 600;
-    border: 1px solid rgba(239, 68, 68, 0.28);
-    border-radius: 8px;
-    padding: 6px 10px;
+    border: 1px solid rgba(233, 83, 79, 0.36);
+    border-radius: 10px;
+    padding: 8px 10px;
     box-shadow: none;
 }
 button.quit-btn:hover {
-    background-color: #EF4444;
-    border-color: #EF4444;
+    background-color: #E9534F;
+    border-color: #E9534F;
     color: #FFFFFF;
 }
 .quit-confirm {
-    background-color: rgba(239, 68, 68, 0.10);
-    border: 1px solid rgba(239, 68, 68, 0.35);
-    border-radius: 8px;
+    background-color: rgba(233, 83, 79, 0.12);
+    border: 1px solid rgba(233, 83, 79, 0.38);
+    border-radius: 10px;
     padding: 8px 9px;
 }
 .quit-warn {
@@ -226,9 +259,9 @@ button.quit-btn:hover {
     font-weight: 600;
 }
 dropdown > button {
-    background-color: #0E1117;
+    background-color: #202838;
     background-image: none;
-    color: #F3F4F6;
+    color: #F1F5F9;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
     padding: 4px 10px;
@@ -237,22 +270,22 @@ dropdown > button {
     box-shadow: none;
 }
 dropdown > button:hover {
-    background-color: #1B202A;
+    background-color: #293347;
     border-color: rgba(255, 255, 255, 0.18);
 }
 popover > contents {
-    background-color: #13161D;
-    color: #F3F4F6;
+    background-color: #161E2B;
+    color: #F1F5F9;
     border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 9px;
+    border-radius: 10px;
 }
 popover listview row:selected {
-    background-color: #1B202A;
-    color: #F3F4F6;
+    background-color: #232D3F;
+    color: #F8FAFC;
 }
 entry {
-    background-color: #0E1117;
-    color: #F3F4F6;
+    background-color: #0E131C;
+    color: #F1F5F9;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
     padding: 4px 9px;
@@ -261,70 +294,146 @@ entry {
     font-size: 12px;
 }
 entry:focus-within {
-    border-color: #EF4444;
+    border-color: #F47A60;
 }
 switch {
-    background-color: #1B202A;
+    background-color: #202838;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 999px;
-    min-width: 40px;
+    min-width: 42px;
     min-height: 22px;
 }
 switch:checked {
-    background-color: #EF4444;
-    border-color: #EF4444;
+    background-color: #E9534F;
+    border-color: #E9534F;
+}
+switch.audio-switch:checked {
+    background-color: #22C594;
+    border-color: #22C594;
 }
 switch > slider {
-    background-color: #F3F4F6;
+    background-color: #FFFFFF;
     border-radius: 999px;
     min-width: 16px;
     min-height: 16px;
     margin: 2px;
 }
 scale trough {
-    background-color: #0E1117;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: #202838;
+    border: none;
     border-radius: 999px;
     min-height: 5px;
 }
 scale highlight {
-    background-color: #EF4444;
+    background-image: linear-gradient(90deg, #E9534F 0%, #F47A60 100%);
     border-radius: 999px;
 }
 scale slider {
-    background-color: #F3F4F6;
-    border: 1px solid #0B0D11;
+    background-color: #FFFFFF;
+    border: none;
     border-radius: 999px;
     min-width: 14px;
     min-height: 14px;
     margin: -5px 0;
 }
-scale value {
+.transfer-row {
+    background-color: #161E2B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    padding: 9px 10px;
+}
+.t-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: #F1F5F9;
+}
+.t-speed {
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 11px;
-    color: #9CA3AF;
+    color: #94A3B8;
+}
+.t-arrow-in {
+    color: #F47A60;
+    font-weight: 800;
+    font-size: 13px;
+}
+.t-arrow-out {
+    color: #34D399;
+    font-weight: 800;
+    font-size: 13px;
+}
+.t-ok {
+    color: #34D399;
+    font-size: 11px;
+    font-weight: 600;
+}
+.t-fail {
+    color: #F87171;
+    font-size: 11px;
+    font-weight: 600;
+}
+progressbar trough {
+    background-color: #1F2937;
+    border-radius: 999px;
+    min-height: 5px;
+}
+progressbar progress {
+    background-color: #22C594;
+    border-radius: 999px;
+    min-height: 5px;
+}
+button.drop-zone {
+    background-color: #141B27;
+    background-image: none;
+    color: #8A96A8;
+    border: 1px dashed rgba(255, 255, 255, 0.18);
+    border-radius: 10px;
+    padding: 14px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: none;
+}
+button.drop-zone:hover,
+button.drop-zone.drop-hover {
+    background-color: rgba(244, 122, 96, 0.10);
+    border-color: #F47A60;
+    color: #F8FAFC;
 }
 list {
-    background-color: #0E1117;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 9px;
+    background-color: #161E2B;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
 }
 list > row {
     padding: 9px 12px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-    color: #F3F4F6;
+    color: #F1F5F9;
 }
 list > row:hover {
-    background-color: #1B202A;
+    background-color: #1E2738;
 }
 list > row:selected {
-    background-color: #232936;
-    color: #F3F4F6;
+    background-color: #253044;
+    color: #FFFFFF;
 }
 separator {
     background-color: rgba(255, 255, 255, 0.08);
 }
 )CSS";
+
+struct TransferRecord {
+    uint32_t transfer_id = 0;
+    std::string filename;
+    std::string full_path;
+    bool incoming = true;
+    uint64_t bytes_done = 0;
+    uint64_t total_bytes = 0;
+    bool completed = false;
+    bool failed = false;
+    double speed_mbps = 0.0;
+    std::chrono::steady_clock::time_point last_ts{};
+    uint64_t last_bytes = 0;
+};
 
 struct AppState {
     std::unique_ptr<novadesk::HostEngine> host;
@@ -340,39 +449,59 @@ struct AppState {
     GtkWindow* main_window = nullptr;
     bool allow_quit = false;
     guint quit_confirm_timer = 0;
+    bool sync_switch_guard = false;
 
     GtkWidget* stack = nullptr;
+    GtkWidget* nav_devices_btn = nullptr;
     GtkWidget* nav_host_btn = nullptr;
-    GtkWidget* nav_conn_btn = nullptr;
+    GtkWidget* nav_transfers_btn = nullptr;
+    GtkWidget* nav_settings_btn = nullptr;
+    GtkWidget* file_drawer = nullptr;
+
     GtkWidget* quit_btn = nullptr;
     GtkWidget* quit_confirm_box = nullptr;
 
     // Host widgets
     GtkWidget* host_switch = nullptr;
-    GtkWidget* pin_label = nullptr;
-    GtkWidget* ip_label = nullptr;
+    GtkWidget* host_sub_label = nullptr;
     GtkWidget* host_status_label = nullptr;
-    GtkWidget* host_stats_label = nullptr;
+    GtkWidget* ip_label = nullptr;
+    std::array<GtkWidget*, 6> pin_digits{};
+    std::string current_pin;
     GtkWidget* trusted_label = nullptr;
+    GtkWidget* conn_client_sub = nullptr;
+    GtkWidget* disconnect_btn = nullptr;
+
+    // Telemetry + sparklines
+    GtkWidget* metric_res_val = nullptr;
+    GtkWidget* metric_fps_val = nullptr;
+    GtkWidget* metric_enc_val = nullptr;
+    GtkWidget* metric_bw_val = nullptr;
+    GtkWidget* spark_disp = nullptr;
+    GtkWidget* spark_enc = nullptr;
+    GtkWidget* spark_bw = nullptr;
+    std::deque<double> disp_hist;
+    std::deque<double> enc_hist;
+    std::deque<double> bw_hist;
+
+    // Display + Stream controls
     GtkWidget* host_disp_dd = nullptr;
     GtkWidget* host_vdisp_mode_dd = nullptr;
     GtkWidget* host_res_dd = nullptr;
     GtkWidget* host_custom_res_box = nullptr;
     GtkWidget* host_custom_w_entry = nullptr;
     GtkWidget* host_custom_h_entry = nullptr;
-    GtkWidget* vdisp_status_label = nullptr;
     GtkWidget* host_codec_dd = nullptr;
     GtkWidget* host_fps_dd = nullptr;
+    GtkWidget* host_bitrate_label = nullptr;
     GtkWidget* host_bitrate_scale = nullptr;
     GtkWidget* host_audio_switch = nullptr;
 
-    // Host live metric tiles
-    GtkWidget* metric_res_val = nullptr;
-    GtkWidget* metric_fps_val = nullptr;
-    GtkWidget* metric_enc_val = nullptr;
-    GtkWidget* metric_bw_val = nullptr;
+    // Settings summary labels
+    GtkWidget* settings_vdisp_label = nullptr;
+    GtkWidget* settings_trusted_label = nullptr;
 
-    // Client widgets
+    // Client / Devices widgets
     GtkWidget* disc_list = nullptr;
     GtkWidget* client_ip_entry = nullptr;
     GtkWidget* client_port_entry = nullptr;
@@ -382,6 +511,14 @@ struct AppState {
     GtkWidget* client_bitrate_scale = nullptr;
     GtkWidget* client_audio_switch = nullptr;
     GtkWidget* client_status_label = nullptr;
+
+    // File Transfers Drawer
+    std::mutex transfers_mu;
+    std::vector<TransferRecord> transfers;
+    bool transfers_dirty = true;
+    GtkWidget* transfers_box = nullptr;
+    GtkWidget* drop_btn = nullptr;
+    GtkWidget* drawer_hint_label = nullptr;
 };
 
 std::string get_self_dir() {
@@ -391,6 +528,133 @@ std::string get_self_dir() {
         return std::filesystem::path(std::string(buf, static_cast<size_t>(n))).parent_path().string();
     }
     return ".";
+}
+
+void set_pin_display(AppState* st, const std::string& pin) {
+    st->current_pin = pin;
+    for (size_t i = 0; i < 6; ++i) {
+        char ch[2] = {(i < pin.size()) ? pin[i] : ' ', '\0'};
+        if (st->pin_digits[i]) {
+            gtk_label_set_text(GTK_LABEL(st->pin_digits[i]), ch);
+        }
+    }
+}
+
+void push_spark_sample(std::deque<double>& dq, double v) {
+    dq.push_back(v);
+    while (dq.size() > 24) dq.pop_front();
+}
+
+void draw_sparkline(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* dq = static_cast<std::deque<double>*>(user_data);
+    if (!dq || dq->size() < 2 || width <= 4 || height <= 4) return;
+
+    double mn = *std::min_element(dq->begin(), dq->end());
+    double mx = *std::max_element(dq->begin(), dq->end());
+    double span = std::max(0.001, mx - mn);
+
+    cairo_set_line_width(cr, 1.3);
+    cairo_set_source_rgba(cr, 0.54, 0.59, 0.66, 0.72);
+    size_t n = dq->size();
+    for (size_t i = 0; i < n; ++i) {
+        double x = (static_cast<double>(i) / static_cast<double>(n - 1)) * (width - 2) + 1.0;
+        double norm = (span <= 0.002) ? 0.5 : (((*dq)[i] - mn) / span);
+        double y = (height - 2) - norm * (height - 4);
+        if (i == 0) cairo_move_to(cr, x, y);
+        else cairo_line_to(cr, x, y);
+    }
+    cairo_stroke(cr);
+}
+
+void open_path_in_desktop(const std::string& path) {
+    std::string target = path.empty() ? novadesk::default_downloads_dir() : path;
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(target, ec)) {
+        target = std::filesystem::path(target).parent_path().string();
+    }
+    const char* argv[] = {"xdg-open", target.c_str(), nullptr};
+    GError* err = nullptr;
+    if (!g_spawn_async(nullptr, const_cast<char**>(argv), nullptr,
+                       G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err)) {
+        if (err) g_error_free(err);
+    }
+}
+
+void seed_recent_downloads(AppState* st) {
+    std::string dl = novadesk::default_downloads_dir();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dl, ec)) return;
+
+    struct Item {
+        std::string name;
+        std::string full;
+        uint64_t size;
+        std::filesystem::file_time_type mtime;
+    };
+    std::vector<Item> items;
+    for (const auto& entry : std::filesystem::directory_iterator(dl, ec)) {
+        if (!entry.is_regular_file(ec)) continue;
+        std::string nm = entry.path().filename().string();
+        if (nm.empty() || nm[0] == '.') continue;
+        uint64_t sz = entry.file_size(ec);
+        auto mt = entry.last_write_time(ec);
+        items.push_back(Item{nm, entry.path().string(), sz, mt});
+    }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        return a.mtime > b.mtime;
+    });
+
+    std::lock_guard<std::mutex> lk(st->transfers_mu);
+    size_t limit = std::min<size_t>(items.size(), 3);
+    for (size_t i = 0; i < limit; ++i) {
+        TransferRecord tr;
+        tr.transfer_id = static_cast<uint32_t>(i + 1);
+        tr.filename = items[i].name;
+        tr.full_path = items[i].full;
+        tr.incoming = true;
+        tr.bytes_done = items[i].size;
+        tr.total_bytes = items[i].size;
+        tr.completed = true;
+        st->transfers.push_back(std::move(tr));
+    }
+    st->transfers_dirty = true;
+}
+
+void handle_file_transfer_event(AppState* st, const novadesk::FileTransferEvent& ev) {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(st->transfers_mu);
+    for (auto& r : st->transfers) {
+        if (r.transfer_id == ev.transfer_id && r.incoming == ev.incoming && !r.completed && !r.failed) {
+            if (!ev.filename.empty()) r.filename = ev.filename;
+            if (!ev.full_path.empty()) r.full_path = ev.full_path;
+            r.bytes_done = ev.bytes_done;
+            if (ev.total_bytes > 0) r.total_bytes = ev.total_bytes;
+            r.completed = ev.completed;
+            r.failed = ev.failed;
+            double dt = std::chrono::duration<double>(now - r.last_ts).count();
+            if (dt >= 0.2 && ev.bytes_done >= r.last_bytes) {
+                r.speed_mbps = (static_cast<double>(ev.bytes_done - r.last_bytes) / (1024.0 * 1024.0)) / dt;
+                r.last_ts = now;
+                r.last_bytes = ev.bytes_done;
+            }
+            st->transfers_dirty = true;
+            return;
+        }
+    }
+    TransferRecord nr;
+    nr.transfer_id = ev.transfer_id;
+    nr.filename = ev.filename.empty() ? "file" : ev.filename;
+    nr.full_path = ev.full_path;
+    nr.incoming = ev.incoming;
+    nr.bytes_done = ev.bytes_done;
+    nr.total_bytes = ev.total_bytes;
+    nr.completed = ev.completed;
+    nr.failed = ev.failed;
+    nr.last_ts = now;
+    nr.last_bytes = ev.bytes_done;
+    st->transfers.insert(st->transfers.begin(), std::move(nr));
+    if (st->transfers.size() > 12) st->transfers.resize(12);
+    st->transfers_dirty = true;
 }
 
 void spawn_client_process(AppState* st, const std::string& ip, const std::string& port,
@@ -497,6 +761,16 @@ void on_host_custom_apply_clicked(GtkButton*, gpointer user_data) {
     }
 }
 
+void on_host_bitrate_changed(GtkRange* range, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    int mbps = static_cast<int>(gtk_range_get_value(range) + 0.5);
+    if (st->host_bitrate_label) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Bitrate (%d Mbps)", mbps);
+        gtk_label_set_text(GTK_LABEL(st->host_bitrate_label), buf);
+    }
+}
+
 void set_status_pill(GtkWidget* lbl, const char* text, bool live) {
     if (!lbl) return;
     gtk_label_set_text(GTK_LABEL(lbl), text);
@@ -508,8 +782,11 @@ void start_or_stop_host(AppState* st, bool enable) {
     if (!enable) {
         if (st->host) st->host->stop();
         st->host.reset();
-        set_status_pill(st->host_status_label, "Offline", false);
-        gtk_label_set_text(GTK_LABEL(st->host_stats_label), "Host stopped.");
+        set_status_pill(st->host_status_label, "● Offline", false);
+        if (st->conn_client_sub) {
+            gtk_label_set_text(GTK_LABEL(st->conn_client_sub), "Host stopped.");
+        }
+        if (st->disconnect_btn) gtk_widget_set_sensitive(st->disconnect_btn, FALSE);
         if (st->metric_res_val) gtk_label_set_text(GTK_LABEL(st->metric_res_val), "Offline");
         if (st->metric_fps_val) gtk_label_set_text(GTK_LABEL(st->metric_fps_val), "—");
         if (st->metric_enc_val) gtk_label_set_text(GTK_LABEL(st->metric_enc_val), "—");
@@ -525,10 +802,13 @@ void start_or_stop_host(AppState* st, bool enable) {
 
     st->host = std::make_unique<novadesk::HostEngine>(
         std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
+    st->host->on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
+        handle_file_transfer_event(st, ev);
+    };
 
     novadesk::HostOptions opts;
     opts.os_name = "linux";
-    opts.pin = gtk_label_get_text(GTK_LABEL(st->pin_label));
+    opts.pin = st->current_pin.empty() ? novadesk::load_or_create_host_pin() : st->current_pin;
     opts.display_index = static_cast<uint16_t>(gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_disp_dd)));
     int fps_vals[4] = {30, 60, 75, 120};
     guint fps_idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_fps_dd));
@@ -566,22 +846,26 @@ void start_or_stop_host(AppState* st, bool enable) {
 
     if (started) {
         auto ips = novadesk::get_local_lan_ips();
-        std::string ip_str = (ips.empty() ? std::string("127.0.0.1") : ips[0]) +
-                             ":" + std::to_string(opts.tcp_port) +
-                             "  ·  ~/Downloads/RaguDesk";
-        gtk_label_set_text(GTK_LABEL(st->ip_label), ip_str.c_str());
+        std::string lan = ips.empty() ? std::string("127.0.0.1") : ips[0];
+        std::string sub = lan + " · ~/Downloads/RaguDesk";
+        if (st->ip_label) gtk_label_set_text(GTK_LABEL(st->ip_label), sub.c_str());
+        if (st->host_sub_label) gtk_label_set_text(GTK_LABEL(st->host_sub_label), sub.c_str());
 
-        std::string pill = "Online  ·  :" + std::to_string(opts.tcp_port);
+        std::string pill = "● Online : " + std::to_string(opts.tcp_port);
         set_status_pill(st->host_status_label, pill.c_str(), true);
     } else {
         st->host.reset();
-        gtk_switch_set_active(GTK_SWITCH(st->host_switch), FALSE);
-        set_status_pill(st->host_status_label, "Port Busy", false);
+        st->sync_switch_guard = true;
+        if (st->host_switch) gtk_switch_set_active(GTK_SWITCH(st->host_switch), FALSE);
+        st->sync_switch_guard = false;
+        set_status_pill(st->host_status_label, "● Port Busy", false);
     }
 }
 
 gboolean on_host_switch_state(GtkSwitch*, gboolean state, gpointer user_data) {
-    start_or_stop_host(static_cast<AppState*>(user_data), state != FALSE);
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->sync_switch_guard) return FALSE;
+    start_or_stop_host(st, state != FALSE);
     return FALSE;
 }
 
@@ -589,7 +873,7 @@ void on_regen_pin_clicked(GtkButton*, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     std::string np = novadesk::generate_random_pin();
     novadesk::save_host_pin(np);
-    gtk_label_set_text(GTK_LABEL(st->pin_label), np.c_str());
+    set_pin_display(st, np);
     if (st->host) st->host->set_pin(np);
 }
 
@@ -597,15 +881,19 @@ void on_revoke_paired_clicked(GtkButton*, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     if (st->host) st->host->revoke_trusted_clients();
     else novadesk::clear_trusted_clients();
-    if (st->trusted_label) {
-        gtk_label_set_text(GTK_LABEL(st->trusted_label), "0 paired devices");
-    }
+    if (st->trusted_label) gtk_label_set_text(GTK_LABEL(st->trusted_label), "0 paired devices");
+    if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), "0 paired devices");
 }
 
 void on_copy_pin_clicked(GtkButton*, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     GdkClipboard* cb = gdk_display_get_clipboard(gdk_display_get_default());
-    gdk_clipboard_set_text(cb, gtk_label_get_text(GTK_LABEL(st->pin_label)));
+    gdk_clipboard_set_text(cb, st->current_pin.c_str());
+}
+
+void on_disconnect_client_clicked(GtkButton*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->host) st->host->disconnect_client();
 }
 
 void on_connect_clicked(GtkButton*, gpointer user_data) {
@@ -631,33 +919,226 @@ void on_disc_row_activated(GtkListBox*, GtkListBoxRow* row, gpointer user_data) 
     gtk_widget_grab_focus(st->client_pin_entry);
 }
 
-void set_active_nav(AppState* st, bool is_host) {
-    if (st->nav_host_btn) {
-        if (is_host) gtk_widget_add_css_class(st->nav_host_btn, "nav-active");
-        else gtk_widget_remove_css_class(st->nav_host_btn, "nav-active");
+void set_active_nav(AppState* st, GtkWidget* active_btn) {
+    GtkWidget* btns[3] = {st->nav_devices_btn, st->nav_host_btn, st->nav_settings_btn};
+    for (GtkWidget* b : btns) {
+        if (!b) continue;
+        if (b == active_btn) gtk_widget_add_css_class(b, "nav-active");
+        else gtk_widget_remove_css_class(b, "nav-active");
     }
-    if (st->nav_conn_btn) {
-        if (!is_host) gtk_widget_add_css_class(st->nav_conn_btn, "nav-active");
-        else gtk_widget_remove_css_class(st->nav_conn_btn, "nav-active");
-    }
+}
+
+void on_nav_devices(GtkButton*, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "devices");
+    set_active_nav(st, st->nav_devices_btn);
 }
 
 void on_nav_host(GtkButton*, gpointer ud) {
     auto* st = static_cast<AppState*>(ud);
     gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "host");
-    set_active_nav(st, true);
+    set_active_nav(st, st->nav_host_btn);
 }
 
-void on_nav_connect(GtkButton*, gpointer ud) {
+void on_nav_transfers(GtkButton*, gpointer ud) {
     auto* st = static_cast<AppState*>(ud);
-    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "connect");
-    set_active_nav(st, false);
+    if (!st->file_drawer) return;
+    bool vis = gtk_widget_get_visible(st->file_drawer);
+    gtk_widget_set_visible(st->file_drawer, vis ? FALSE : TRUE);
+}
+
+void on_nav_settings(GtkButton*, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "settings");
+    set_active_nav(st, st->nav_settings_btn);
+}
+
+void on_close_drawer_clicked(GtkButton*, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    if (st->file_drawer) gtk_widget_set_visible(st->file_drawer, FALSE);
+}
+
+void on_open_downloads_clicked(GtkButton*, gpointer) {
+    open_path_in_desktop(novadesk::default_downloads_dir());
+}
+
+void on_open_transfer_folder_clicked(GtkButton* btn, gpointer) {
+    const char* p = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "folder-path"));
+    open_path_in_desktop(p ? std::string(p) : novadesk::default_downloads_dir());
+}
+
+void send_local_path_if_ready(AppState* st, const std::string& path) {
+    if (!st->host || !st->host->is_running() || !st->host->stats().client_connected) {
+        if (st->drawer_hint_label) {
+            gtk_label_set_text(GTK_LABEL(st->drawer_hint_label), "Connect a client first to send files.");
+        }
+        return;
+    }
+    if (st->host->send_file_to_client(path)) {
+        if (st->drawer_hint_label) {
+            gtk_label_set_text(GTK_LABEL(st->drawer_hint_label), "Sending file over E2EE channel...");
+        }
+    } else if (st->drawer_hint_label) {
+        gtk_label_set_text(GTK_LABEL(st->drawer_hint_label), "Select a regular file to send.");
+    }
+}
+
+gboolean on_files_dropped(GtkDropTarget*, const GValue* value, double, double, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    gtk_widget_remove_css_class(st->drop_btn, "drop-hover");
+    if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+        auto* fl = static_cast<GdkFileList*>(g_value_get_boxed(value));
+        GSList* files = fl ? gdk_file_list_get_files(fl) : nullptr;
+        for (GSList* l = files; l != nullptr; l = l->next) {
+            char* p = g_file_get_path(G_FILE(l->data));
+            if (p) {
+                send_local_path_if_ready(st, p);
+                g_free(p);
+            }
+        }
+        g_slist_free(files);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+GdkDragAction on_drop_enter(GtkDropTarget*, double, double, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->drop_btn) gtk_widget_add_css_class(st->drop_btn, "drop-hover");
+    return GDK_ACTION_COPY;
+}
+
+void on_drop_leave(GtkDropTarget*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->drop_btn) gtk_widget_remove_css_class(st->drop_btn, "drop-hover");
+}
+
+void on_file_dialog_done(GObject* source, GAsyncResult* res, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    GtkFileDialog* dlg = GTK_FILE_DIALOG(source);
+    GError* err = nullptr;
+    GFile* file = gtk_file_dialog_open_finish(dlg, res, &err);
+    if (err) g_error_free(err);
+    if (file) {
+        char* p = g_file_get_path(file);
+        if (p) {
+            send_local_path_if_ready(st, p);
+            g_free(p);
+        }
+        g_object_unref(file);
+    }
+}
+
+void on_drop_zone_clicked(GtkButton*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    GtkFileDialog* dlg = gtk_file_dialog_new();
+    gtk_file_dialog_set_title(dlg, "Send File to Connected Client");
+    gtk_file_dialog_open(dlg, st->main_window, nullptr, on_file_dialog_done, st);
+    g_object_unref(dlg);
+}
+
+std::string format_bytes(uint64_t b) {
+    char buf[32];
+    if (b < 1024ULL) std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(b));
+    else if (b < 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.1f KB", b / 1024.0);
+    else if (b < 1024ULL * 1024ULL * 1024ULL) std::snprintf(buf, sizeof(buf), "%.1f MB", b / (1024.0 * 1024.0));
+    else std::snprintf(buf, sizeof(buf), "%.2f GB", b / (1024.0 * 1024.0 * 1024.0));
+    return buf;
+}
+
+void rebuild_transfers_list(AppState* st, const std::vector<TransferRecord>& list) {
+    if (!st->transfers_box) return;
+    GtkWidget* child = gtk_widget_get_first_child(st->transfers_box);
+    while (child) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_box_remove(GTK_BOX(st->transfers_box), child);
+        child = next;
+    }
+
+    if (list.empty()) {
+        GtkWidget* empty = gtk_label_new("No recent transfers yet.\nReceived files appear here automatically.");
+        gtk_widget_add_css_class(empty, "subtitle");
+        gtk_label_set_wrap(GTK_LABEL(empty), TRUE);
+        gtk_widget_set_halign(empty, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(st->transfers_box), empty);
+        return;
+    }
+
+    for (const auto& t : list) {
+        GtkWidget* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+        gtk_widget_add_css_class(row, "transfer-row");
+
+        // Top line: arrow + filename + size/speed
+        GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget* arr = gtk_label_new(t.incoming ? "↓" : "↑");
+        gtk_widget_add_css_class(arr, t.incoming ? "t-arrow-in" : "t-arrow-out");
+
+        GtkWidget* fname = gtk_label_new(t.filename.c_str());
+        gtk_widget_add_css_class(fname, "t-name");
+        gtk_label_set_ellipsize(GTK_LABEL(fname), PANGO_ELLIPSIZE_MIDDLE);
+        gtk_widget_set_hexpand(fname, TRUE);
+        gtk_widget_set_halign(fname, GTK_ALIGN_START);
+
+        char sp_buf[32];
+        if (!t.completed && !t.failed && t.speed_mbps > 0.05) {
+            std::snprintf(sp_buf, sizeof(sp_buf), "%.1f MB/s", t.speed_mbps);
+        } else {
+            std::snprintf(sp_buf, sizeof(sp_buf), "%s", format_bytes(t.total_bytes).c_str());
+        }
+        GtkWidget* speed = gtk_label_new(sp_buf);
+        gtk_widget_add_css_class(speed, "t-speed");
+
+        gtk_box_append(GTK_BOX(top), arr);
+        gtk_box_append(GTK_BOX(top), fname);
+        gtk_box_append(GTK_BOX(top), speed);
+        gtk_box_append(GTK_BOX(row), top);
+
+        // Progress bar
+        double frac = t.completed ? 1.0 : ((t.total_bytes > 0) ? static_cast<double>(t.bytes_done) / static_cast<double>(t.total_bytes) : 0.0);
+        frac = std::clamp(frac, 0.0, 1.0);
+        GtkWidget* pb = gtk_progress_bar_new();
+        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(pb), frac);
+        gtk_box_append(GTK_BOX(row), pb);
+
+        // Bottom status + Open Folder button
+        GtkWidget* bot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        GtkWidget* status = nullptr;
+        if (t.failed) {
+            status = gtk_label_new("Transfer failed");
+            gtk_widget_add_css_class(status, "t-fail");
+        } else if (t.completed) {
+            status = gtk_label_new("✓ 100% Completed");
+            gtk_widget_add_css_class(status, "t-ok");
+        } else {
+            char pbuf[32];
+            std::snprintf(pbuf, sizeof(pbuf), "%.0f%% transferring", frac * 100.0);
+            status = gtk_label_new(pbuf);
+            gtk_widget_add_css_class(status, "subtitle");
+        }
+        gtk_widget_set_hexpand(status, TRUE);
+        gtk_widget_set_halign(status, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(bot), status);
+
+        if (t.completed) {
+            GtkWidget* open_btn = gtk_button_new_with_label("Open Folder");
+            gtk_widget_add_css_class(open_btn, "action-btn");
+            g_object_set_data_full(G_OBJECT(open_btn), "folder-path",
+                                   g_strdup(t.full_path.c_str()), g_free);
+            g_signal_connect(open_btn, "clicked", G_CALLBACK(on_open_transfer_folder_clicked), st);
+            gtk_box_append(GTK_BOX(bot), open_btn);
+        }
+        gtk_box_append(GTK_BOX(row), bot);
+        gtk_box_append(GTK_BOX(st->transfers_box), row);
+    }
 }
 
 gboolean on_ui_tick(gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     if (st->host && st->host->is_running()) {
         auto hs = st->host->stats();
+        if (st->disconnect_btn) {
+            gtk_widget_set_sensitive(st->disconnect_btn, hs.client_connected ? TRUE : FALSE);
+        }
         if (hs.client_connected) {
             char buf[64];
             if (hs.width > 0 && hs.height > 0) {
@@ -670,56 +1151,57 @@ gboolean on_ui_tick(gpointer user_data) {
             std::snprintf(buf, sizeof(buf), "%u FPS", hs.current_fps);
             if (st->metric_fps_val) gtk_label_set_text(GTK_LABEL(st->metric_fps_val), buf);
 
-            std::snprintf(buf, sizeof(buf), "%.1f ms", hs.encode_us / 1000.0);
+            double enc_ms = hs.encode_us / 1000.0;
+            std::snprintf(buf, sizeof(buf), "%.1f ms", enc_ms);
             if (st->metric_enc_val) gtk_label_set_text(GTK_LABEL(st->metric_enc_val), buf);
 
-            std::snprintf(buf, sizeof(buf), "%.1f Mbps", hs.bitrate_kbps / 1000.0);
+            double mbps = hs.bitrate_kbps / 1000.0;
+            std::snprintf(buf, sizeof(buf), "%.1f Mbps", mbps);
             if (st->metric_bw_val) gtk_label_set_text(GTK_LABEL(st->metric_bw_val), buf);
 
-            std::string sess = "Client: " + hs.client_addr +
-                               (hs.encoder_name.empty() ? "" : ("  ·  " + hs.encoder_name));
-            gtk_label_set_text(GTK_LABEL(st->host_stats_label), sess.c_str());
+            push_spark_sample(st->disp_hist, static_cast<double>(hs.current_fps));
+            push_spark_sample(st->enc_hist, enc_ms);
+            push_spark_sample(st->bw_hist, mbps);
+            if (st->spark_disp) gtk_widget_queue_draw(st->spark_disp);
+            if (st->spark_enc) gtk_widget_queue_draw(st->spark_enc);
+            if (st->spark_bw) gtk_widget_queue_draw(st->spark_bw);
 
-            if (st->vdisp_status_label) {
-                guint vidx = st->host_vdisp_mode_dd
-                                 ? gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_vdisp_mode_dd))
-                                 : 0;
-                const char* mode_str = (vidx == 2) ? "Physical Output" : (vidx == 1 ? "Virtual Extend" : "Virtual Solo");
-                gtk_label_set_text(GTK_LABEL(st->vdisp_status_label), mode_str);
-            }
+            std::string cstr = hs.client_addr + (hs.encoder_name.empty() ? "" : (" · " + hs.encoder_name));
+            if (st->conn_client_sub) gtk_label_set_text(GTK_LABEL(st->conn_client_sub), cstr.c_str());
         } else {
             if (st->metric_res_val) gtk_label_set_text(GTK_LABEL(st->metric_res_val), "Standby");
             if (st->metric_fps_val) gtk_label_set_text(GTK_LABEL(st->metric_fps_val), "—");
             if (st->metric_enc_val) gtk_label_set_text(GTK_LABEL(st->metric_enc_val), "—");
             if (st->metric_bw_val) gtk_label_set_text(GTK_LABEL(st->metric_bw_val), "—");
-
-            gtk_label_set_text(GTK_LABEL(st->host_stats_label),
-                               "Waiting for incoming connection...");
-            if (st->vdisp_status_label) {
-                bool vkms_loaded = std::filesystem::exists("/sys/module/vkms");
-                gtk_label_set_text(GTK_LABEL(st->vdisp_status_label),
-                                   vkms_loaded ? "VKMS Virtual Ready" : "Virtual Helper Ready");
+            if (st->conn_client_sub) {
+                gtk_label_set_text(GTK_LABEL(st->conn_client_sub), "Waiting for incoming connection...");
             }
         }
     }
-    if (st->trusted_label) {
-        auto tc = novadesk::list_trusted_clients();
-        std::string tstr = std::to_string(tc.size()) +
-                           (tc.size() == 1 ? " paired device" : " paired devices");
-        gtk_label_set_text(GTK_LABEL(st->trusted_label), tstr.c_str());
+
+    auto tc = novadesk::list_trusted_clients();
+    std::string tstr = std::to_string(tc.size()) + (tc.size() == 1 ? " paired device" : " paired devices");
+    if (st->trusted_label) gtk_label_set_text(GTK_LABEL(st->trusted_label), tstr.c_str());
+    if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), tstr.c_str());
+
+    if (st->settings_vdisp_label) {
+        bool vkms_loaded = std::filesystem::exists("/sys/module/vkms");
+        gtk_label_set_text(GTK_LABEL(st->settings_vdisp_label),
+                           vkms_loaded ? "VKMS Active (CVT-RBv2 exact)" : "VKMS Helper Ready");
     }
 
+    // Discovered LAN hosts
     std::vector<novadesk::DiscoveredHost> hosts_copy;
-    bool dirty = false;
+    bool d_dirty = false;
     {
         std::lock_guard<std::mutex> lk(st->disc_mu);
         if (st->disc_dirty) {
             hosts_copy = st->discovered;
             st->disc_dirty = false;
-            dirty = true;
+            d_dirty = true;
         }
     }
-    if (dirty && st->disc_list) {
+    if (d_dirty && st->disc_list) {
         GtkWidget* child = gtk_widget_get_first_child(st->disc_list);
         while (child) {
             GtkWidget* next = gtk_widget_get_next_sibling(child);
@@ -742,10 +1224,26 @@ gboolean on_ui_tick(gpointer user_data) {
             gtk_list_box_append(GTK_LIST_BOX(st->disc_list), row);
         }
     }
+
+    // Transfers list
+    std::vector<TransferRecord> t_copy;
+    bool t_dirty = false;
+    {
+        std::lock_guard<std::mutex> lk(st->transfers_mu);
+        if (st->transfers_dirty) {
+            t_copy = st->transfers;
+            st->transfers_dirty = false;
+            t_dirty = true;
+        }
+    }
+    if (t_dirty) {
+        rebuild_transfers_list(st, t_copy);
+    }
+
     return G_SOURCE_CONTINUE;
 }
 
-GtkWidget* make_labeled_row(const char* label_txt, GtkWidget* control) {
+GtkWidget* make_labeled_row(const char* label_txt, GtkWidget* control, GtkWidget** out_lbl = nullptr) {
     GtkWidget* hbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     GtkWidget* lbl = gtk_label_new(label_txt);
     gtk_widget_add_css_class(lbl, "field-lbl");
@@ -753,25 +1251,54 @@ GtkWidget* make_labeled_row(const char* label_txt, GtkWidget* control) {
     gtk_widget_set_hexpand(lbl, TRUE);
     gtk_box_append(GTK_BOX(hbox), lbl);
     gtk_box_append(GTK_BOX(hbox), control);
+    if (out_lbl) *out_lbl = lbl;
     return hbox;
 }
 
-GtkWidget* make_metric_tile(const char* title, const char* init_val, GtkWidget** out_val_lbl) {
-    GtkWidget* tile = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
-    gtk_widget_add_css_class(tile, "metric-tile");
+GtkWidget* make_telemetry_col(const char* title, const char* init_val,
+                              std::deque<double>* spark_buf,
+                              GtkWidget** out_val_lbl, GtkWidget** out_spark_da) {
+    GtkWidget* col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
 
+    GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     GtkWidget* k = gtk_label_new(title);
     gtk_widget_add_css_class(k, "section-k");
     gtk_widget_set_halign(k, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(top), k);
+
+    if (spark_buf) {
+        GtkWidget* da = gtk_drawing_area_new();
+        gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(da), 42);
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(da), 14);
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(da), draw_sparkline, spark_buf, nullptr);
+        gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(top), da);
+        if (out_spark_da) *out_spark_da = da;
+    }
 
     GtkWidget* v = gtk_label_new(init_val);
     gtk_widget_add_css_class(v, "metric-v");
     gtk_widget_set_halign(v, GTK_ALIGN_START);
 
-    gtk_box_append(GTK_BOX(tile), k);
-    gtk_box_append(GTK_BOX(tile), v);
+    gtk_box_append(GTK_BOX(col), top);
+    gtk_box_append(GTK_BOX(col), v);
     if (out_val_lbl) *out_val_lbl = v;
-    return tile;
+    return col;
+}
+
+GtkWidget* make_nav_button(const char* label, const char* icon_name, GCallback cb, AppState* st) {
+    GtkWidget* btn = gtk_button_new();
+    gtk_widget_add_css_class(btn, "nav-btn");
+    GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* ico = gtk_image_new_from_icon_name(icon_name);
+    gtk_image_set_pixel_size(GTK_IMAGE(ico), 15);
+    GtkWidget* lbl = gtk_label_new(label);
+    gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(row), ico);
+    gtk_box_append(GTK_BOX(row), lbl);
+    gtk_button_set_child(GTK_BUTTON(btn), row);
+    g_signal_connect(btn, "clicked", cb, st);
+    return btn;
 }
 
 void send_background_notification() {
@@ -810,9 +1337,7 @@ void perform_real_quit(AppState* st) {
     if (!st) return;
     reset_quit_confirm(st);
     st->allow_quit = true;
-    if (st->app) {
-        g_application_quit(G_APPLICATION(st->app));
-    }
+    if (st->app) g_application_quit(G_APPLICATION(st->app));
 }
 
 void on_quit_btn_clicked(GtkButton*, gpointer user_data) {
@@ -872,7 +1397,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     }
 
     GtkCssProvider* css = gtk_css_provider_new();
-    gtk_css_provider_load_from_string(css, kObsidianCss);
+    gtk_css_provider_load_from_string(css, kObsidianCoralCss);
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -880,22 +1405,22 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     GtkWidget* win = gtk_application_window_new(app);
     st->main_window = GTK_WINDOW(win);
     gtk_window_set_title(GTK_WINDOW(win), "RaguDesk 1.2");
-    gtk_window_set_default_size(GTK_WINDOW(win), 880, 560);
+    gtk_window_set_default_size(GTK_WINDOW(win), 1120, 645);
     g_signal_connect(win, "close-request", G_CALLBACK(on_window_close_request), st);
     g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), st);
 
     GtkWidget* shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 
-    // ================= SIDEBAR =================
+    // ================= 1. LEFT SIDEBAR (214px) =================
     GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_widget_add_css_class(sidebar, "sidebar");
-    gtk_widget_set_size_request(sidebar, 196, -1);
+    gtk_widget_set_size_request(sidebar, 214, -1);
 
     GtkWidget* brand_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     GtkWidget* badge = gtk_label_new("RD");
     gtk_widget_add_css_class(badge, "brand-badge");
     gtk_label_set_xalign(GTK_LABEL(badge), 0.5f);
-    GtkWidget* brand_nm = gtk_label_new("RaguDesk");
+    GtkWidget* brand_nm = gtk_label_new("ragudesk");
     gtk_widget_add_css_class(brand_nm, "brand-name");
     GtkWidget* ver_tag = gtk_label_new("1.2");
     gtk_widget_add_css_class(ver_tag, "brand-ver");
@@ -908,37 +1433,32 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_set_halign(bsub, GTK_ALIGN_START);
     gtk_widget_set_margin_bottom(bsub, 8);
 
-    st->nav_host_btn = gtk_button_new_with_label("Host");
-    gtk_widget_add_css_class(st->nav_host_btn, "nav-btn");
+    st->nav_devices_btn = make_nav_button("Devices", "computer-symbolic", G_CALLBACK(on_nav_devices), st);
+    st->nav_host_btn = make_nav_button("Host", "video-display-symbolic", G_CALLBACK(on_nav_host), st);
     gtk_widget_add_css_class(st->nav_host_btn, "nav-active");
-    gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(st->nav_host_btn))), 0.0f);
-    g_signal_connect(st->nav_host_btn, "clicked", G_CALLBACK(on_nav_host), st);
-
-    st->nav_conn_btn = gtk_button_new_with_label("Connect");
-    gtk_widget_add_css_class(st->nav_conn_btn, "nav-btn");
-    gtk_label_set_xalign(GTK_LABEL(gtk_button_get_child(GTK_BUTTON(st->nav_conn_btn))), 0.0f);
-    g_signal_connect(st->nav_conn_btn, "clicked", G_CALLBACK(on_nav_connect), st);
+    st->nav_transfers_btn = make_nav_button("File Transfers", "folder-symbolic", G_CALLBACK(on_nav_transfers), st);
+    st->nav_settings_btn = make_nav_button("Settings", "emblem-system-symbolic", G_CALLBACK(on_nav_settings), st);
 
     GtkWidget* nav_spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(nav_spacer, TRUE);
 
-    st->quit_btn = gtk_button_new_with_label("Cerrar servidor y salir");
+    st->quit_btn = gtk_button_new_with_label("Stop Server & Exit");
     gtk_widget_add_css_class(st->quit_btn, "quit-btn");
     g_signal_connect(st->quit_btn, "clicked", G_CALLBACK(on_quit_btn_clicked), st);
 
     st->quit_confirm_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(st->quit_confirm_box, "quit-confirm");
-    GtkWidget* warn_lbl = gtk_label_new("Sesión remota activa.\n¿Cerrar servidor?");
+    GtkWidget* warn_lbl = gtk_label_new("Active client session.\nStop server & quit?");
     gtk_widget_add_css_class(warn_lbl, "quit-warn");
     gtk_widget_set_halign(warn_lbl, GTK_ALIGN_START);
     gtk_label_set_wrap(GTK_LABEL(warn_lbl), TRUE);
     GtkWidget* qc_btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     gtk_box_set_homogeneous(GTK_BOX(qc_btns), TRUE);
-    GtkWidget* qc_yes = gtk_button_new_with_label("Salir");
+    GtkWidget* qc_yes = gtk_button_new_with_label("Quit");
     gtk_widget_add_css_class(qc_yes, "primary-btn");
     g_signal_connect(qc_yes, "clicked", G_CALLBACK(on_quit_confirm_yes), st);
-    GtkWidget* qc_no = gtk_button_new_with_label("Cancelar");
-    gtk_widget_add_css_class(qc_no, "secondary-btn");
+    GtkWidget* qc_no = gtk_button_new_with_label("Cancel");
+    gtk_widget_add_css_class(qc_no, "action-btn");
     g_signal_connect(qc_no, "clicked", G_CALLBACK(on_quit_confirm_cancel), st);
     gtk_box_append(GTK_BOX(qc_btns), qc_yes);
     gtk_box_append(GTK_BOX(qc_btns), qc_no);
@@ -946,64 +1466,94 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(st->quit_confirm_box), qc_btns);
     gtk_widget_set_visible(st->quit_confirm_box, FALSE);
 
-    GtkWidget* footer = gtk_label_new("VAAPI · VKMS · ChaCha20");
+    GtkWidget* footer = gtk_label_new("ChaCha20 · VideoToolbox · VAAPI · VKMS");
     gtk_widget_add_css_class(footer, "footer-cap");
     gtk_widget_set_halign(footer, GTK_ALIGN_START);
 
     gtk_box_append(GTK_BOX(sidebar), brand_row);
     gtk_box_append(GTK_BOX(sidebar), bsub);
-    gtk_box_append(GTK_BOX(sidebar), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+    gtk_box_append(GTK_BOX(sidebar), st->nav_devices_btn);
     gtk_box_append(GTK_BOX(sidebar), st->nav_host_btn);
-    gtk_box_append(GTK_BOX(sidebar), st->nav_conn_btn);
+    gtk_box_append(GTK_BOX(sidebar), st->nav_transfers_btn);
+    gtk_box_append(GTK_BOX(sidebar), st->nav_settings_btn);
     gtk_box_append(GTK_BOX(sidebar), nav_spacer);
-    gtk_box_append(GTK_BOX(sidebar), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
     gtk_box_append(GTK_BOX(sidebar), st->quit_btn);
     gtk_box_append(GTK_BOX(sidebar), st->quit_confirm_box);
     gtk_box_append(GTK_BOX(sidebar), footer);
 
-    // ================= MAIN STACK =================
+    // ================= 2. CENTER WORKSPACE =================
     st->stack = gtk_stack_new();
     gtk_widget_set_hexpand(st->stack, TRUE);
     gtk_widget_set_vexpand(st->stack, TRUE);
 
-    // ================= HOST PAGE =================
+    // ---------- HOST PAGE ----------
     GtkWidget* host_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_margin_top(host_page, 18);
-    gtk_widget_set_margin_bottom(host_page, 18);
-    gtk_widget_set_margin_start(host_page, 20);
-    gtk_widget_set_margin_end(host_page, 20);
+    gtk_widget_set_margin_bottom(host_page, 16);
+    gtk_widget_set_margin_start(host_page, 22);
+    gtk_widget_set_margin_end(host_page, 22);
 
-    // Top Header
-    GtkWidget* hp_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    auto ips = novadesk::get_local_lan_ips();
+    std::string ip_str = (ips.empty() ? std::string("127.0.0.1") : ips[0]) + " · ~/Downloads/RaguDesk";
+
+    // Header
+    GtkWidget* hp_hdr_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
+    GtkWidget* hp_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     GtkWidget* hp_title = gtk_label_new("Linux Host");
     gtk_widget_add_css_class(hp_title, "page-title");
-    gtk_widget_set_halign(hp_title, GTK_ALIGN_START);
-
-    st->host_status_label = gtk_label_new("Offline");
+    st->host_status_label = gtk_label_new("● Offline");
     gtk_widget_add_css_class(st->host_status_label, "pill-idle");
+    gtk_box_append(GTK_BOX(hp_top), hp_title);
+    gtk_box_append(GTK_BOX(hp_top), st->host_status_label);
 
-    GtkWidget* hdr_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_hexpand(hdr_spacer, TRUE);
+    st->host_sub_label = gtk_label_new(ip_str.c_str());
+    gtk_widget_add_css_class(st->host_sub_label, "mono-info");
+    gtk_widget_set_halign(st->host_sub_label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(hp_hdr_box), hp_top);
+    gtk_box_append(GTK_BOX(hp_hdr_box), st->host_sub_label);
+    gtk_box_append(GTK_BOX(host_page), hp_hdr_box);
 
-    st->host_switch = gtk_switch_new();
-    gtk_widget_set_valign(st->host_switch, GTK_ALIGN_CENTER);
-    g_signal_connect(st->host_switch, "state-set", G_CALLBACK(on_host_switch_state), st);
+    // Glowing ACCESS PIN Hero Card
+    GtkWidget* pin_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 11);
+    gtk_widget_add_css_class(pin_card, "pin-hero-card");
 
-    gtk_box_append(GTK_BOX(hp_hdr), hp_title);
-    gtk_box_append(GTK_BOX(hp_hdr), st->host_status_label);
-    gtk_box_append(GTK_BOX(hp_hdr), hdr_spacer);
-    gtk_box_append(GTK_BOX(hp_hdr), st->host_switch);
-    gtk_box_append(GTK_BOX(host_page), hp_hdr);
+    GtkWidget* pin_k = gtk_label_new("ACCESS PIN");
+    gtk_widget_add_css_class(pin_k, "section-k");
+    gtk_widget_set_halign(pin_k, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(pin_card), pin_k);
 
-    // Access & Pairing Plate
-    GtkWidget* pin_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_add_css_class(pin_card, "surface");
+    GtkWidget* pin_mid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* keycaps_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    std::string init_pin = novadesk::load_or_create_host_pin();
+    for (size_t i = 0; i < 6; ++i) {
+        GtkWidget* d = gtk_label_new("0");
+        gtk_widget_add_css_class(d, "pin-keycap");
+        gtk_label_set_xalign(GTK_LABEL(d), 0.5f);
+        st->pin_digits[i] = d;
+        gtk_box_append(GTK_BOX(keycaps_box), d);
+    }
+    set_pin_display(st, init_pin);
 
-    GtkWidget* ep_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    auto ips = novadesk::get_local_lan_ips();
-    std::string ip_str = (ips.empty() ? std::string("127.0.0.1") : ips[0]) +
-                         ":" + std::to_string(novadesk::kControlPort) +
-                         "  ·  ~/Downloads/RaguDesk";
+    GtkWidget* pin_spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_hexpand(pin_spacer, TRUE);
+
+    GtkWidget* copy_btn = gtk_button_new_with_label("Copy");
+    gtk_widget_add_css_class(copy_btn, "action-btn");
+    g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_copy_pin_clicked), st);
+
+    GtkWidget* regen_btn = gtk_button_new_with_label("New PIN");
+    gtk_widget_add_css_class(regen_btn, "action-btn");
+    g_signal_connect(regen_btn, "clicked", G_CALLBACK(on_regen_pin_clicked), st);
+
+    gtk_box_append(GTK_BOX(pin_mid), keycaps_box);
+    gtk_box_append(GTK_BOX(pin_mid), pin_spacer);
+    gtk_box_append(GTK_BOX(pin_mid), copy_btn);
+    gtk_box_append(GTK_BOX(pin_mid), regen_btn);
+    gtk_box_append(GTK_BOX(pin_card), pin_mid);
+
+    gtk_box_append(GTK_BOX(pin_card), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    GtkWidget* pin_foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     st->ip_label = gtk_label_new(ip_str.c_str());
     gtk_widget_add_css_class(st->ip_label, "mono-info");
     gtk_widget_set_halign(st->ip_label, GTK_ALIGN_START);
@@ -1012,69 +1562,61 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->trusted_label = gtk_label_new("0 paired devices");
     gtk_widget_add_css_class(st->trusted_label, "subtitle");
     GtkWidget* rev_btn = gtk_button_new_with_label("Revoke");
-    gtk_widget_add_css_class(rev_btn, "secondary-btn");
+    gtk_widget_add_css_class(rev_btn, "action-btn");
     g_signal_connect(rev_btn, "clicked", G_CALLBACK(on_revoke_paired_clicked), st);
 
-    gtk_box_append(GTK_BOX(ep_row), st->ip_label);
-    gtk_box_append(GTK_BOX(ep_row), st->trusted_label);
-    gtk_box_append(GTK_BOX(ep_row), rev_btn);
-    gtk_box_append(GTK_BOX(pin_card), ep_row);
-
-    GtkWidget* pin_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    gtk_widget_add_css_class(pin_box, "pin-plate");
-    GtkWidget* pin_k = gtk_label_new("ACCESS PIN");
-    gtk_widget_add_css_class(pin_k, "section-k");
-    std::string init_pin = novadesk::load_or_create_host_pin();
-    st->pin_label = gtk_label_new(init_pin.c_str());
-    gtk_widget_add_css_class(st->pin_label, "pin-digits");
-    gtk_widget_set_hexpand(st->pin_label, TRUE);
-    gtk_widget_set_halign(st->pin_label, GTK_ALIGN_START);
-    gtk_widget_set_margin_start(st->pin_label, 8);
-
-    GtkWidget* copy_btn = gtk_button_new_with_label("Copy");
-    gtk_widget_add_css_class(copy_btn, "secondary-btn");
-    g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_copy_pin_clicked), st);
-
-    GtkWidget* regen_btn = gtk_button_new_with_label("New PIN");
-    gtk_widget_add_css_class(regen_btn, "secondary-btn");
-    g_signal_connect(regen_btn, "clicked", G_CALLBACK(on_regen_pin_clicked), st);
-
-    gtk_box_append(GTK_BOX(pin_box), pin_k);
-    gtk_box_append(GTK_BOX(pin_box), st->pin_label);
-    gtk_box_append(GTK_BOX(pin_box), copy_btn);
-    gtk_box_append(GTK_BOX(pin_box), regen_btn);
-    gtk_box_append(GTK_BOX(pin_card), pin_box);
+    gtk_box_append(GTK_BOX(pin_foot), st->ip_label);
+    gtk_box_append(GTK_BOX(pin_foot), st->trusted_label);
+    gtk_box_append(GTK_BOX(pin_foot), rev_btn);
+    gtk_box_append(GTK_BOX(pin_card), pin_foot);
     gtk_box_append(GTK_BOX(host_page), pin_card);
 
-    // 4-Tile Live Telemetry Strip
-    GtkWidget* metrics_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    gtk_box_set_homogeneous(GTK_BOX(metrics_row), TRUE);
-    gtk_box_append(GTK_BOX(metrics_row), make_metric_tile("DISPLAY", "Standby", &st->metric_res_val));
-    gtk_box_append(GTK_BOX(metrics_row), make_metric_tile("FRAME RATE", "—", &st->metric_fps_val));
-    gtk_box_append(GTK_BOX(metrics_row), make_metric_tile("ENCODE", "—", &st->metric_enc_val));
-    gtk_box_append(GTK_BOX(metrics_row), make_metric_tile("BITRATE", "—", &st->metric_bw_val));
-    gtk_box_append(GTK_BOX(host_page), metrics_row);
+    // Unified Connected Client + 4-Metric Sparklines Card
+    GtkWidget* client_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 11);
+    gtk_widget_add_css_class(client_card, "card-surface");
 
-    // Compact Session + Virtual Display Status Line
-    GtkWidget* cap_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    st->host_stats_label = gtk_label_new("Waiting for incoming connection...");
-    gtk_widget_add_css_class(st->host_stats_label, "mono-info");
-    gtk_widget_set_halign(st->host_stats_label, GTK_ALIGN_START);
-    gtk_widget_set_hexpand(st->host_stats_label, TRUE);
-    st->vdisp_status_label = gtk_label_new("Virtual Display Ready");
-    gtk_widget_add_css_class(st->vdisp_status_label, "mono-info");
-    gtk_widget_set_halign(st->vdisp_status_label, GTK_ALIGN_END);
-    gtk_box_append(GTK_BOX(cap_row), st->host_stats_label);
-    gtk_box_append(GTK_BOX(cap_row), st->vdisp_status_label);
-    gtk_box_append(GTK_BOX(host_page), cap_row);
+    GtkWidget* cc_top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* cc_left = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(cc_left, TRUE);
+    GtkWidget* cc_title = gtk_label_new("Connected Client");
+    gtk_widget_add_css_class(cc_title, "card-title");
+    gtk_widget_set_halign(cc_title, GTK_ALIGN_START);
+    st->conn_client_sub = gtk_label_new("Waiting for incoming connection...");
+    gtk_widget_add_css_class(st->conn_client_sub, "mono-info");
+    gtk_widget_set_halign(st->conn_client_sub, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(cc_left), cc_title);
+    gtk_box_append(GTK_BOX(cc_left), st->conn_client_sub);
 
-    // 2-Column Display + Stream Grid
+    st->disconnect_btn = gtk_button_new_with_label("Disconnect");
+    gtk_widget_add_css_class(st->disconnect_btn, "action-btn");
+    gtk_widget_set_valign(st->disconnect_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_sensitive(st->disconnect_btn, FALSE);
+    g_signal_connect(st->disconnect_btn, "clicked", G_CALLBACK(on_disconnect_client_clicked), st);
+
+    gtk_box_append(GTK_BOX(cc_top), cc_left);
+    gtk_box_append(GTK_BOX(cc_top), st->disconnect_btn);
+    gtk_box_append(GTK_BOX(client_card), cc_top);
+    gtk_box_append(GTK_BOX(client_card), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
+
+    GtkWidget* tel_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+    gtk_box_set_homogeneous(GTK_BOX(tel_row), TRUE);
+    gtk_box_append(GTK_BOX(tel_row),
+                   make_telemetry_col("DISPLAY", "Standby", &st->disp_hist, &st->metric_res_val, &st->spark_disp));
+    gtk_box_append(GTK_BOX(tel_row),
+                   make_telemetry_col("FRAME RATE", "—", nullptr, &st->metric_fps_val, nullptr));
+    gtk_box_append(GTK_BOX(tel_row),
+                   make_telemetry_col("ENCODE", "—", &st->enc_hist, &st->metric_enc_val, &st->spark_enc));
+    gtk_box_append(GTK_BOX(tel_row),
+                   make_telemetry_col("BITRATE", "—", &st->bw_hist, &st->metric_bw_val, &st->spark_bw));
+    gtk_box_append(GTK_BOX(client_card), tel_row);
+    gtk_box_append(GTK_BOX(host_page), client_card);
+
+    // Bottom 2-Column Configuration Cards (DISPLAY | STREAM)
     GtkWidget* cfg_grid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
     gtk_box_set_homogeneous(GTK_BOX(cfg_grid), TRUE);
 
-    // Left Card: DISPLAY
-    GtkWidget* disp_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 9);
-    gtk_widget_add_css_class(disp_card, "surface");
+    GtkWidget* disp_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(disp_card, "card-surface");
     GtkWidget* dk = gtk_label_new("DISPLAY");
     gtk_widget_add_css_class(dk, "section-k");
     gtk_widget_set_halign(dk, GTK_ALIGN_START);
@@ -1108,10 +1650,10 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->host_custom_res_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     st->host_custom_w_entry = gtk_entry_new();
     gtk_editable_set_text(GTK_EDITABLE(st->host_custom_w_entry), "1920");
-    gtk_widget_set_size_request(st->host_custom_w_entry, 68, -1);
+    gtk_widget_set_size_request(st->host_custom_w_entry, 66, -1);
     st->host_custom_h_entry = gtk_entry_new();
     gtk_editable_set_text(GTK_EDITABLE(st->host_custom_h_entry), "1200");
-    gtk_widget_set_size_request(st->host_custom_h_entry, 68, -1);
+    gtk_widget_set_size_request(st->host_custom_h_entry, 66, -1);
     GtkWidget* x_lbl = gtk_label_new("×");
     gtk_widget_add_css_class(x_lbl, "field-lbl");
     GtkWidget* apply_res_btn = gtk_button_new_with_label("Apply");
@@ -1138,9 +1680,8 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->host_disp_dd = gtk_drop_down_new_from_strings(disp_ptrs.data());
     gtk_box_append(GTK_BOX(disp_card), make_labeled_row("Monitor", st->host_disp_dd));
 
-    // Right Card: STREAM
-    GtkWidget* stream_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 9);
-    gtk_widget_add_css_class(stream_card, "surface");
+    GtkWidget* stream_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(stream_card, "card-surface");
     GtkWidget* sk = gtk_label_new("STREAM");
     gtk_widget_add_css_class(sk, "section-k");
     gtk_widget_set_halign(sk, GTK_ALIGN_START);
@@ -1158,49 +1699,49 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->host_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 5, 60, 5);
     gtk_range_set_value(GTK_RANGE(st->host_bitrate_scale), 15);
     gtk_widget_set_size_request(st->host_bitrate_scale, 130, -1);
-    gtk_scale_set_draw_value(GTK_SCALE(st->host_bitrate_scale), TRUE);
-    gtk_scale_set_value_pos(GTK_SCALE(st->host_bitrate_scale), GTK_POS_RIGHT);
-    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Bitrate (Mbps)", st->host_bitrate_scale));
+    gtk_scale_set_draw_value(GTK_SCALE(st->host_bitrate_scale), FALSE);
+    g_signal_connect(st->host_bitrate_scale, "value-changed", G_CALLBACK(on_host_bitrate_changed), st);
+    gtk_box_append(GTK_BOX(stream_card),
+                   make_labeled_row("Bitrate (15 Mbps)", st->host_bitrate_scale, &st->host_bitrate_label));
 
     st->host_audio_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_audio_switch, "audio-switch");
     gtk_switch_set_active(GTK_SWITCH(st->host_audio_switch), TRUE);
     gtk_box_append(GTK_BOX(stream_card), make_labeled_row("System Audio", st->host_audio_switch));
 
     gtk_box_append(GTK_BOX(cfg_grid), disp_card);
     gtk_box_append(GTK_BOX(cfg_grid), stream_card);
     gtk_box_append(GTK_BOX(host_page), cfg_grid);
-
     gtk_stack_add_named(GTK_STACK(st->stack), host_page, "host");
 
-    // ================= CONNECT PAGE =================
-    GtkWidget* conn_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
-    gtk_widget_set_margin_top(conn_page, 18);
-    gtk_widget_set_margin_bottom(conn_page, 18);
-    gtk_widget_set_margin_start(conn_page, 20);
-    gtk_widget_set_margin_end(conn_page, 20);
+    // ---------- DEVICES PAGE ----------
+    GtkWidget* dev_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(dev_page, 18);
+    gtk_widget_set_margin_bottom(dev_page, 16);
+    gtk_widget_set_margin_start(dev_page, 22);
+    gtk_widget_set_margin_end(dev_page, 22);
 
     GtkWidget* cp_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    GtkWidget* cp_title = gtk_label_new("Connect to Remote");
+    GtkWidget* cp_title = gtk_label_new("Devices & Quick Connect");
     gtk_widget_add_css_class(cp_title, "page-title");
     gtk_widget_set_hexpand(cp_title, TRUE);
     gtk_widget_set_halign(cp_title, GTK_ALIGN_START);
     GtkWidget* ref_btn = gtk_button_new_with_label("Scan LAN");
-    gtk_widget_add_css_class(ref_btn, "secondary-btn");
+    gtk_widget_add_css_class(ref_btn, "action-btn");
     g_signal_connect(ref_btn, "clicked", G_CALLBACK(on_refresh_disc_clicked), st);
     gtk_box_append(GTK_BOX(cp_hdr), cp_title);
     gtk_box_append(GTK_BOX(cp_hdr), ref_btn);
-    gtk_box_append(GTK_BOX(conn_page), cp_hdr);
+    gtk_box_append(GTK_BOX(dev_page), cp_hdr);
 
     GtkWidget* disc_scroll = gtk_scrolled_window_new();
-    gtk_widget_set_size_request(disc_scroll, -1, 130);
+    gtk_widget_set_size_request(disc_scroll, -1, 150);
     st->disc_list = gtk_list_box_new();
     g_signal_connect(st->disc_list, "row-activated", G_CALLBACK(on_disc_row_activated), st);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(disc_scroll), st->disc_list);
-    gtk_box_append(GTK_BOX(conn_page), disc_scroll);
+    gtk_box_append(GTK_BOX(dev_page), disc_scroll);
 
-    GtkWidget* ccard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
-    gtk_widget_add_css_class(ccard, "surface");
-
+    GtkWidget* ccard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_add_css_class(ccard, "card-surface");
     GtkWidget* ccols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
     gtk_box_set_homogeneous(GTK_BOX(ccols), TRUE);
 
@@ -1234,6 +1775,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(cright), make_labeled_row("Bitrate (Mbps)", st->client_bitrate_scale));
 
     st->client_audio_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_audio_switch, "audio-switch");
     gtk_switch_set_active(GTK_SWITCH(st->client_audio_switch), TRUE);
     gtk_box_append(GTK_BOX(cright), make_labeled_row("Receive Audio", st->client_audio_switch));
 
@@ -1253,13 +1795,116 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(cfoot), conn_btn);
     gtk_box_append(GTK_BOX(ccard), cfoot);
 
-    gtk_box_append(GTK_BOX(conn_page), ccard);
-    gtk_stack_add_named(GTK_STACK(st->stack), conn_page, "connect");
+    gtk_box_append(GTK_BOX(dev_page), ccard);
+    gtk_stack_add_named(GTK_STACK(st->stack), dev_page, "devices");
+
+    // ---------- SETTINGS PAGE ----------
+    GtkWidget* set_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_set_margin_top(set_page, 18);
+    gtk_widget_set_margin_bottom(set_page, 16);
+    gtk_widget_set_margin_start(set_page, 22);
+    gtk_widget_set_margin_end(set_page, 22);
+
+    GtkWidget* sp_title = gtk_label_new("Host Settings");
+    gtk_widget_add_css_class(sp_title, "page-title");
+    gtk_widget_set_halign(sp_title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(set_page), sp_title);
+
+    GtkWidget* scard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    gtk_widget_add_css_class(scard, "card-surface");
+    GtkWidget* sk_hdr = gtk_label_new("SERVICE & ENVIRONMENT");
+    gtk_widget_add_css_class(sk_hdr, "section-k");
+    gtk_widget_set_halign(sk_hdr, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(scard), sk_hdr);
+
+    st->host_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_switch, "audio-switch");
+    g_signal_connect(st->host_switch, "state-set", G_CALLBACK(on_host_switch_state), st);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Enable Linux Host Server", st->host_switch));
+
+    st->settings_vdisp_label = gtk_label_new("Checking VKMS...");
+    gtk_widget_add_css_class(st->settings_vdisp_label, "mono-info");
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Virtual Display Backend", st->settings_vdisp_label));
+
+    GtkWidget* dl_btn = gtk_button_new_with_label("Open ~/Downloads/RaguDesk");
+    gtk_widget_add_css_class(dl_btn, "action-btn");
+    g_signal_connect(dl_btn, "clicked", G_CALLBACK(on_open_downloads_clicked), st);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Incoming Files Directory", dl_btn));
+
+    GtkWidget* trust_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    st->settings_trusted_label = gtk_label_new("0 paired devices");
+    gtk_widget_add_css_class(st->settings_trusted_label, "mono-info");
+    GtkWidget* s_rev = gtk_button_new_with_label("Revoke All");
+    gtk_widget_add_css_class(s_rev, "action-btn");
+    g_signal_connect(s_rev, "clicked", G_CALLBACK(on_revoke_paired_clicked), st);
+    gtk_box_append(GTK_BOX(trust_ctrl), st->settings_trusted_label);
+    gtk_box_append(GTK_BOX(trust_ctrl), s_rev);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Trusted Client Pairing", trust_ctrl));
+
+    gtk_box_append(GTK_BOX(set_page), scard);
+    gtk_stack_add_named(GTK_STACK(st->stack), set_page, "settings");
+    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "host");
+
+    // ================= 3. RIGHT FILE TRANSFERS DRAWER (288px) =================
+    st->file_drawer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(st->file_drawer, "drawer");
+    gtk_widget_set_size_request(st->file_drawer, 288, -1);
+
+    GtkWidget* fd_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* fd_titles = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(fd_titles, TRUE);
+    GtkWidget* fd_title = gtk_label_new("File Transfers");
+    gtk_widget_add_css_class(fd_title, "drawer-title");
+    gtk_widget_set_halign(fd_title, GTK_ALIGN_START);
+    GtkWidget* fd_sub = gtk_label_new("Historial y progreso");
+    gtk_widget_add_css_class(fd_sub, "subtitle");
+    gtk_widget_set_halign(fd_sub, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(fd_titles), fd_title);
+    gtk_box_append(GTK_BOX(fd_titles), fd_sub);
+
+    GtkWidget* fd_folder = gtk_button_new_from_icon_name("folder-open-symbolic");
+    gtk_widget_add_css_class(fd_folder, "icon-btn");
+    gtk_widget_set_tooltip_text(fd_folder, "Open Downloads Folder");
+    g_signal_connect(fd_folder, "clicked", G_CALLBACK(on_open_downloads_clicked), st);
+
+    GtkWidget* fd_close = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(fd_close, "icon-btn");
+    gtk_widget_set_tooltip_text(fd_close, "Hide File Transfers");
+    g_signal_connect(fd_close, "clicked", G_CALLBACK(on_close_drawer_clicked), st);
+
+    gtk_box_append(GTK_BOX(fd_hdr), fd_titles);
+    gtk_box_append(GTK_BOX(fd_hdr), fd_folder);
+    gtk_box_append(GTK_BOX(fd_hdr), fd_close);
+    gtk_box_append(GTK_BOX(st->file_drawer), fd_hdr);
+
+    GtkWidget* tr_scroll = gtk_scrolled_window_new();
+    gtk_widget_set_vexpand(tr_scroll, TRUE);
+    st->transfers_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tr_scroll), st->transfers_box);
+    gtk_box_append(GTK_BOX(st->file_drawer), tr_scroll);
+
+    st->drawer_hint_label = gtk_label_new("E2EE SHA-256 verified transfers");
+    gtk_widget_add_css_class(st->drawer_hint_label, "subtitle");
+    gtk_widget_set_halign(st->drawer_hint_label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(st->file_drawer), st->drawer_hint_label);
+
+    st->drop_btn = gtk_button_new_with_label("Drag & Drop files to send...");
+    gtk_widget_add_css_class(st->drop_btn, "drop-zone");
+    g_signal_connect(st->drop_btn, "clicked", G_CALLBACK(on_drop_zone_clicked), st);
+
+    GtkDropTarget* drop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
+    g_signal_connect(drop, "drop", G_CALLBACK(on_files_dropped), st);
+    g_signal_connect(drop, "enter", G_CALLBACK(on_drop_enter), st);
+    g_signal_connect(drop, "leave", G_CALLBACK(on_drop_leave), st);
+    gtk_widget_add_controller(st->drop_btn, GTK_EVENT_CONTROLLER(drop));
+    gtk_box_append(GTK_BOX(st->file_drawer), st->drop_btn);
 
     gtk_box_append(GTK_BOX(shell), sidebar);
     gtk_box_append(GTK_BOX(shell), st->stack);
+    gtk_box_append(GTK_BOX(shell), st->file_drawer);
     gtk_window_set_child(GTK_WINDOW(win), shell);
 
+    seed_recent_downloads(st);
     gtk_switch_set_active(GTK_SWITCH(st->host_switch), TRUE);
     st->scanner.start([st](const std::vector<novadesk::DiscoveredHost>& list) {
         std::lock_guard<std::mutex> lk(st->disc_mu);
@@ -1268,12 +1913,12 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     });
 
     g_timeout_add(450, on_ui_tick, st);
+    on_ui_tick(st);
     gtk_window_present(GTK_WINDOW(win));
 }
 
 gboolean on_unix_quit(gpointer user_data) {
-    auto* st = static_cast<AppState*>(user_data);
-    perform_real_quit(st);
+    perform_real_quit(static_cast<AppState*>(user_data));
     return G_SOURCE_REMOVE;
 }
 

@@ -71,6 +71,71 @@ void HostEngine::set_resolution_override(uint16_t width, uint16_t height) {
     }
 }
 
+void HostEngine::disconnect_client() {
+    if (!session_active_.exchange(false)) return;
+    tcp_ch_.send_msg(TcpMsgType::DISCONNECT);
+    tcp_ch_.close();
+    log("Disconnected active client by host request");
+}
+
+bool HostEngine::send_file_to_client(const std::string& local_path) {
+    if (!session_active_.load() || !running_.load()) return false;
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(local_path, ec)) return false;
+
+    uint64_t total = std::filesystem::file_size(local_path, ec);
+    if (ec) total = 0;
+
+    uint32_t tid = host_file_tid_.fetch_add(1);
+    std::string fname = std::filesystem::path(local_path).filename().string();
+
+    if (on_file_transfer) {
+        FileTransferEvent ev;
+        ev.transfer_id = tid;
+        ev.filename = fname;
+        ev.full_path = local_path;
+        ev.incoming = false;
+        ev.bytes_done = 0;
+        ev.total_bytes = total;
+        on_file_transfer(ev);
+    }
+
+    active_transfers_.fetch_add(1);
+    std::thread([this, tid, local_path, fname, total]() {
+        uint64_t last_done = 0;
+        bool ok = send_file_over_channel(
+            tcp_ch_, tid, local_path, "",
+            [this, tid, local_path, fname, &last_done](uint32_t, uint64_t done, uint64_t tot) {
+                last_done = done;
+                if (on_file_transfer) {
+                    FileTransferEvent ev;
+                    ev.transfer_id = tid;
+                    ev.filename = fname;
+                    ev.full_path = local_path;
+                    ev.incoming = false;
+                    ev.bytes_done = done;
+                    ev.total_bytes = tot;
+                    on_file_transfer(ev);
+                }
+            },
+            &cancel_transfers_);
+        if (on_file_transfer) {
+            FileTransferEvent ev;
+            ev.transfer_id = tid;
+            ev.filename = fname;
+            ev.full_path = local_path;
+            ev.incoming = false;
+            ev.bytes_done = ok ? total : last_done;
+            ev.total_bytes = total;
+            ev.completed = ok;
+            ev.failed = !ok;
+            on_file_transfer(ev);
+        }
+        active_transfers_.fetch_sub(1);
+    }).detach();
+    return true;
+}
+
 bool HostEngine::start(const HostOptions& opts) {
     stop();
     opts_ = opts;
@@ -787,7 +852,43 @@ void HostEngine::tcp_rx_loop() {
                 uint64_t sz = r.read_u64();
                 std::string fname = r.read_str16();
                 std::string dest_dir = (r.remaining() >= 2) ? r.read_str16() : "";
-                if (r.ok()) file_rx_.on_offer(tid, fname, sz, dest_dir);
+                if (r.ok()) {
+                    std::string base_name = std::filesystem::path(fname).filename().string();
+                    if (base_name.empty()) base_name = "incoming_file";
+                    {
+                        std::lock_guard<std::mutex> lk(rx_meta_mu_);
+                        FileTransferEvent meta;
+                        meta.transfer_id = tid;
+                        meta.filename = base_name;
+                        meta.full_path = dest_dir.empty() ? default_downloads_dir() : dest_dir;
+                        meta.incoming = true;
+                        meta.total_bytes = sz;
+                        rx_meta_[tid] = meta;
+                    }
+                    if (on_file_transfer) {
+                        FileTransferEvent ev;
+                        ev.transfer_id = tid;
+                        ev.filename = base_name;
+                        ev.full_path = dest_dir.empty() ? default_downloads_dir() : dest_dir;
+                        ev.incoming = true;
+                        ev.bytes_done = 0;
+                        ev.total_bytes = sz;
+                        on_file_transfer(ev);
+                    }
+                    file_rx_.on_offer(
+                        tid, fname, sz, dest_dir,
+                        [this, tid, base_name](uint32_t, uint64_t done, uint64_t tot) {
+                            if (on_file_transfer) {
+                                FileTransferEvent ev;
+                                ev.transfer_id = tid;
+                                ev.filename = base_name;
+                                ev.incoming = true;
+                                ev.bytes_done = done;
+                                ev.total_bytes = tot;
+                                on_file_transfer(ev);
+                            }
+                        });
+                }
                 break;
             }
             case TcpMsgType::FILE_CHUNK: {
@@ -801,14 +902,38 @@ void HostEngine::tcp_rx_loop() {
                 uint8_t digest[32]{};
                 r.read_bytes(digest, 32);
                 std::string saved;
-                if (r.ok() && file_rx_.on_done(tid, digest, saved)) {
-                    log("File received: " + saved);
-                    if (on_file_received) on_file_received(saved);
-                    ByteWriter aw;
-                    aw.write_u32(tid);
-                    aw.write_u8(1);
-                    aw.write_str16(saved);
-                    tcp_ch_.send_msg(TcpMsgType::FILE_ACK, aw.data());
+                if (r.ok()) {
+                    bool ok = file_rx_.on_done(tid, digest, saved);
+                    FileTransferEvent meta;
+                    {
+                        std::lock_guard<std::mutex> lk(rx_meta_mu_);
+                        auto it = rx_meta_.find(tid);
+                        if (it != rx_meta_.end()) {
+                            meta = it->second;
+                            rx_meta_.erase(it);
+                        }
+                    }
+                    if (ok) {
+                        log("File received: " + saved);
+                        if (on_file_received) on_file_received(saved);
+                        ByteWriter aw;
+                        aw.write_u32(tid);
+                        aw.write_u8(1);
+                        aw.write_str16(saved);
+                        tcp_ch_.send_msg(TcpMsgType::FILE_ACK, aw.data());
+                    }
+                    if (on_file_transfer) {
+                        meta.transfer_id = tid;
+                        meta.incoming = true;
+                        if (!saved.empty()) {
+                            meta.full_path = saved;
+                            meta.filename = std::filesystem::path(saved).filename().string();
+                        }
+                        meta.bytes_done = ok ? meta.total_bytes : meta.bytes_done;
+                        meta.completed = ok;
+                        meta.failed = !ok;
+                        on_file_transfer(meta);
+                    }
                 }
                 break;
             }
@@ -858,15 +983,57 @@ void HostEngine::tcp_rx_loop() {
                 uint32_t tid = r.read_u32();
                 std::string remote_path = r.read_str16();
                 if (!r.ok() || remote_path.empty()) break;
+                std::error_code ec;
+                uint64_t fsz = std::filesystem::file_size(remote_path, ec);
+                if (ec) fsz = 0;
+                std::string bname = std::filesystem::path(remote_path).filename().string();
+                if (on_file_transfer) {
+                    FileTransferEvent ev;
+                    ev.transfer_id = tid;
+                    ev.filename = bname;
+                    ev.full_path = remote_path;
+                    ev.incoming = false;
+                    ev.bytes_done = 0;
+                    ev.total_bytes = fsz;
+                    on_file_transfer(ev);
+                }
                 active_transfers_.fetch_add(1);
-                std::thread([this, tid, remote_path]() {
-                    bool ok = send_file_over_channel(tcp_ch_, tid, remote_path, "", nullptr, &cancel_transfers_);
+                std::thread([this, tid, remote_path, bname, fsz]() {
+                    uint64_t last_done = 0;
+                    bool ok = send_file_over_channel(
+                        tcp_ch_, tid, remote_path, "",
+                        [this, tid, remote_path, bname, &last_done](uint32_t, uint64_t done, uint64_t tot) {
+                            last_done = done;
+                            if (on_file_transfer) {
+                                FileTransferEvent ev;
+                                ev.transfer_id = tid;
+                                ev.filename = bname;
+                                ev.full_path = remote_path;
+                                ev.incoming = false;
+                                ev.bytes_done = done;
+                                ev.total_bytes = tot;
+                                on_file_transfer(ev);
+                            }
+                        },
+                        &cancel_transfers_);
                     if (!ok && session_active_) {
                         ByteWriter aw;
                         aw.write_u32(tid);
                         aw.write_u8(0);
                         aw.write_str16("Failed to read " + remote_path);
                         tcp_ch_.send_msg(TcpMsgType::FILE_ACK, aw.data());
+                    }
+                    if (on_file_transfer) {
+                        FileTransferEvent ev;
+                        ev.transfer_id = tid;
+                        ev.filename = bname;
+                        ev.full_path = remote_path;
+                        ev.incoming = false;
+                        ev.bytes_done = ok ? fsz : last_done;
+                        ev.total_bytes = fsz;
+                        ev.completed = ok;
+                        ev.failed = !ok;
+                        on_file_transfer(ev);
                     }
                     active_transfers_.fetch_sub(1);
                 }).detach();

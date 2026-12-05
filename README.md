@@ -35,9 +35,9 @@
 ## Interfaz RaguOS Obsidian Precision
 
 <div align="center">
-<img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 UI" width="88%" />
+<img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 UI" width="92%" />
 <br/>
-<sub><b>RaguDesk Host en Linux (GTK4):</b> Monitor virtual activo a <code>1636×1024</code> exacto sin redondeo de 8 px, codificación por hardware <code>h264_vaapi</code> (~4.7 ms), telemetría tabular en vivo y cierre limpio a segundo plano sin cortar la sesión.</sub>
+<sub><b>RaguDesk Host en Linux (GTK4 — diseño 3 paneles):</b> Navegación lateral, tarjeta PIN con keycaps individuales, telemetría en vivo (resolución virtual CVT-RBv2, FPS, encode y bitrate), panel derecho de <i>File Transfers</i> con Drag & Drop cifrado y cierre limpio a segundo plano.</sub>
 </div>
 
 ### Características clave
