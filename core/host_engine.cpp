@@ -313,6 +313,7 @@ void HostEngine::run_session(TcpSocket client_sock) {
         log("Paired trusted client: " + hs.peer_name + " (" + hs.client_id.substr(0, 8) + "...)");
     }
 
+    if (input_) input_->begin_session();
     session_active_ = true;
     udp_rx_thread_ = std::thread(&HostEngine::udp_rx_loop, this);
     tcp_rx_thread_ = std::thread(&HostEngine::tcp_rx_loop, this);

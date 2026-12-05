@@ -101,6 +101,7 @@ public:
 class IInputInjector {
 public:
     virtual ~IInputInjector() = default;
+    virtual void begin_session() {}
     virtual void set_display_bounds(int32_t x, int32_t y, uint32_t w, uint32_t h) = 0;
     virtual void inject_mouse_move(float x, float y, bool relative) = 0;
     virtual void inject_mouse_button(uint8_t button, bool down, float norm_x, float norm_y) = 0;

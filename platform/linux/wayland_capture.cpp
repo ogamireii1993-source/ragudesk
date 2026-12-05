@@ -959,6 +959,27 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
     XGetInputFocus(xd, &focus_win, &revert_to);
     bool xwayland_focused = (focus_win != None && focus_win != PointerRoot);
 
+    // Wine/Proton WM_TAKE_FOCUS games (e.g. Overwatch) often leave XGetInputFocus == PointerRoot (0x1),
+    // so also check if any large top-level XWayland window is currently mapped and viewable.
+    bool has_large_xwayland_win = false;
+    if (!xwayland_focused) {
+        Window r_ret = None, p_ret = None;
+        Window* children = nullptr;
+        unsigned int nchildren = 0;
+        if (XQueryTree(xd, DefaultRootWindow(xd), &r_ret, &p_ret, &children, &nchildren) && children) {
+            for (unsigned int i = 0; i < nchildren; ++i) {
+                XWindowAttributes wa{};
+                if (XGetWindowAttributes(xd, children[i], &wa) &&
+                    wa.map_state == IsViewable &&
+                    wa.width >= 640 && wa.height >= 480) {
+                    has_large_xwayland_win = true;
+                    break;
+                }
+            }
+            XFree(children);
+        }
+    }
+
     XFixesCursorImage* ci = XFixesGetCursorImage(xd);
     bool has_visible_pixel = false;
     if (ci && ci->pixels && ci->width > 0 && ci->height > 0) {
@@ -970,14 +991,14 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
             }
         }
     }
-    bool game_cursor_hidden = xwayland_focused &&
+    bool game_cursor_hidden = (xwayland_focused || has_large_xwayland_win) &&
                               (!ci || ci->width == 0 || ci->height == 0 || !has_visible_pixel);
     if (ci) XFree(ci);
 
     if (game_cursor_hidden != last_game_cursor_hidden_) {
         last_game_cursor_hidden_ = game_cursor_hidden;
         std::cout << "[WaylandCapture] XWayland cursor state -> "
-                  << (game_cursor_hidden ? "HIDDEN (Auto Game Lock ON)" : "VISIBLE (Auto Game Lock OFF)")
+                  << (game_cursor_hidden ? "HIDDEN (Auto Game Mode ON)" : "VISIBLE (Auto Game Mode OFF)")
                   << std::endl;
         ++last_serial;
         if (last_serial == 0) ++last_serial;

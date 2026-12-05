@@ -29,6 +29,7 @@ public:
     explicit WaylandInputInjector(std::shared_ptr<WaylandPortalSession> portal = nullptr);
     ~WaylandInputInjector() override;
 
+    void begin_session() override;
     void set_display_bounds(int32_t x, int32_t y, uint32_t w, uint32_t h) override;
     void inject_mouse_move(float x, float y, bool relative) override;
     void inject_mouse_button(uint8_t button, bool down, float norm_x, float norm_y) override;
@@ -45,10 +46,6 @@ private:
     bool ensure_wlr_pointer_locked();
     bool ensure_wlr_keyboard_locked();
     void close_wlr_locked();
-
-    void ensure_xwayland_locked();
-    bool try_xwayland_key_locked(uint16_t evdev, bool down, unsigned long* out_focus = nullptr);
-    void close_xwayland_locked();
 
     bool ensure_uinput_kbd_locked();
     bool ensure_uinput_mouse_locked();
@@ -71,9 +68,9 @@ private:
 
     std::unordered_set<int32_t> pressed_keys_;
     std::unordered_set<int32_t> pressed_buttons_;
-    std::unordered_set<int32_t> pressed_xtest_keys_;
+    bool first_key_logged_ = false;
 
-    // Native wlroots protocols (compositor-native pointer + XKB virtual keyboard)
+    // Native wlroots protocols (used for zero-js0 absolute pointer + uinput-unavailable fallback)
     struct wl_display* wlr_dpy_ = nullptr;
     struct wl_registry* wlr_reg_ = nullptr;
     struct wl_seat* wlr_seat_ = nullptr;
@@ -96,13 +93,7 @@ private:
     struct xkb_keymap* xkb_keymap_ = nullptr;
     struct xkb_state* xkb_state_ = nullptr;
 
-    // XWayland direct XTest fast-path for Proton/Wine games running inside XWayland
-    void* xwayland_dpy_ = nullptr;
-    bool xwayland_checked_ = false;
-    bool xwayland_xtest_ok_ = false;
-    bool first_key_logged_ = false;
-
-    // Cleanly separated fallback /dev/uinput devices
+    // Pre-warmed Sunshine/inputtino-style kernel /dev/uinput USB-profile devices
     int uinput_kbd_fd_ = -1;
     int uinput_mouse_fd_ = -1;
     int uinput_abs_fd_ = -1;

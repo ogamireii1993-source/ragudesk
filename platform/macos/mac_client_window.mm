@@ -521,7 +521,7 @@ NSString* safeNSString(const std::string& s) {
 
     NSButton* btnFiles = makeTile(@"Files", @"folder.fill", @selector(openFileManager:));
     _btnAudio = makeTile(_audioMuted ? @"Muted" : @"Audio On", @"speaker.wave.2.fill", @selector(toggleAudio:));
-    _btnLock = makeTile(@"Mouse Lock", @"cursorarrow.motionlines", @selector(toggleMouseLock:));
+    _btnLock = makeTile(@"Game Mode", @"cursorarrow.motionlines", @selector(toggleMouseLock:));
     _btnCmdCtrl = makeTile(_opts.map_cmd_to_ctrl ? @"Cmd→Ctrl" : @"Cmd=Super", @"command", @selector(toggleCmdMap:));
     _btnPrivacy = makeTile(@"Privacy", @"eye.slash.fill", @selector(togglePrivacy:));
     NSButton* btnFull = makeTile(@"Fullscreen", @"arrow.up.left.and.arrow.down.right", @selector(toggleFull:));
@@ -960,14 +960,14 @@ NSString* safeNSString(const std::string& s) {
                                     !self->_metalView.relativeMouseMode) {
                                     self->_autoLockedByHost = YES;
                                     self->_metalView.relativeMouseMode = YES;
-                                    self->_btnLock.title = @"Unlock";
+                                    self->_btnLock.title = @"Exit Game";
                                     [self updateHudTimer];
                                 }
                             } else if (vis && self->_autoLockedByHost) {
                                 self->_autoLockedByHost = NO;
                                 if (!self->_manualMouseLock && self->_metalView.relativeMouseMode) {
                                     self->_metalView.relativeMouseMode = NO;
-                                    self->_btnLock.title = @"Mouse Lock";
+                                    self->_btnLock.title = @"Game Mode";
                                     [self updateHudTimer];
                                 }
                             }
@@ -1199,7 +1199,7 @@ NSString* safeNSString(const std::string& s) {
     NSString* resTag = (_streamWidth > 0 && _streamHeight > 0)
         ? [NSString stringWithFormat:@"  ·  %u×%u", _streamWidth, _streamHeight]
         : @"";
-    NSString* lockTag = locked ? @"  ·  GAME LOCK (Ctrl+Opt+G)" : @"";
+    NSString* lockTag = locked ? @"  ·  GAME MODE (Ctrl+Opt+G)" : @"";
     if (_orbDot) {
         _orbDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
     }
@@ -1531,7 +1531,7 @@ NSString* safeNSString(const std::string& s) {
         _autoLockedByHost = NO;
     }
     _metalView.relativeMouseMode = nextLock;
-    _btnLock.title = nextLock ? @"Unlock" : @"Mouse Lock";
+    _btnLock.title = nextLock ? @"Exit Game" : @"Game Mode";
     [self.window makeFirstResponder:_metalView];
     [self updateHudTimer];
 }
@@ -1594,7 +1594,7 @@ NSString* safeNSString(const std::string& s) {
     _autoLockedByHost = NO;
     if (_metalView.relativeMouseMode) {
         _metalView.relativeMouseMode = NO;
-        _btnLock.title = @"Mouse Lock";
+        _btnLock.title = @"Game Mode";
         [self updateHudTimer];
     }
     [_metalView releaseAllPressedKeys];
