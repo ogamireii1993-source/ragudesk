@@ -55,8 +55,12 @@
 
 ### Key Features
 
-- **Real 60–120 FPS with ultra-low latency**: Direct **Metal** rendering from `CVPixelBuffer` NV12 (BT.709 GPU shader, **zero CPU copies**) on macOS and hardware **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** on Linux.
-- **Dedicated Linux Virtual Monitor (Solo / Extend)**:
+- **Real 60–120 FPS with ultra-low latency**: Direct **Metal** rendering from `CVPixelBuffer` NV12 (BT.709 GPU shader, **zero CPU copies**) on macOS and hardware **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** or native **Wayland (PipeWire + xdg-desktop-portal)** on Linux.
+- **Native Wayland & X11 Auto-Detection**:
+  - Automatically detects Wayland (`XDG_SESSION_TYPE=wayland` / `WAYLAND_DISPLAY`, or force via `--backend auto|x11|wayland` / `RAGUDESK_BACKEND`).
+  - Uses `xdg-desktop-portal` (**RemoteDesktop + ScreenCast**) with **PipeWire** low-latency frame capture (`BGRx`/`BGRA`/`RGBx`/`RGBA` + DMA-BUF) and persistent `restore_token` on **GNOME** and **KDE Plasma**, plus automatic `/dev/uinput` + `wl-clipboard` fallback on **Hyprland, Sway, and wlroots**.
+  - Read-only `wl_output` enumeration keeps startup silent with zero portal popups until a remote client connects.
+- **Dedicated Linux Virtual Monitor (Solo / Extend on X11)**:
   - Automatically provisions a virtual display (**VKMS** or **AMDGPU synthetic EDID** fallback).
   - Pure C++20 **VESA CVT-RBv2** modeline generator with exact even-pixel granularity (supports `1636×1024`, `1470×956`, `1512×982`, `2880×1800`, `3840×2160`, or any custom `W × H` without `cvt` 8px rounding or `--fb` mismatches).
   - Automatic compositor (**picom GLX**) and shell resync (`SIGUSR1`) on every display mode transition.
@@ -83,12 +87,13 @@ v1.2/
 │   ├── discovery.*          # LAN auto-discovery UDP beacon (port 47988)
 │   └── host_engine.*        # Capture->Encode->UDP loop, remote input & file events
 ├── platform/
-│   ├── linux/               # X11 MIT-SHM, VKMS/XRandR + CVT-RBv2, VAAPI, GTK4, SDL3
+│   ├── linux/               # X11 MIT-SHM, Wayland PipeWire/Portal + uinput, VAAPI, GTK4, SDL3
 │   └── macos/               # Metal NV12 shader, VideoToolbox, AudioToolbox, Cocoa 3-pane UI
 ├── scripts/
 │   ├── build_macos.sh       # Builds universal RaguDesk.app (--universal --dmg --install)
 │   ├── package_linux.sh     # Packages dist/RaguDesk-<ver>-linux-x86_64.tar.gz
 │   ├── setup_virtual_display.sh
+│   ├── setup_wayland_uinput.sh
 │   └── install_linux_service.sh
 └── tests/                   # Crypto RFC vectors, transport NACK/CVT tests & VAAPI benchmark
 ```
@@ -112,11 +117,12 @@ tar -xzf RaguDesk-1.2.0-linux-x86_64.tar.gz
 cd RaguDesk-1.2.0-linux-x86_64
 ./install.sh
 ```
-Runtime dependencies (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libx11 libxext libxtst libxfixes libxrandr`.
+Runtime dependencies (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libpipewire wayland wl-clipboard libx11 libxext libxtst libxfixes libxrandr`.
 
-To enable the dedicated **Linux Virtual Monitor (VKMS Solo / Extend)** without `sudo` prompts during connections:
+To enable the dedicated **Linux Virtual Monitor (X11 VKMS Solo / Extend)** or **`/dev/uinput` injection on wlroots/Hyprland/Sway** without `sudo` prompts:
 ```bash
-sudo bash scripts/setup_virtual_display.sh
+sudo bash scripts/setup_virtual_display.sh     # X11 VKMS
+sudo bash scripts/setup_wayland_uinput.sh      # Wayland wlroots / Hyprland / Sway
 ```
 
 ---

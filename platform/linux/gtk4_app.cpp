@@ -4,9 +4,8 @@
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
 #include "ffmpeg_encoder.hpp"
+#include "linux_backend.hpp"
 #include "pulse_audio.hpp"
-#include "x11_capture.hpp"
-#include "x11_input.hpp"
 
 #include <gtk/gtk.h>
 #include <glib-unix.h>
@@ -794,14 +793,13 @@ void start_or_stop_host(AppState* st, bool enable) {
         return;
     }
 
-    auto cap = std::make_unique<novadesk::X11ScreenCapture>();
+    auto backend = novadesk::create_linux_host_backend(false);
     auto enc = std::make_unique<novadesk::FFmpegVideoEncoder>();
-    auto inp = std::make_unique<novadesk::X11InputInjector>();
     auto aud = std::make_unique<novadesk::PulseAudioCapture>();
-    auto clip = std::make_unique<novadesk::X11Clipboard>();
 
     st->host = std::make_unique<novadesk::HostEngine>(
-        std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
+        std::move(backend.capture), std::move(enc), std::move(backend.input),
+        std::move(aud), std::move(backend.clipboard));
     st->host->on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
         handle_file_transfer_event(st, ev);
     };
@@ -1185,9 +1183,13 @@ gboolean on_ui_tick(gpointer user_data) {
     if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), tstr.c_str());
 
     if (st->settings_vdisp_label) {
-        bool vkms_loaded = std::filesystem::exists("/sys/module/vkms");
-        gtk_label_set_text(GTK_LABEL(st->settings_vdisp_label),
-                           vkms_loaded ? "VKMS Active (CVT-RBv2 exact)" : "VKMS Helper Ready");
+        if (novadesk::detect_linux_display_backend() == novadesk::LinuxDisplayBackend::Wayland) {
+            gtk_label_set_text(GTK_LABEL(st->settings_vdisp_label), "Wayland (PipeWire + Portal)");
+        } else {
+            bool vkms_loaded = std::filesystem::exists("/sys/module/vkms");
+            gtk_label_set_text(GTK_LABEL(st->settings_vdisp_label),
+                               vkms_loaded ? "VKMS Active (CVT-RBv2 exact)" : "VKMS Helper Ready");
+        }
     }
 
     // Discovered LAN hosts
@@ -1466,7 +1468,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(st->quit_confirm_box), qc_btns);
     gtk_widget_set_visible(st->quit_confirm_box, FALSE);
 
-    GtkWidget* footer = gtk_label_new("ChaCha20 · VideoToolbox · VAAPI · VKMS");
+    GtkWidget* footer = gtk_label_new("ChaCha20 · VAAPI · X11 / Wayland");
     gtk_widget_add_css_class(footer, "footer-cap");
     gtk_widget_set_halign(footer, GTK_ALIGN_START);
 
@@ -1925,12 +1927,13 @@ gboolean on_unix_quit(gpointer user_data) {
 } // namespace
 
 int main(int argc, char** argv) {
-    novadesk::ensure_x11_threads();
     AppState state;
     state.exe_dir = get_self_dir();
     {
-        novadesk::X11ScreenCapture probe;
-        state.displays = probe.list_displays();
+        auto probe = novadesk::create_linux_host_backend(true);
+        if (probe.capture) {
+            state.displays = probe.capture->list_displays();
+        }
     }
     GtkApplication* app = gtk_application_new("com.ragudesk.app", G_APPLICATION_DEFAULT_FLAGS);
     state.app = app;

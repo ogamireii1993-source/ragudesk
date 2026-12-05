@@ -76,6 +76,7 @@ public:
     virtual void destroy_virtual_display() {}
     virtual bool has_virtual_display() const { return false; }
     virtual std::string virtual_display_backend_name() const { return "none"; }
+    virtual void end_session() {}
 };
 
 class IVideoEncoder {

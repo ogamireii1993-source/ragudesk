@@ -1,0 +1,109 @@
+#pragma once
+
+#include "../interfaces.hpp"
+#include "wayland_portal.hpp"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+struct pw_thread_loop;
+struct pw_context;
+struct pw_core;
+struct pw_stream;
+struct pw_stream_events;
+struct spa_pod;
+
+namespace novadesk {
+
+// Pixel-row conversion helper exposed for unit testing.
+// Supports SPA_VIDEO_FORMAT_BGRx (7), RGBx (8), RGBA (11), BGRA (12).
+void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
+                                 uint32_t width, uint32_t spa_video_format);
+
+class WaylandScreenCapture : public IScreenCapture {
+public:
+    explicit WaylandScreenCapture(std::shared_ptr<WaylandPortalSession> portal = nullptr);
+    ~WaylandScreenCapture() override;
+
+    std::vector<RemoteDisplayInfo> list_displays() override;
+    bool select_display(uint16_t index) override;
+    bool capture_frame(CapturedFrame& out_frame) override;
+    bool query_cursor(CursorImage& out_cursor, uint32_t& last_serial) override;
+    void set_privacy_mode(bool enabled) override;
+    bool set_resolution(uint16_t width, uint16_t height) override;
+    void restore_resolution() override;
+    bool ensure_virtual_display(uint16_t width,
+                                uint16_t height,
+                                uint16_t refresh_hz,
+                                bool solo_mode,
+                                RemoteDisplayInfo* out_info = nullptr) override;
+    void destroy_virtual_display() override;
+    bool has_virtual_display() const override;
+    std::string virtual_display_backend_name() const override;
+    void end_session() override;
+
+    // PipeWire internal callbacks invoked from pw_thread_loop thread.
+    void on_pw_state_changed(int old_state, int new_state, const char* error);
+    void on_pw_param_changed(uint32_t id, const spa_pod* param);
+    void on_pw_process();
+
+private:
+    bool ensure_pipewire_started();
+    void stop_pipewire();
+
+    std::shared_ptr<WaylandPortalSession> portal_;
+
+    mutable std::mutex state_mu_;
+    uint16_t selected_index_ = 0;
+    uint32_t target_node_id_ = 0;
+    bool paused_ = false;
+    bool cursor_hidden_sent_ = false;
+
+    pw_thread_loop* pw_loop_ = nullptr;
+    pw_context* pw_ctx_ = nullptr;
+    pw_core* pw_core_ = nullptr;
+    pw_stream* pw_stream_ = nullptr;
+    pw_stream_events* pw_events_ = nullptr;
+    std::atomic<bool> stream_broken_{false};
+    std::atomic<bool> stream_ready_{false};
+
+    std::mutex frame_mu_;
+    std::condition_variable frame_cv_;
+    uint32_t neg_format_ = 0;
+    uint32_t neg_w_ = 0;
+    uint32_t neg_h_ = 0;
+    uint64_t frame_seq_ = 0;
+    uint64_t last_delivered_seq_ = 0;
+    bool has_frame_ = false;
+    std::vector<uint8_t> latest_bgra_;
+    std::vector<uint8_t> deliver_bgra_;
+};
+
+class WaylandClipboard : public IClipboard {
+public:
+    WaylandClipboard() = default;
+    ~WaylandClipboard() override;
+
+    void start(std::function<void(const std::string&)> on_local_change) override;
+    void stop() override;
+    void set_text(const std::string& text) override;
+
+private:
+    void run();
+
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+    std::function<void(const std::string&)> on_change_;
+
+    std::mutex mu_;
+    std::string last_seen_text_;
+    bool has_wl_tools_ = false;
+};
+
+} // namespace novadesk

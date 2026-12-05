@@ -235,6 +235,7 @@ void HostEngine::stop_active_session() {
             capture_->restore_resolution();
             log("Restored native host display resolution");
         }
+        capture_->end_session();
     }
     file_rx_.clear();
     {

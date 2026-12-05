@@ -14,7 +14,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-Environment=DISPLAY=:0
+PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR
 ExecStart=${ROOT_DIR}/build/ragudesk-host --fps 60 --bitrate 25 --codec h264
 Restart=on-failure
 RestartSec=3

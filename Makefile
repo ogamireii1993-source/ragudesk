@@ -19,6 +19,10 @@ LINUX_HOST_SRCS := \
 	platform/linux/x11_virtual_display.cpp \
 	platform/linux/x11_capture.cpp \
 	platform/linux/x11_input.cpp \
+	platform/linux/wayland_portal.cpp \
+	platform/linux/wayland_capture.cpp \
+	platform/linux/wayland_input.cpp \
+	platform/linux/linux_backend.cpp \
 	platform/linux/ffmpeg_encoder.cpp \
 	platform/linux/pulse_audio.cpp
 
@@ -34,6 +38,8 @@ LINUX_CLIENT_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_CLIENT_SRCS))
 FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil libswscale)
 FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavutil libswscale)
 X11_LIBS      := $(shell pkg-config --libs x11 xext xtst xfixes xrandr)
+WAYLAND_CFLAGS := $(shell pkg-config --cflags libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client)
+WAYLAND_LIBS   := $(shell pkg-config --libs libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client)
 PULSE_LIBS    := $(shell pkg-config --libs libpulse-simple)
 SDL3_CFLAGS   := $(shell pkg-config --cflags sdl3)
 SDL3_LIBS     := $(shell pkg-config --libs sdl3)
@@ -55,6 +61,14 @@ $(OBJ)/core/%.o: core/%.cpp
 $(OBJ)/platform/linux/x11_%.o: platform/linux/x11_%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/wayland_%.o: platform/linux/wayland_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/linux_backend.o: platform/linux/linux_backend.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/ffmpeg_%.o: platform/linux/ffmpeg_%.cpp
 	@mkdir -p $(dir $@)
@@ -82,7 +96,7 @@ $(OBJ)/platform/linux/gtk4_app.o: platform/linux/gtk4_app.cpp
 
 $(BUILD)/ragudesk-host: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/linux_host_main.o
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
 
 $(BUILD)/ragudesk-client: $(CORE_OBJS) $(LINUX_CLIENT_OBJS) $(OBJ)/platform/linux/linux_client_main.o
 	@mkdir -p $(BUILD)
@@ -90,7 +104,7 @@ $(BUILD)/ragudesk-client: $(CORE_OBJS) $(LINUX_CLIENT_OBJS) $(OBJ)/platform/linu
 
 $(BUILD)/ragudesk: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/gtk4_app.o
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
 
 $(BUILD)/test_crypto: $(CORE_OBJS) tests/test_crypto.cpp
 	@mkdir -p $(BUILD)
@@ -100,13 +114,18 @@ $(BUILD)/test_transport: $(CORE_OBJS) tests/test_transport.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(BUILD)/test_wayland_backend: $(CORE_OBJS) $(LINUX_HOST_OBJS) tests/test_wayland_backend.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+
 $(BUILD)/test_loopback_bench: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_loopback_bench.cpp
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
 
-tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_loopback_bench
+tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
 	./$(BUILD)/test_crypto
 	./$(BUILD)/test_transport
+	./$(BUILD)/test_wayland_backend
 	./$(BUILD)/test_loopback_bench
 
 macos:

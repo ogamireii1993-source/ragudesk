@@ -1,0 +1,894 @@
+#include "wayland_capture.hpp"
+
+extern "C" {
+#include <pipewire/pipewire.h>
+#include <spa/buffer/meta.h>
+#include <spa/param/video/format-utils.h>
+#include <spa/param/video/raw-utils.h>
+#include <spa/pod/builder.h>
+#include <wayland-client.h>
+}
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <iostream>
+#include <linux/dma-buf.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace novadesk {
+
+namespace {
+
+uint64_t now_us() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+void ensure_pw_init() {
+    static std::once_flag once;
+    std::call_once(once, []() { pw_init(nullptr, nullptr); });
+}
+
+bool find_executable_in_path(const char* name) {
+    if (!name || !*name) return false;
+    const char* path_env = std::getenv("PATH");
+    if (!path_env) return false;
+    std::string paths(path_env);
+    size_t pos = 0;
+    while (pos <= paths.size()) {
+        size_t colon = paths.find(':', pos);
+        std::string dir = (colon == std::string::npos) ? paths.substr(pos) : paths.substr(pos, colon - pos);
+        if (!dir.empty()) {
+            std::string full = dir + "/" + name;
+            if (::access(full.c_str(), X_OK) == 0) return true;
+        }
+        if (colon == std::string::npos) break;
+        pos = colon + 1;
+    }
+    return false;
+}
+
+bool run_cmd_capture(const char* prog, const std::vector<std::string>& args,
+                     std::string* out_stdout, const std::string* stdin_data) {
+    int out_pipe[2] = {-1, -1};
+    int in_pipe[2] = {-1, -1};
+    if (out_stdout && ::pipe(out_pipe) != 0) return false;
+    if (stdin_data && ::pipe(in_pipe) != 0) {
+        if (out_pipe[0] >= 0) {
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+        }
+        return false;
+    }
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        if (out_pipe[0] >= 0) {
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+        }
+        if (in_pipe[0] >= 0) {
+            ::close(in_pipe[0]);
+            ::close(in_pipe[1]);
+        }
+        return false;
+    }
+
+    if (pid == 0) {
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (out_stdout) {
+            ::dup2(out_pipe[1], STDOUT_FILENO);
+            ::close(out_pipe[0]);
+            ::close(out_pipe[1]);
+        } else if (devnull >= 0) {
+            ::dup2(devnull, STDOUT_FILENO);
+        }
+        if (stdin_data) {
+            ::dup2(in_pipe[0], STDIN_FILENO);
+            ::close(in_pipe[0]);
+            ::close(in_pipe[1]);
+        } else if (devnull >= 0) {
+            ::dup2(devnull, STDIN_FILENO);
+        }
+        if (devnull >= 0) {
+            ::dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) ::close(devnull);
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char*>(prog));
+        for (const auto& a : args) {
+            argv.push_back(const_cast<char*>(a.c_str()));
+        }
+        argv.push_back(nullptr);
+        ::execvp(prog, argv.data());
+        ::_exit(127);
+    }
+
+    if (out_pipe[1] >= 0) ::close(out_pipe[1]);
+    if (in_pipe[0] >= 0) ::close(in_pipe[0]);
+
+    if (stdin_data) {
+        size_t off = 0;
+        while (off < stdin_data->size()) {
+            ssize_t w = ::write(in_pipe[1], stdin_data->data() + off, stdin_data->size() - off);
+            if (w <= 0) break;
+            off += static_cast<size_t>(w);
+        }
+        ::close(in_pipe[1]);
+    }
+
+    if (out_stdout) {
+        out_stdout->clear();
+        char buf[4096];
+        constexpr size_t kMaxClipBytes = 256 * 1024;
+        while (out_stdout->size() < kMaxClipBytes) {
+            ssize_t r = ::read(out_pipe[0], buf, sizeof(buf));
+            if (r <= 0) break;
+            out_stdout->append(buf, static_cast<size_t>(r));
+        }
+        ::close(out_pipe[0]);
+    }
+
+    int st = 0;
+    ::waitpid(pid, &st, 0);
+    return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+}
+
+// ============================================================================
+// Read-only Wayland wl_output v4 enumeration (never pops up portal dialogs)
+// ============================================================================
+struct WlOutputProbe {
+    wl_output* proxy = nullptr;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    uint16_t refresh_hz = 60;
+    int32_t scale = 1;
+    std::string name;
+};
+
+struct WlProbeState {
+    std::vector<std::unique_ptr<WlOutputProbe>> outputs;
+};
+
+void wl_out_geometry(void* data, wl_output*, int32_t x, int32_t y, int32_t, int32_t,
+                     int32_t, const char*, const char*, int32_t) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    o->x = x;
+    o->y = y;
+}
+
+void wl_out_mode(void* data, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t refresh_mhz) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if ((flags & WL_OUTPUT_MODE_CURRENT) || o->width == 0) {
+        if (w > 0) o->width = static_cast<uint16_t>(w);
+        if (h > 0) o->height = static_cast<uint16_t>(h);
+        if (refresh_mhz > 0) {
+            o->refresh_hz = static_cast<uint16_t>(std::clamp((refresh_mhz + 500) / 1000, 15, 240));
+        }
+    }
+}
+
+void wl_out_done(void*, wl_output*) {}
+
+void wl_out_scale(void* data, wl_output*, int32_t factor) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (factor > 0) o->scale = factor;
+}
+
+void wl_out_name(void* data, wl_output*, const char* name) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (name && *name) o->name = name;
+}
+
+void wl_out_description(void* data, wl_output*, const char* desc) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (o->name.empty() && desc && *desc) o->name = desc;
+}
+
+const wl_output_listener kWlOutputListener = {
+    wl_out_geometry,
+    wl_out_mode,
+    wl_out_done,
+    wl_out_scale,
+    wl_out_name,
+    wl_out_description,
+};
+
+void wl_reg_global(void* data, wl_registry* reg, uint32_t name,
+                   const char* iface, uint32_t version) {
+    auto* st = static_cast<WlProbeState*>(data);
+    if (std::strcmp(iface, wl_output_interface.name) == 0) {
+        uint32_t bind_ver = std::min<uint32_t>(version, 4u);
+        auto* proxy = static_cast<wl_output*>(
+            wl_registry_bind(reg, name, &wl_output_interface, bind_ver));
+        if (proxy) {
+            auto item = std::make_unique<WlOutputProbe>();
+            item->proxy = proxy;
+            wl_output_add_listener(proxy, &kWlOutputListener, item.get());
+            st->outputs.push_back(std::move(item));
+        }
+    }
+}
+
+void wl_reg_global_remove(void*, wl_registry*, uint32_t) {}
+
+const wl_registry_listener kWlRegistryListener = {
+    wl_reg_global,
+    wl_reg_global_remove,
+};
+
+std::vector<RemoteDisplayInfo> probe_wayland_outputs() {
+    std::vector<RemoteDisplayInfo> out;
+    wl_display* dpy = wl_display_connect(nullptr);
+    if (!dpy) return out;
+
+    WlProbeState state;
+    wl_registry* reg = wl_display_get_registry(dpy);
+    if (reg) {
+        wl_registry_add_listener(reg, &kWlRegistryListener, &state);
+        wl_display_roundtrip(dpy); // enumerate globals
+        wl_display_roundtrip(dpy); // flush wl_output geometry/mode/name events
+    }
+
+    uint16_t idx = 0;
+    for (auto& item : state.outputs) {
+        if (item->width > 0 && item->height > 0) {
+            RemoteDisplayInfo info;
+            info.index = idx++;
+            info.x = item->x;
+            info.y = item->y;
+            info.width = item->width;
+            info.height = item->height;
+            info.refresh_hz = item->refresh_hz ? item->refresh_hz : 60;
+            info.is_primary = (info.index == 0) ? 1 : 0;
+            info.name = item->name.empty() ? ("Wayland-" + std::to_string(info.index + 1)) : item->name;
+            out.push_back(std::move(info));
+        }
+        if (item->proxy) wl_output_destroy(item->proxy);
+    }
+    if (reg) wl_registry_destroy(reg);
+    wl_display_disconnect(dpy);
+    return out;
+}
+
+// PipeWire C callbacks trampolined into WaylandScreenCapture
+void pw_on_state_changed(void* userdata, pw_stream_state old_st,
+                         pw_stream_state new_st, const char* error) {
+    auto* self = static_cast<WaylandScreenCapture*>(userdata);
+    if (self) self->on_pw_state_changed(static_cast<int>(old_st), static_cast<int>(new_st), error);
+}
+
+void pw_on_param_changed(void* userdata, uint32_t id, const spa_pod* param) {
+    auto* self = static_cast<WaylandScreenCapture*>(userdata);
+    if (self) self->on_pw_param_changed(id, param);
+}
+
+void pw_on_process(void* userdata) {
+    auto* self = static_cast<WaylandScreenCapture*>(userdata);
+    if (self) self->on_pw_process();
+}
+
+const spa_pod* build_format_pod(spa_pod_builder* b) {
+    spa_pod_frame obj_f{};
+    spa_pod_builder_push_object(b, &obj_f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
+    spa_pod_builder_add(b,
+                        SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+                        SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                        0);
+
+    // Accepted pixel formats: BGRx preferred (zero copy), BGRA, RGBx, RGBA
+    spa_pod_frame fmt_f{};
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_format, 0);
+    spa_pod_builder_push_choice(b, &fmt_f, SPA_CHOICE_Enum, 0);
+    spa_pod_builder_id(b, SPA_VIDEO_FORMAT_BGRx);
+    spa_pod_builder_id(b, SPA_VIDEO_FORMAT_BGRx);
+    spa_pod_builder_id(b, SPA_VIDEO_FORMAT_BGRA);
+    spa_pod_builder_id(b, SPA_VIDEO_FORMAT_RGBx);
+    spa_pod_builder_id(b, SPA_VIDEO_FORMAT_RGBA);
+    spa_pod_builder_pop(b, &fmt_f);
+
+    // Resolution range
+    spa_pod_frame size_f{};
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_size, 0);
+    spa_pod_builder_push_choice(b, &size_f, SPA_CHOICE_Range, 0);
+    spa_rectangle def_sz{1920, 1080};
+    spa_rectangle min_sz{64, 64};
+    spa_rectangle max_sz{7680, 4320};
+    spa_pod_builder_rectangle(b, def_sz.width, def_sz.height);
+    spa_pod_builder_rectangle(b, min_sz.width, min_sz.height);
+    spa_pod_builder_rectangle(b, max_sz.width, max_sz.height);
+    spa_pod_builder_pop(b, &size_f);
+
+    // Framerate range
+    spa_pod_frame fps_f{};
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_framerate, 0);
+    spa_pod_builder_push_choice(b, &fps_f, SPA_CHOICE_Range, 0);
+    spa_fraction def_fps{60, 1};
+    spa_fraction min_fps{0, 1};
+    spa_fraction max_fps{240, 1};
+    spa_pod_builder_fraction(b, def_fps.num, def_fps.denom);
+    spa_pod_builder_fraction(b, min_fps.num, min_fps.denom);
+    spa_pod_builder_fraction(b, max_fps.num, max_fps.denom);
+    spa_pod_builder_pop(b, &fps_f);
+
+    return static_cast<const spa_pod*>(spa_pod_builder_pop(b, &obj_f));
+}
+
+} // namespace
+
+void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
+                                 uint32_t width, uint32_t spa_video_format) {
+    if (!src || !dst || width == 0) return;
+    if (spa_video_format == SPA_VIDEO_FORMAT_RGBx || spa_video_format == SPA_VIDEO_FORMAT_RGBA) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const uint8_t* s = src + static_cast<size_t>(x) * 4;
+            uint8_t* d = dst + static_cast<size_t>(x) * 4;
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = (spa_video_format == SPA_VIDEO_FORMAT_RGBx) ? 0xFF : s[3];
+        }
+    } else {
+        // BGRx or BGRA matches AV_PIX_FMT_BGRA byte order [B, G, R, A]
+        std::memcpy(dst, src, static_cast<size_t>(width) * 4);
+        if (spa_video_format == SPA_VIDEO_FORMAT_BGRx) {
+            for (uint32_t x = 0; x < width; ++x) {
+                dst[static_cast<size_t>(x) * 4 + 3] = 0xFF;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// WaylandScreenCapture
+// ============================================================================
+WaylandScreenCapture::WaylandScreenCapture(std::shared_ptr<WaylandPortalSession> portal)
+    : portal_(portal ? std::move(portal) : std::make_shared<WaylandPortalSession>()) {}
+
+WaylandScreenCapture::~WaylandScreenCapture() {
+    stop_pipewire();
+    if (portal_) portal_->close();
+}
+
+std::vector<RemoteDisplayInfo> WaylandScreenCapture::list_displays() {
+    // 1. If PipeWire stream has active negotiated dimensions, return authoritative portal stream(s)
+    {
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        if (neg_w_ > 0 && neg_h_ > 0 && portal_ && portal_->is_active()) {
+            auto pstreams = portal_->streams();
+            std::vector<RemoteDisplayInfo> out;
+            uint16_t idx = 0;
+            for (const auto& ps : pstreams) {
+                RemoteDisplayInfo d;
+                d.index = idx++;
+                d.x = ps.x;
+                d.y = ps.y;
+                d.width = static_cast<uint16_t>(ps.width ? ps.width : neg_w_);
+                d.height = static_cast<uint16_t>(ps.height ? ps.height : neg_h_);
+                d.refresh_hz = 60;
+                d.is_primary = (d.index == 0) ? 1 : 0;
+                d.name = (ps.source_type == 4 ? "Virtual-" : "Wayland-") + std::to_string(d.index + 1);
+                out.push_back(std::move(d));
+            }
+            if (!out.empty()) return out;
+        }
+    }
+
+    // 2. Otherwise read-only Wayland wl_output probe (zero portal popups)
+    auto probed = probe_wayland_outputs();
+    if (!probed.empty()) return probed;
+
+    RemoteDisplayInfo fallback;
+    fallback.index = 0;
+    fallback.x = 0;
+    fallback.y = 0;
+    fallback.width = 1920;
+    fallback.height = 1080;
+    fallback.refresh_hz = 60;
+    fallback.is_primary = 1;
+    fallback.name = "Wayland Display";
+    return {fallback};
+}
+
+bool WaylandScreenCapture::select_display(uint16_t index) {
+    uint32_t new_node = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        selected_index_ = index;
+        if (portal_ && portal_->is_active()) {
+            auto ps = portal_->active_stream(index);
+            new_node = ps.node_id;
+            if (new_node == target_node_id_) return true;
+        } else {
+            return true;
+        }
+    }
+    if (new_node != 0) {
+        stop_pipewire();
+        std::lock_guard<std::mutex> lk(state_mu_);
+        target_node_id_ = new_node;
+    }
+    return true;
+}
+
+void WaylandScreenCapture::end_session() {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    cursor_hidden_sent_ = false;
+    if (pw_loop_ && pw_stream_ && !paused_) {
+        pw_thread_loop_lock(pw_loop_);
+        pw_stream_set_active(pw_stream_, false);
+        pw_thread_loop_unlock(pw_loop_);
+        paused_ = true;
+    }
+}
+
+void WaylandScreenCapture::stop_pipewire() {
+    pw_thread_loop* loop = nullptr;
+    pw_stream* stream = nullptr;
+    pw_core* core = nullptr;
+    pw_context* ctx = nullptr;
+    pw_stream_events* ev = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        loop = pw_loop_;
+        stream = pw_stream_;
+        core = pw_core_;
+        ctx = pw_ctx_;
+        ev = pw_events_;
+        pw_loop_ = nullptr;
+        pw_stream_ = nullptr;
+        pw_core_ = nullptr;
+        pw_ctx_ = nullptr;
+        pw_events_ = nullptr;
+        paused_ = false;
+    }
+
+    if (loop) {
+        pw_thread_loop_lock(loop);
+        if (stream) {
+            pw_stream_destroy(stream);
+        }
+        if (core) {
+            pw_core_disconnect(core);
+        }
+        if (ctx) {
+            pw_context_destroy(ctx);
+        }
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_stop(loop);
+        pw_thread_loop_destroy(loop);
+    }
+    delete ev;
+    stream_ready_ = false;
+    stream_broken_ = false;
+}
+
+bool WaylandScreenCapture::ensure_pipewire_started() {
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (pw_stream_ && !stream_broken_.load()) {
+            if (paused_ && pw_loop_) {
+                pw_thread_loop_lock(pw_loop_);
+                pw_stream_set_active(pw_stream_, true);
+                pw_thread_loop_unlock(pw_loop_);
+                paused_ = false;
+            }
+            return true;
+        }
+    }
+
+    if (stream_broken_.load()) {
+        stop_pipewire();
+    }
+
+    if (!portal_ || !portal_->ensure_started(false)) {
+        return false;
+    }
+
+    int fd = portal_->dup_pipewire_fd();
+    if (fd < 0) return false;
+
+    uint16_t sel_idx = 0;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        sel_idx = selected_index_;
+    }
+    auto pstream = portal_->active_stream(sel_idx);
+    if (pstream.node_id == 0) {
+        ::close(fd);
+        return false;
+    }
+
+    ensure_pw_init();
+
+    pw_thread_loop* loop = pw_thread_loop_new("ragudesk-pw", nullptr);
+    if (!loop) {
+        ::close(fd);
+        return false;
+    }
+    pw_context* ctx = pw_context_new(pw_thread_loop_get_loop(loop), nullptr, 0);
+    if (!ctx) {
+        pw_thread_loop_destroy(loop);
+        ::close(fd);
+        return false;
+    }
+
+    pw_thread_loop_lock(loop);
+    if (pw_thread_loop_start(loop) < 0) {
+        pw_context_destroy(ctx);
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_destroy(loop);
+        ::close(fd);
+        return false;
+    }
+
+    pw_core* core = pw_context_connect_fd(ctx, fd, nullptr, 0);
+    if (!core) {
+        pw_context_destroy(ctx);
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_stop(loop);
+        pw_thread_loop_destroy(loop);
+        return false;
+    }
+
+    auto* ev = new pw_stream_events{};
+    ev->version = PW_VERSION_STREAM_EVENTS;
+    ev->state_changed = pw_on_state_changed;
+    ev->param_changed = pw_on_param_changed;
+    ev->process = pw_on_process;
+
+    pw_properties* props = pw_properties_new(
+        PW_KEY_MEDIA_TYPE, "Video",
+        PW_KEY_MEDIA_CATEGORY, "Capture",
+        PW_KEY_MEDIA_ROLE, "Screen",
+        nullptr);
+
+    pw_stream* stream = pw_stream_new(core, "ragudesk-screencast", props);
+    if (!stream) {
+        delete ev;
+        pw_core_disconnect(core);
+        pw_context_destroy(ctx);
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_stop(loop);
+        pw_thread_loop_destroy(loop);
+        return false;
+    }
+
+    pw_stream_add_listener(stream, nullptr, ev, this);
+
+    uint8_t pod_buf[1024];
+    spa_pod_builder b{};
+    spa_pod_builder_init(&b, pod_buf, sizeof(pod_buf));
+    const spa_pod* params[1] = {build_format_pod(&b)};
+
+    pw_stream_flags flags = static_cast<pw_stream_flags>(
+        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
+    int rc = pw_stream_connect(stream, PW_DIRECTION_INPUT, pstream.node_id, flags, params, 1);
+    if (rc < 0) {
+        pw_stream_destroy(stream);
+        delete ev;
+        pw_core_disconnect(core);
+        pw_context_destroy(ctx);
+        pw_thread_loop_unlock(loop);
+        pw_thread_loop_stop(loop);
+        pw_thread_loop_destroy(loop);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        pw_loop_ = loop;
+        pw_ctx_ = ctx;
+        pw_core_ = core;
+        pw_stream_ = stream;
+        pw_events_ = ev;
+        target_node_id_ = pstream.node_id;
+        paused_ = false;
+        stream_broken_ = false;
+    }
+    pw_thread_loop_unlock(loop);
+    return true;
+}
+
+void WaylandScreenCapture::on_pw_state_changed(int, int new_state, const char* error) {
+    auto st = static_cast<pw_stream_state>(new_state);
+    if (st == PW_STREAM_STATE_STREAMING) {
+        stream_ready_ = true;
+    } else if (st == PW_STREAM_STATE_ERROR) {
+        std::cerr << "[WaylandCapture] PipeWire stream error: "
+                  << (error ? error : "unknown") << std::endl;
+        stream_broken_ = true;
+        frame_cv_.notify_all();
+    }
+}
+
+void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param) {
+    if (!param || id != SPA_PARAM_Format) return;
+    spa_video_info_raw info{};
+    if (spa_format_video_raw_parse(param, &info) < 0) return;
+
+    if (info.size.width > 0 && info.size.height > 0) {
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        neg_format_ = static_cast<uint32_t>(info.format);
+        neg_w_ = info.size.width;
+        neg_h_ = info.size.height;
+    }
+}
+
+void WaylandScreenCapture::on_pw_process() {
+    if (!pw_stream_) return;
+
+    // Drain any queued buffers down to the newest one to prevent queue latency
+    pw_buffer* newest = nullptr;
+    while (pw_buffer* b = pw_stream_dequeue_buffer(pw_stream_)) {
+        if (newest) {
+            pw_stream_queue_buffer(pw_stream_, newest);
+        }
+        newest = b;
+    }
+    if (!newest) return;
+
+    spa_buffer* sbuf = newest->buffer;
+    if (!sbuf || sbuf->n_datas == 0) {
+        pw_stream_queue_buffer(pw_stream_, newest);
+        return;
+    }
+
+    spa_data* d = &sbuf->datas[0];
+    uint8_t* mapped_ptr = nullptr;
+    size_t mapped_len = 0;
+    bool did_mmap = false;
+
+    const uint8_t* src_base = static_cast<const uint8_t*>(d->data);
+    if (!src_base && d->type == SPA_DATA_DmaBuf && d->fd >= 0 && d->maxsize > 0) {
+        void* p = ::mmap(nullptr, d->maxsize, PROT_READ, MAP_SHARED, static_cast<int>(d->fd), 0);
+        if (p != MAP_FAILED) {
+            mapped_ptr = static_cast<uint8_t*>(p);
+            mapped_len = d->maxsize;
+            did_mmap = true;
+            dma_buf_sync sync_start{};
+            sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+            ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_start);
+            src_base = mapped_ptr;
+        }
+    }
+
+    if (src_base && d->chunk && d->chunk->size > 0) {
+        uint32_t full_w = 0, full_h = 0, fmt = 0;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            full_w = neg_w_;
+            full_h = neg_h_;
+            fmt = neg_format_;
+        }
+
+        uint32_t stride = d->chunk->stride > 0
+                              ? static_cast<uint32_t>(d->chunk->stride)
+                              : (full_w * 4);
+        if (full_w > 0 && full_h > 0 && stride >= full_w * 4) {
+            uint32_t crop_x = 0, crop_y = 0, crop_w = full_w, crop_h = full_h;
+            if (auto* crop = static_cast<spa_meta_region*>(
+                    spa_buffer_find_meta_data(sbuf, SPA_META_VideoCrop, sizeof(spa_meta_region)))) {
+                if (crop->region.size.width > 0 && crop->region.size.height > 0 &&
+                    crop->region.position.x >= 0 && crop->region.position.y >= 0 &&
+                    static_cast<uint32_t>(crop->region.position.x) + crop->region.size.width <= full_w &&
+                    static_cast<uint32_t>(crop->region.position.y) + crop->region.size.height <= full_h) {
+                    crop_x = static_cast<uint32_t>(crop->region.position.x);
+                    crop_y = static_cast<uint32_t>(crop->region.position.y);
+                    crop_w = crop->region.size.width;
+                    crop_h = crop->region.size.height;
+                }
+            }
+
+            const uint8_t* pixels = src_base + d->chunk->offset;
+            size_t avail = (d->chunk->size > 0) ? d->chunk->size : (static_cast<size_t>(full_h) * stride);
+            if (static_cast<size_t>(crop_y + crop_h - 1) * stride +
+                    static_cast<size_t>(crop_x + crop_w) * 4 <=
+                avail) {
+                std::lock_guard<std::mutex> lk(frame_mu_);
+                latest_bgra_.resize(static_cast<size_t>(crop_w) * crop_h * 4);
+                for (uint32_t y = 0; y < crop_h; ++y) {
+                    const uint8_t* row_src = pixels + static_cast<size_t>(crop_y + y) * stride +
+                                             static_cast<size_t>(crop_x) * 4;
+                    uint8_t* row_dst = latest_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
+                    convert_wayland_row_to_bgra(row_src, row_dst, crop_w, fmt);
+                }
+                neg_w_ = crop_w;
+                neg_h_ = crop_h;
+                has_frame_ = true;
+                ++frame_seq_;
+                frame_cv_.notify_one();
+            }
+        }
+    }
+
+    if (did_mmap && mapped_ptr) {
+        dma_buf_sync sync_end{};
+        sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+        ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_end);
+        ::munmap(mapped_ptr, mapped_len);
+    }
+
+    pw_stream_queue_buffer(pw_stream_, newest);
+}
+
+bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
+    if (!ensure_pipewire_started()) {
+        return false;
+    }
+
+    std::unique_lock<std::mutex> lk(frame_mu_);
+    if (frame_seq_ == last_delivered_seq_) {
+        frame_cv_.wait_for(lk, std::chrono::milliseconds(16), [&]() {
+            return frame_seq_ != last_delivered_seq_ || stream_broken_.load();
+        });
+    }
+    if (!has_frame_ || neg_w_ == 0 || neg_h_ == 0 || latest_bgra_.empty()) {
+        return false;
+    }
+
+    deliver_bgra_ = latest_bgra_;
+    last_delivered_seq_ = frame_seq_;
+    uint32_t w = neg_w_;
+    uint32_t h = neg_h_;
+    lk.unlock();
+
+    out_frame.width = w;
+    out_frame.height = h;
+    out_frame.stride = w * 4;
+    out_frame.capture_ts_us = now_us();
+    out_frame.bgra_data = deliver_bgra_.data();
+    return true;
+}
+
+bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_serial) {
+    // When portal embeds cursor into the video frames, emit one invisible cursor event
+    // so the remote viewer hides its local OS cursor instead of showing double cursors.
+    if (portal_ && portal_->is_active() && portal_->cursor_embedded()) {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (!cursor_hidden_sent_ || last_serial == 0) {
+            cursor_hidden_sent_ = true;
+            last_serial = 1;
+            out_cursor.serial = 1;
+            out_cursor.width = 0;
+            out_cursor.height = 0;
+            out_cursor.hot_x = 0;
+            out_cursor.hot_y = 0;
+            out_cursor.visible = false;
+            out_cursor.rgba.clear();
+            return true;
+        }
+    }
+    return false;
+}
+
+void WaylandScreenCapture::set_privacy_mode(bool) {}
+
+bool WaylandScreenCapture::set_resolution(uint16_t width, uint16_t height) {
+    if (width < 320 || height < 240) return false;
+    std::string mode = std::to_string(width) + "x" + std::to_string(height);
+
+    // Best-effort compositor output resize for wlroots/Hyprland/Sway/KDE if available
+    if (find_executable_in_path("hyprctl")) {
+        auto disps = list_displays();
+        if (!disps.empty() && !disps[0].name.empty()) {
+            std::string arg = disps[0].name + "," + mode + "@60,auto,1";
+            if (run_cmd_capture("hyprctl", {"keyword", "monitor", arg}, nullptr, nullptr)) {
+                return true;
+            }
+        }
+    }
+    if (find_executable_in_path("swaymsg")) {
+        if (run_cmd_capture("swaymsg", {"output", "*", "mode", mode}, nullptr, nullptr)) {
+            return true;
+        }
+    }
+    if (find_executable_in_path("wlr-randr")) {
+        auto disps = list_displays();
+        if (!disps.empty() && !disps[0].name.empty()) {
+            if (run_cmd_capture("wlr-randr", {"--output", disps[0].name, "--mode", mode}, nullptr, nullptr)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void WaylandScreenCapture::restore_resolution() {}
+
+bool WaylandScreenCapture::ensure_virtual_display(uint16_t, uint16_t, uint16_t, bool,
+                                                  RemoteDisplayInfo*) {
+    return false;
+}
+
+void WaylandScreenCapture::destroy_virtual_display() {}
+
+bool WaylandScreenCapture::has_virtual_display() const {
+    return false;
+}
+
+std::string WaylandScreenCapture::virtual_display_backend_name() const {
+    const char* cur = std::getenv("XDG_CURRENT_DESKTOP");
+    std::string d = cur ? cur : "";
+    for (char& ch : d) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    if (d.find("hyprland") != std::string::npos) return "wayland-hyprland";
+    if (d.find("sway") != std::string::npos) return "wayland-sway";
+    if (d.find("kde") != std::string::npos || d.find("plasma") != std::string::npos) return "wayland-kde";
+    if (d.find("gnome") != std::string::npos) return "wayland-gnome";
+    return "wayland-portal";
+}
+
+// ============================================================================
+// WaylandClipboard (wl-paste / wl-copy safe fork/execvp)
+// ============================================================================
+WaylandClipboard::~WaylandClipboard() {
+    stop();
+}
+
+void WaylandClipboard::start(std::function<void(const std::string&)> on_local_change) {
+    stop();
+    on_change_ = std::move(on_local_change);
+    has_wl_tools_ = find_executable_in_path("wl-paste") && find_executable_in_path("wl-copy");
+    if (!has_wl_tools_) {
+        return;
+    }
+    running_ = true;
+    thread_ = std::thread(&WaylandClipboard::run, this);
+}
+
+void WaylandClipboard::stop() {
+    running_ = false;
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void WaylandClipboard::set_text(const std::string& text) {
+    if (!has_wl_tools_ || text.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        last_seen_text_ = text;
+    }
+    run_cmd_capture("wl-copy", {"--type", "text/plain;charset=utf-8"}, nullptr, &text);
+}
+
+void WaylandClipboard::run() {
+    while (running_) {
+        std::string txt;
+        if (run_cmd_capture("wl-paste", {"--no-newline", "--type", "text/plain;charset=utf-8"}, &txt, nullptr) &&
+            !txt.empty()) {
+            bool notify = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (txt != last_seen_text_) {
+                    last_seen_text_ = txt;
+                    notify = true;
+                }
+            }
+            if (notify && on_change_) {
+                on_change_(txt);
+            }
+        }
+        for (int i = 0; i < 4 && running_; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+}
+
+} // namespace novadesk

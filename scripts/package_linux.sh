@@ -23,6 +23,9 @@ install -m 0755 build/ragudesk-client "$STAGE_DIR/bin/ragudesk-client"
 if [[ -f scripts/novadesk-vdisplay-helper ]]; then
     install -m 0755 scripts/novadesk-vdisplay-helper "$STAGE_DIR/libexec/ragudesk-vdisplay-helper"
 fi
+if [[ -f scripts/setup_wayland_uinput.sh ]]; then
+    install -m 0755 scripts/setup_wayland_uinput.sh "$STAGE_DIR/libexec/setup_wayland_uinput.sh"
+fi
 if [[ -f assets/ragudesk-icon.svg ]]; then
     cp assets/ragudesk-icon.svg "$STAGE_DIR/share/icons/ragudesk.svg"
 fi
@@ -60,11 +63,14 @@ DESKTOP
 
 echo "Installed RaguDesk into $BIN_DIR and $APP_DIR/ragudesk.desktop"
 echo ""
-echo "Optional: To enable Linux Virtual Monitor (VKMS Solo/Extend) without password prompts:"
+echo "Optional (X11): To enable Linux Virtual Monitor (VKMS Solo/Extend) without password prompts:"
 echo "  sudo install -d -m 0755 /usr/local/libexec"
 echo "  sudo install -o root -g root -m 0755 \"$PKG_DIR/libexec/ragudesk-vdisplay-helper\" /usr/local/libexec/ragudesk-vdisplay-helper"
 echo "  echo \"$(whoami) ALL=(root) NOPASSWD: /usr/local/libexec/ragudesk-vdisplay-helper\" | sudo tee /etc/sudoers.d/ragudesk-vdisplay >/dev/null"
 echo "  sudo chmod 0440 /etc/sudoers.d/ragudesk-vdisplay"
+echo ""
+echo "Optional (Wayland wlroots/Hyprland/Sway): If remote mouse/keyboard needs /dev/uinput permission:"
+echo "  sudo bash \"$PKG_DIR/libexec/setup_wayland_uinput.sh\""
 EOF
 chmod +x "$STAGE_DIR/install.sh"
 

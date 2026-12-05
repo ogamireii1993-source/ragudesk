@@ -1,9 +1,8 @@
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
 #include "ffmpeg_encoder.hpp"
+#include "linux_backend.hpp"
 #include "pulse_audio.hpp"
-#include "x11_capture.hpp"
-#include "x11_input.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -70,9 +69,16 @@ int main(int argc, char** argv) {
             opts.enable_audio = false;
         } else if (arg == "--no-encrypt") {
             opts.encrypt = false;
+        } else if (arg == "--backend" && i + 1 < argc) {
+            std::string b = argv[++i];
+            if (b == "x11" || b == "wayland") {
+                setenv("RAGUDESK_BACKEND", b.c_str(), 1);
+            } else if (b == "auto") {
+                unsetenv("RAGUDESK_BACKEND");
+            }
         } else if (arg == "-h" || arg == "--help") {
-            std::cout << "RaguDesk v1.2 Linux Host (Dedicated Virtual Display)\n"
-                      << "Usage: ragudesk-host [--pin <6digits|random>] [--port 47989] "
+            std::cout << "RaguDesk v1.2 Linux Host (X11 + Wayland Native)\n"
+                      << "Usage: ragudesk-host [--backend auto|x11|wayland] [--pin <6digits|random>] [--port 47989] "
                       << "[--fps 60] [--bitrate 15] [--codec h264|hevc|x264] [--display 0] "
                       << "[--res <WxH>] [--virtual-solo|--virtual-extend|--no-virtual-display] [--no-audio]\n";
             return 0;
@@ -82,15 +88,14 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 
-    auto cap = std::make_unique<novadesk::X11ScreenCapture>();
+    auto backend = novadesk::create_linux_host_backend(false);
     auto enc = std::make_unique<novadesk::FFmpegVideoEncoder>();
-    auto inp = std::make_unique<novadesk::X11InputInjector>();
     auto aud = std::make_unique<novadesk::PulseAudioCapture>();
-    auto clip = std::make_unique<novadesk::X11Clipboard>();
 
-    auto disps = cap->list_displays();
-    novadesk::HostEngine engine(std::move(cap), std::move(enc), std::move(inp),
-                                std::move(aud), std::move(clip));
+    auto disps = backend.capture->list_displays();
+    novadesk::HostEngine engine(std::move(backend.capture), std::move(enc),
+                                std::move(backend.input), std::move(aud),
+                                std::move(backend.clipboard));
     engine.on_log = [](const std::string& m) {
         std::cout << "[RaguDesk-Host] " << m << std::endl;
     };
@@ -105,6 +110,7 @@ int main(int argc, char** argv) {
               << "  RaguDesk v1.2 Host Ready (Zero-WebView Native)\n"
               << "=============================================\n"
               << "  Hostname : " << novadesk::get_local_hostname() << "\n"
+              << "  Backend  : " << backend.label << "\n"
               << "  LAN IP   : " << (ips.empty() ? "127.0.0.1" : ips[0]) << "\n"
               << "  TCP/UDP  : " << opts.tcp_port << " / " << opts.udp_port << "\n"
               << "  PIN      : " << engine.pin() << "\n"
