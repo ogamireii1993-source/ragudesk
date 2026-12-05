@@ -35,6 +35,10 @@
 ## Interfaz RaguOS Obsidian Precision
 
 <div align="center">
+<img src="docs/images/macos-ui.png" alt="RaguDesk macOS Cocoa & Metal 3-Pane UI" width="92%" />
+<br/>
+<sub><b>RaguDesk Client en macOS (Cocoa + Metal + VideoToolbox — 3 paneles):</b> Dispositivos emparejados en 1 clic sin PIN, descubrimiento LAN automático, panel derecho integrado de <i>File Transfers</i> con Drag & Drop E2EE y renderizado GPU NV12 zero-copy.</sub>
+<br/><br/>
 <img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 UI" width="92%" />
 <br/>
 <sub><b>RaguDesk Host en Linux (GTK4 — diseño 3 paneles):</b> Navegación lateral, tarjeta PIN con keycaps individuales, telemetría en vivo (resolución virtual CVT-RBv2, FPS, encode y bitrate), panel derecho de <i>File Transfers</i> con Drag & Drop cifrado y cierre limpio a segundo plano.</sub>
