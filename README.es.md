@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/banner.png" alt="RaguDesk v1.2.0 — Escritorio Remoto Nativo de Latencia Ultrabaja" width="100%" />
+<img src="docs/images/banner.png" alt="RaguDesk v1.2.1 — Escritorio Remoto Nativo de Latencia Ultrabaja" width="100%" />
 
 <br/><br/>
 
@@ -29,8 +29,8 @@
 
 | Plataforma | Paquete | Estado | Notas |
 |---|---|---|---|
-| **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.2.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux** (`x86_64`) | `RaguDesk-1.2.0-linux-x86_64.tar.gz` | **Disponible** | Incluye `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3) e `./install.sh`. |
+| **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.2.1-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux** (`x86_64`) | `RaguDesk-1.2.1-linux-x86_64.tar.gz` | **Disponible** | Incluye `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3) e `./install.sh`. |
 | **Windows 10 / 11** (`x64`) | — | **Coming Soon** | En desarrollo para `v1.3`: DXGI Desktop Duplication, D3D11 NV12, NVENC / AMF / QSV, audio WASAPI y driver de monitor virtual IDD. |
 
 > Descarga siempre la última compilación verificada en **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
@@ -103,7 +103,7 @@ v1.2/
 ## Instalación rápida
 
 ### macOS (`RaguDesk.app` desde `.dmg`)
-1. Descarga `RaguDesk-1.2.0-macOS-universal.dmg` desde [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Descarga `RaguDesk-1.2.1-macOS-universal.dmg` desde [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Abre el `.dmg` y arrastra **RaguDesk** a `Applications`.
 3. Si macOS muestra advertencia por firma ad-hoc local en el primer arranque:
    ```bash
@@ -113,8 +113,8 @@ v1.2/
 
 ### Linux (`x86_64` desde `.tar.gz`)
 ```bash
-tar -xzf RaguDesk-1.2.0-linux-x86_64.tar.gz
-cd RaguDesk-1.2.0-linux-x86_64
+tar -xzf RaguDesk-1.2.1-linux-x86_64.tar.gz
+cd RaguDesk-1.2.1-linux-x86_64
 ./install.sh
 ```
 Dependencias en runtime (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libpipewire wayland wl-clipboard libx11 libxext libxtst libxfixes libxrandr`.

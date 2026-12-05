@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.0)'
+        description: 'Release tag (e.g. v1.2.1)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.2.1'
 
 permissions:
   contents: write
@@ -23,7 +23,12 @@ jobs:
 
       - name: Build RaguDesk Universal DMG
         run: |
-          bash scripts/build_macos.sh --universal --dmg
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG_VER="${{ github.event.inputs.tag }}"
+            TAG_VER="${TAG_VER#v}"
+          fi
+          VERSION="$TAG_VER" bash scripts/build_macos.sh --universal --dmg
           ls -lh dist/
 
       - name: Upload macOS DMG artifact
@@ -108,17 +113,19 @@ jobs:
           cat > /tmp/release_notes.md <<'NOTES'
           ## RaguDesk — Native Ultra-Low-Latency Remote Desktop
 
-          ### Descargas incluidas
+          ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
-          - **Linux (`x86_64`)**: `RaguDesk-*-linux-x86_64.tar.gz` (ejecuta `./install.sh` tras descomprimir)
-          - **Windows (`x64`)**: **Coming Soon** *(en desarrollo para v1.3 — DXGI + D3D11 + NVENC/AMF)*
+          - **Linux (`x86_64` — X11 & Wayland)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh` / descomprime y ejecuta `./install.sh`)
+          - **Windows (`x64`)**: **Coming Soon** *(v1.3 — DXGI + D3D11 + NVENC/AMF)*
 
-          ### Novedades destacadas de v1.2.0
-          - Rebrand completo a **RaguDesk** con interfaz **Obsidian Precision** en Linux (GTK4) y macOS (Cocoa + Metal).
-          - Monitor virtual Linux con modelines **VESA CVT-RBv2** exactos a nivel de píxel par y resincronización automática de `picom` GLX.
-          - Emparejamiento 1-Click persistente, gestor de archivos bidireccional con SHA-256, audio IMA-ADPCM 48 kHz y cierre limpio a segundo plano.
+          ### Highlights / Novedades destacadas
+          - **Native Linux Wayland support / Soporte nativo Wayland en Linux**: Auto-detected alongside X11 (`--backend auto|x11|wayland` / `RAGUDESK_BACKEND`), **PipeWire + `xdg-desktop-portal`** (`RemoteDesktop` + `ScreenCast`) with persistent `restore_token` on GNOME & KDE Plasma, automatic **`/dev/uinput`** + **`wl-clipboard`** fallback on Hyprland, Sway & wlroots, and silent `wl_output` monitor probing with zero startup popups.
+          - **Coral-Obsidian 3-Pane UI**: Synchronized native macOS (Cocoa + Metal + VideoToolbox) and Linux (GTK4 + VAAPI) design with live HUD pill and Control Center.
+          - **Dedicated X11 Virtual Monitor (VKMS Solo / Extend)**: Pure C++20 exact even-pixel **VESA CVT-RBv2** modelines & automatic `picom` GLX resync.
+          - **Security & Workflow**: Ephemeral **X25519 + ChaCha20-Poly1305** E2EE, 1-Click persistent pairing, bidirectional **SHA-256** File Transfers, and 48 kHz stereo IMA-ADPCM audio.
 
-          > **Nota macOS Gatekeeper**: Al ser firma ad-hoc local, si macOS bloquea el primer inicio ejecuta `xattr -cr /Applications/RaguDesk.app`.
+          > **macOS Gatekeeper note**: First launch on ad-hoc builds may require running `xattr -cr /Applications/RaguDesk.app`.
+          > **Support RaguDesk**: [https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then

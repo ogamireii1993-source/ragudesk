@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/banner.png" alt="RaguDesk v1.2.0 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
+<img src="docs/images/banner.png" alt="RaguDesk v1.2.1 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
 
 <br/><br/>
 
@@ -29,8 +29,8 @@
 
 | Platform | Package | Status | Notes |
 |---|---|---|---|
-| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.2.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux** (`x86_64`) | `RaguDesk-1.2.0-linux-x86_64.tar.gz` | **Available** | Includes `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3), and `./install.sh`. |
+| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.2.1-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux** (`x86_64`) | `RaguDesk-1.2.1-linux-x86_64.tar.gz` | **Available** | Includes `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3), and `./install.sh`. |
 | **Windows 10 / 11** (`x64`) | — | **Coming Soon** | In development for `v1.3`: DXGI Desktop Duplication, D3D11 NV12, NVENC / AMF / QSV, WASAPI loopback, and IDD virtual display driver. |
 
 > Always grab the latest verified build from **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
@@ -103,7 +103,7 @@ v1.2/
 ## Quick Install
 
 ### macOS (`RaguDesk.app` from `.dmg`)
-1. Download `RaguDesk-1.2.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Download `RaguDesk-1.2.1-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Open the `.dmg` and drag **RaguDesk** into `Applications`.
 3. If macOS Gatekeeper warns about the ad-hoc local signature on first launch:
    ```bash
@@ -113,8 +113,8 @@ v1.2/
 
 ### Linux (`x86_64` from `.tar.gz`)
 ```bash
-tar -xzf RaguDesk-1.2.0-linux-x86_64.tar.gz
-cd RaguDesk-1.2.0-linux-x86_64
+tar -xzf RaguDesk-1.2.1-linux-x86_64.tar.gz
+cd RaguDesk-1.2.1-linux-x86_64
 ./install.sh
 ```
 Runtime dependencies (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libpipewire wayland wl-clipboard libx11 libxext libxtst libxfixes libxrandr`.
