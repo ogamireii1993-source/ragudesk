@@ -36,11 +36,19 @@ public:
     void inject_key(uint16_t hid_code, bool down, uint16_t modifiers) override;
     void release_all() override;
 
+    // Internal Wayland registry callback target.
+    void on_wlr_global(uint32_t name, const char* interface, uint32_t version);
+
 private:
     bool ensure_wlr_connection_locked();
+    void drain_wlr_events_locked();
     bool ensure_wlr_pointer_locked();
     bool ensure_wlr_keyboard_locked();
     void close_wlr_locked();
+
+    void ensure_xwayland_locked();
+    bool try_xwayland_key_locked(uint16_t evdev, bool down, unsigned long* out_focus = nullptr);
+    void close_xwayland_locked();
 
     bool ensure_uinput_kbd_locked();
     bool ensure_uinput_mouse_locked();
@@ -63,6 +71,7 @@ private:
 
     std::unordered_set<int32_t> pressed_keys_;
     std::unordered_set<int32_t> pressed_buttons_;
+    std::unordered_set<int32_t> pressed_xtest_keys_;
 
     // Native wlroots protocols (compositor-native pointer + XKB virtual keyboard)
     struct wl_display* wlr_dpy_ = nullptr;
@@ -86,6 +95,12 @@ private:
     struct xkb_context* xkb_ctx_ = nullptr;
     struct xkb_keymap* xkb_keymap_ = nullptr;
     struct xkb_state* xkb_state_ = nullptr;
+
+    // XWayland direct XTest fast-path for Proton/Wine games running inside XWayland
+    void* xwayland_dpy_ = nullptr;
+    bool xwayland_checked_ = false;
+    bool xwayland_xtest_ok_ = false;
+    bool first_key_logged_ = false;
 
     // Cleanly separated fallback /dev/uinput devices
     int uinput_kbd_fd_ = -1;

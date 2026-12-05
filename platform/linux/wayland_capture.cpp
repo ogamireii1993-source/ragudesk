@@ -935,18 +935,17 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
     std::lock_guard<std::mutex> lk(state_mu_);
     if (!xwayland_checked_) {
         xwayland_checked_ = true;
-        const char* disp = std::getenv("DISPLAY");
-        if (disp && *disp) {
-            ensure_x11_threads();
-            Display* xd = XOpenDisplay(disp);
-            if (xd) {
-                int ev = 0, err = 0;
-                if (XFixesQueryExtension(xd, &ev, &err)) {
-                    xwayland_dpy_ = xd;
-                    xwayland_xfixes_ok_ = true;
-                } else {
-                    XCloseDisplay(xd);
-                }
+        std::string disp_name;
+        Display* xd = open_live_x11_display(&disp_name);
+        if (xd) {
+            int ev = 0, err = 0;
+            if (XFixesQueryExtension(xd, &ev, &err)) {
+                xwayland_dpy_ = xd;
+                xwayland_xfixes_ok_ = true;
+                std::cout << "[WaylandCapture] Auto Game Lock monitoring XWayland on DISPLAY="
+                          << disp_name << std::endl;
+            } else {
+                XCloseDisplay(xd);
             }
         }
     }
@@ -977,6 +976,9 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
 
     if (game_cursor_hidden != last_game_cursor_hidden_) {
         last_game_cursor_hidden_ = game_cursor_hidden;
+        std::cout << "[WaylandCapture] XWayland cursor state -> "
+                  << (game_cursor_hidden ? "HIDDEN (Auto Game Lock ON)" : "VISIBLE (Auto Game Lock OFF)")
+                  << std::endl;
         ++last_serial;
         if (last_serial == 0) ++last_serial;
         out_cursor.serial = last_serial;

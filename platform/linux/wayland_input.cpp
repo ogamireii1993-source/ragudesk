@@ -1,4 +1,5 @@
 #include "wayland_input.hpp"
+#include "x11_capture.hpp"
 #include "../../core/keycodes.hpp"
 
 #include <algorithm>
@@ -11,12 +12,17 @@
 #include <iostream>
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+
+extern "C" {
+#include <X11/extensions/XTest.h>
+}
 
 namespace novadesk {
 
@@ -98,29 +104,10 @@ const wl_interface kZwpVkMgrInterface = {
     0, nullptr
 };
 
-struct WlrRegDiscover {
-    uint32_t seat_name = 0;
-    uint32_t seat_ver = 0;
-    uint32_t vp_name = 0;
-    uint32_t vp_ver = 0;
-    uint32_t vk_name = 0;
-    uint32_t vk_ver = 0;
-};
-
 void on_wlr_reg_global(void* data, wl_registry*, uint32_t name,
                        const char* interface, uint32_t version) {
-    auto* d = static_cast<WlrRegDiscover*>(data);
-    if (!interface) return;
-    if (std::strcmp(interface, wl_seat_interface.name) == 0 && d->seat_name == 0) {
-        d->seat_name = name;
-        d->seat_ver = std::min<uint32_t>(version, 1u);
-    } else if (std::strcmp(interface, kWlrVpMgrInterface.name) == 0) {
-        d->vp_name = name;
-        d->vp_ver = std::min<uint32_t>(version, 2u);
-    } else if (std::strcmp(interface, kZwpVkMgrInterface.name) == 0) {
-        d->vk_name = name;
-        d->vk_ver = std::min<uint32_t>(version, 1u);
-    }
+    auto* self = static_cast<WaylandInputInjector*>(data);
+    if (self) self->on_wlr_global(name, interface, version);
 }
 
 void on_wlr_reg_remove(void*, wl_registry*, uint32_t) {}
@@ -181,8 +168,23 @@ WaylandInputInjector::WaylandInputInjector(std::shared_ptr<WaylandPortalSession>
 WaylandInputInjector::~WaylandInputInjector() {
     release_all();
     std::lock_guard<std::mutex> lk(mu_);
+    close_xwayland_locked();
     close_wlr_locked();
     close_uinput_locked();
+}
+
+void WaylandInputInjector::on_wlr_global(uint32_t name, const char* interface, uint32_t version) {
+    if (!interface) return;
+    if (std::strcmp(interface, wl_seat_interface.name) == 0 && wlr_seat_name_ == 0) {
+        wlr_seat_name_ = name;
+        wlr_seat_ver_ = std::min<uint32_t>(version, 1u);
+    } else if (std::strcmp(interface, kWlrVpMgrInterface.name) == 0) {
+        wlr_vp_mgr_name_ = name;
+        wlr_vp_mgr_ver_ = std::min<uint32_t>(version, 2u);
+    } else if (std::strcmp(interface, kZwpVkMgrInterface.name) == 0) {
+        wlr_vk_mgr_name_ = name;
+        wlr_vk_mgr_ver_ = std::min<uint32_t>(version, 1u);
+    }
 }
 
 void WaylandInputInjector::set_display_bounds(int32_t x, int32_t y, uint32_t w, uint32_t h) {
@@ -201,6 +203,57 @@ void WaylandInputInjector::emit_event(int fd, uint16_t type, uint16_t code, int3
     ev.value = value;
     ssize_t unused = ::write(fd, &ev, sizeof(ev));
     (void)unused;
+}
+
+void WaylandInputInjector::close_xwayland_locked() {
+    if (xwayland_dpy_) {
+        XCloseDisplay(static_cast<Display*>(xwayland_dpy_));
+        xwayland_dpy_ = nullptr;
+    }
+    xwayland_xtest_ok_ = false;
+}
+
+void WaylandInputInjector::ensure_xwayland_locked() {
+    if (xwayland_checked_) return;
+    xwayland_checked_ = true;
+
+    std::string disp_name;
+    Display* xd = open_live_x11_display(&disp_name);
+    if (!xd) return;
+
+    int ev_base = 0, err_base = 0, maj = 0, min = 0;
+    if (XTestQueryExtension(xd, &ev_base, &err_base, &maj, &min)) {
+        xwayland_dpy_ = xd;
+        xwayland_xtest_ok_ = true;
+        std::cout << "[WaylandInput] XWayland XTest keyboard fast-path ready on DISPLAY="
+                  << disp_name << std::endl;
+    } else {
+        XCloseDisplay(xd);
+    }
+}
+
+bool WaylandInputInjector::try_xwayland_key_locked(uint16_t evdev, bool down, unsigned long* out_focus) {
+    ensure_xwayland_locked();
+    if (!xwayland_dpy_ || !xwayland_xtest_ok_) return false;
+
+    Display* xd = static_cast<Display*>(xwayland_dpy_);
+    Window focus_win = None;
+    int revert_to = 0;
+    XGetInputFocus(xd, &focus_win, &revert_to);
+    if (out_focus) *out_focus = static_cast<unsigned long>(focus_win);
+
+    bool was_xtest_pressed = (!down && pressed_xtest_keys_.count(static_cast<int32_t>(evdev)) > 0);
+    bool xwayland_focused = (focus_win != None && focus_win != PointerRoot);
+    if (!xwayland_focused && !was_xtest_pressed) {
+        return false;
+    }
+
+    unsigned int xk = static_cast<unsigned int>(evdev + 8);
+    XTestFakeKeyEvent(xd, xk, down ? True : False, CurrentTime);
+    XFlush(xd);
+    if (down) pressed_xtest_keys_.insert(static_cast<int32_t>(evdev));
+    else pressed_xtest_keys_.erase(static_cast<int32_t>(evdev));
+    return true;
 }
 
 void WaylandInputInjector::close_wlr_locked() {
@@ -255,8 +308,23 @@ void WaylandInputInjector::close_wlr_locked() {
     wlr_vk_mgr_ver_ = 0;
 }
 
+void WaylandInputInjector::drain_wlr_events_locked() {
+    if (!wlr_dpy_) return;
+    while (wl_display_prepare_read(wlr_dpy_) != 0) {
+        wl_display_dispatch_pending(wlr_dpy_);
+    }
+    struct pollfd pfd{ wl_display_get_fd(wlr_dpy_), POLLIN, 0 };
+    if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+        wl_display_read_events(wlr_dpy_);
+        wl_display_dispatch_pending(wlr_dpy_);
+    } else {
+        wl_display_cancel_read(wlr_dpy_);
+    }
+}
+
 bool WaylandInputInjector::ensure_wlr_connection_locked() {
     if (wlr_dpy_) {
+        drain_wlr_events_locked();
         if (wl_display_get_error(wlr_dpy_) == 0) {
             return true;
         }
@@ -276,19 +344,11 @@ bool WaylandInputInjector::ensure_wlr_connection_locked() {
         return false;
     }
 
-    WlrRegDiscover disc{};
-    wl_registry_add_listener(wlr_reg_, &kWlrRegListener, &disc);
+    wl_registry_add_listener(wlr_reg_, &kWlrRegListener, this);
     if (wl_display_roundtrip(wlr_dpy_) < 0 || wl_display_get_error(wlr_dpy_) != 0) {
         close_wlr_locked();
         return false;
     }
-
-    wlr_seat_name_ = disc.seat_name;
-    wlr_seat_ver_ = disc.seat_ver;
-    wlr_vp_mgr_name_ = disc.vp_name;
-    wlr_vp_mgr_ver_ = disc.vp_ver;
-    wlr_vk_mgr_name_ = disc.vk_name;
-    wlr_vk_mgr_ver_ = disc.vk_ver;
 
     if (wlr_seat_name_ != 0 && wlr_seat_ver_ != 0) {
         wlr_seat_ = static_cast<wl_seat*>(
@@ -746,7 +806,24 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+    unsigned long focus_win = 0;
+    if (try_xwayland_key_locked(evdev, down, &focus_win)) {
+        if (!first_key_logged_) {
+            first_key_logged_ = true;
+            std::cout << "[WaylandInput] First key hid=" << hid_code << " evdev=" << evdev
+                      << " route=xwayland-xtest focus=0x" << std::hex << focus_win << std::dec
+                      << std::endl;
+        }
+        return;
+    }
+
     if (ensure_wlr_keyboard_locked()) {
+        if (!first_key_logged_) {
+            first_key_logged_ = true;
+            std::cout << "[WaylandInput] First key hid=" << hid_code << " evdev=" << evdev
+                      << " route=zwp_virtual_keyboard_v1 x11_focus=0x" << std::hex << focus_win
+                      << std::dec << std::endl;
+        }
         uint32_t t = monotonic_ms();
         wl_proxy_marshal_flags(
             wlr_vk_, 1 /* key */, nullptr, wlr_vk_mgr_ver_, 0,
@@ -777,12 +854,25 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
 void WaylandInputInjector::release_all() {
     std::unordered_set<int32_t> keys;
     std::unordered_set<int32_t> btns;
+    std::unordered_set<int32_t> xtest_keys;
     {
         std::lock_guard<std::mutex> lk(mu_);
         keys.swap(pressed_keys_);
         btns.swap(pressed_buttons_);
+        xtest_keys.swap(pressed_xtest_keys_);
         rel_accum_x_ = 0.0f;
         rel_accum_y_ = 0.0f;
+    }
+
+    if (!xtest_keys.empty()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (xwayland_dpy_ && xwayland_xtest_ok_) {
+            Display* xd = static_cast<Display*>(xwayland_dpy_);
+            for (int32_t k : xtest_keys) {
+                XTestFakeKeyEvent(xd, static_cast<unsigned int>(k + 8), False, CurrentTime);
+            }
+            XFlush(xd);
+        }
     }
 
     if (portal_ && portal_->has_portal_keyboard()) {
@@ -790,6 +880,7 @@ void WaylandInputInjector::release_all() {
     } else {
         std::lock_guard<std::mutex> lk(mu_);
         if (wlr_vk_ && wlr_dpy_ && xkb_state_ && !keys.empty()) {
+            drain_wlr_events_locked();
             uint32_t t = monotonic_ms();
             for (int32_t k : keys) {
                 wl_proxy_marshal_flags(
@@ -819,6 +910,7 @@ void WaylandInputInjector::release_all() {
     } else {
         std::lock_guard<std::mutex> lk(mu_);
         if (wlr_vp_ && wlr_dpy_ && !btns.empty()) {
+            drain_wlr_events_locked();
             uint32_t t = monotonic_ms();
             for (int32_t b : btns) {
                 wl_proxy_marshal_flags(wlr_vp_, 2 /* button */, nullptr,

@@ -9,12 +9,15 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <sys/ipc.h>
 #include <sys/shm.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace novadesk {
 
@@ -32,6 +35,47 @@ void ensure_x11_threads() {
     std::call_once(g_x11_threads_once, []() {
         XInitThreads();
     });
+}
+
+Display* open_live_x11_display(std::string* out_display_name) {
+    ensure_x11_threads();
+    std::vector<std::string> candidates;
+    const char* env_disp = std::getenv("DISPLAY");
+    if (env_disp && *env_disp) {
+        candidates.emplace_back(env_disp);
+    }
+
+    std::vector<int> sock_nums;
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/tmp/.X11-unix", ec)) {
+        std::string name = entry.path().filename().string();
+        if (name.size() >= 2 && name[0] == 'X' &&
+            std::all_of(name.begin() + 1, name.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+            sock_nums.push_back(std::stoi(name.substr(1)));
+        }
+    }
+    std::sort(sock_nums.begin(), sock_nums.end());
+    // Prefer XWayland sockets (:1, :2, ...) over :0 if DISPLAY wasn't usable
+    for (int num : sock_nums) {
+        if (num == 0) continue;
+        std::string cand = ":" + std::to_string(num);
+        if (std::find(candidates.begin(), candidates.end(), cand) == candidates.end()) {
+            candidates.push_back(std::move(cand));
+        }
+    }
+    if (std::find(sock_nums.begin(), sock_nums.end(), 0) != sock_nums.end() &&
+        std::find(candidates.begin(), candidates.end(), ":0") == candidates.end()) {
+        candidates.emplace_back(":0");
+    }
+
+    for (const auto& cand : candidates) {
+        Display* d = XOpenDisplay(cand.c_str());
+        if (d) {
+            if (out_display_name) *out_display_name = cand;
+            return d;
+        }
+    }
+    return nullptr;
 }
 
 X11ScreenCapture::X11ScreenCapture() {

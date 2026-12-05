@@ -13,6 +13,7 @@
 namespace novadesk {
 
 void ensure_x11_threads();
+Display* open_live_x11_display(std::string* out_display_name = nullptr);
 
 class X11ScreenCapture : public IScreenCapture {
 public:
