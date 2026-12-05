@@ -44,6 +44,10 @@
 <br/>
 <sub><b>RaguDesk Client on macOS (Cocoa + Metal + VideoToolbox — 3-pane layout):</b> 1-click paired devices without re-entering PIN, automatic LAN discovery, integrated <i>File Transfers</i> drawer with encrypted Drag &amp; Drop, and zero-copy GPU NV12 rendering.</sub>
 <br/><br/>
+<img src="docs/images/macos-stream-ui.png" alt="RaguDesk Live Metal Stream HUD and Control Center" width="92%" />
+<br/>
+<sub><b>Live Session HUD &amp; Control Center (macOS → Linux):</b> Floating telemetry pill (<code>60 FPS · 2.3 ms · 1636×1024</code>), live bitrate/FPS/codec controls (<code>H.264 HW</code> / <code>HEVC HW</code>), dedicated <code>Virtual-1-1</code> display selector, audio/privacy toggles, and 1-click file transfer access.</sub>
+<br/><br/>
 <img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 3-Pane UI" width="92%" />
 <br/>
 <sub><b>RaguDesk Host on Linux (GTK4 — 3-pane layout):</b> Coral-Obsidian sidebar navigation, individual PIN keycaps, live telemetry with sparklines (exact CVT-RBv2 virtual resolution, FPS, encode latency, bitrate), integrated <i>File Transfers</i> drawer, and clean minimize-to-background.</sub>
