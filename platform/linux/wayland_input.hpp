@@ -23,6 +23,7 @@ int32_t ragudesk_button_to_evdev(uint8_t button);
 int32_t wayland_portal_wheel_steps(float& accum, float delta, bool invert_sign);
 int32_t wayland_rel_mouse_steps(float& accum, float delta);
 bool is_valid_virtual_keyboard_key(int code);
+bool is_xwayland_wine_class(const char* res_name, const char* res_class);
 
 class WaylandInputInjector : public IInputInjector {
 public:
@@ -52,6 +53,12 @@ private:
     bool ensure_uinput_abs_locked();
     void close_uinput_locked();
     void emit_event(int fd, uint16_t type, uint16_t code, int32_t value);
+
+    bool ensure_xwayland_locked();
+    void close_xwayland_locked();
+    void drain_xwayland_events_locked();
+    void promote_xwayland_wine_windows_locked(bool force_scan);
+    void recover_xwayland_click_focus_locked();
 
     std::shared_ptr<WaylandPortalSession> portal_;
     std::mutex mu_;
@@ -100,6 +107,20 @@ private:
     bool uinput_kbd_failed_ = false;
     bool uinput_mouse_failed_ = false;
     bool uinput_abs_failed_ = false;
+
+    // XWayland Wine/Proton WM_TAKE_FOCUS helper (flips WM_HINTS.input=True on ICCCM GLOBAL windows)
+    void* x11_dpy_ = nullptr;
+    void* xi_lib_ = nullptr;
+    int xi_opcode_ = -1;
+    uint64_t last_x11_connect_attempt_ms_ = 0;
+    uint64_t last_x11_scan_ms_ = 0;
+    uint64_t last_x11_raw_btn_ms_ = 0;
+    uint64_t atom_wm_protocols_ = 0;
+    uint64_t atom_wm_take_focus_ = 0;
+    uint64_t atom_net_active_window_ = 0;
+    uint64_t atom_steam_game_ = 0;
+    uint64_t atom_wine_hwnd_style_ = 0;
+    std::unordered_set<uint64_t> promoted_x11_wins_;
 };
 
 } // namespace novadesk

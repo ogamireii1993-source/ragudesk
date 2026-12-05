@@ -170,6 +170,7 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 - **Corregida caída/oscilación a 30–45 FPS en Wayland**: Se eliminó el bloqueo de `24 ms` por frame en régimen estable en `WaylandScreenCapture::capture_frame()`, se negoció `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, se movió la conversión 32-bit `RGBx/BGRx -> BGRA` fuera del mutex con triple-buffer en `O(1)` (`swap`) y se reemplazó el pacing relativo por `steady_clock::sleep_until` libre de deriva en `HostEngine`.
 - **Corregido cursor oculto o atrapado detrás del HUD / Control Center en macOS**: Se prioriza `cursor_mode = 1` (`HIDDEN`) en el portal Wayland para renderizar el cursor nativo siempre encima del menú sin doble cursor, y se añadió detección de overlays en `NDMetalView` para restaurar `[NSCursor arrowCursor]` sobre `_orbPill` y `_controlPanel`.
 - **Corregido redondeo a 8 px de `cvt` y desfase de `picom` en monitor virtual X11**: Generador puro en C++20 de modelines **VESA CVT-RBv2** exactos a nivel de píxel par más resincronización `SIGUSR1`.
+- **Corregido el foco de teclado en juegos Steam Proton/Wine bajo Wayland (`labwc` / `wlroots`)**: Detecta ventanas Wine/Proton en XWayland con `WM_TAKE_FOCUS` y `WM_HINTS.input=False` (como Overwatch) y promueve `WM_HINTS.input=True` (más recuperación segura de foco al hacer clic), permitiendo que el compositor entregue las teclas sin modificar prefijos de Wine.
 - **Corregidas desincronizaciones ABI incrementales al compilar**: Se activó el seguimiento de headers `-MMD -MP` en el [Makefile](Makefile).
 
 ---

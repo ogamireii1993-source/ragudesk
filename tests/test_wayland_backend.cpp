@@ -101,8 +101,16 @@ int main() {
     assert(!is_valid_virtual_keyboard_key(KEY_POWER));
     assert(!is_valid_virtual_keyboard_key(KEY_SLEEP));
     assert(!is_valid_virtual_keyboard_key(KEY_WAKEUP));
+    assert(!is_valid_virtual_keyboard_key(KEY_SUSPEND));
     assert(!is_valid_virtual_keyboard_key(KEY_RFKILL));
     assert(!is_valid_virtual_keyboard_key(0));
+
+    assert(is_xwayland_wine_class("steam_app_2357570", "steam_app_2357570"));
+    assert(is_xwayland_wine_class("Overwatch.exe", "overwatch.exe"));
+    assert(is_xwayland_wine_class("explorer.exe", "Wine"));
+    assert(!is_xwayland_wine_class("steamwebhelper", "steam"));
+    assert(!is_xwayland_wine_class("kitty", "kitty"));
+    assert(!is_xwayland_wine_class(nullptr, nullptr));
     std::cout << "[PASS] Evdev button, scroll axis, sub-pixel aim, and pure gaming keyboard mask\n";
 
     // 5. Safe lazy construction/destruction (must not hang or open portal dialogs)

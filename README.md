@@ -170,6 +170,7 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 - **Fixed Wayland 30–45 FPS oscillation**: Removed the blocking `24 ms` steady-state wait in `WaylandScreenCapture::capture_frame()`, advertised `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, moved 32-bit `RGBx/BGRx -> BGRA` conversion outside mutexes with `O(1)` triple-buffer swaps, and replaced relative `sleep_for` pacing in `HostEngine` with drift-free `steady_clock::sleep_until`.
 - **Fixed cursor hidden/trapped behind macOS HUD & Control Center**: Preferred `cursor_mode = 1` (`HIDDEN`) on Wayland portals so the client renders a responsive hardware cursor cleanly above overlays with zero double cursor, plus `NDMetalView` hit-testing so hovering `_orbPill` / `_controlPanel` always restores `[NSCursor arrowCursor]`.
 - **Fixed X11 virtual monitor 8 px `cvt` rounding & `picom` viewport desync**: Pure C++20 VESA **CVT-RBv2** exact even-pixel modelines plus `SIGUSR1` compositor resync.
+- **Fixed keyboard focus inside Steam Proton/Wine games on Wayland (`labwc` / `wlroots`)**: Detected XWayland Wine/Proton windows advertising `WM_TAKE_FOCUS` with `WM_HINTS.input=False` (such as Overwatch) and promoted `WM_HINTS.input=True` (plus safe click-focus fallback), letting the compositor route keyboard events directly without altering Wine prefixes.
 - **Fixed incremental header ABI skew**: Added `-MMD -MP` dependency tracking to [Makefile](Makefile).
 
 ---

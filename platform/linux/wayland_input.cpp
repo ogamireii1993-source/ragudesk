@@ -1,23 +1,30 @@
 #include "wayland_input.hpp"
 #include "../../core/keycodes.hpp"
+#include "x11_capture.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <iostream>
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
 #include <poll.h>
+#include <string>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
 
 namespace novadesk {
 
@@ -27,6 +34,118 @@ uint32_t monotonic_ms() {
     auto now = std::chrono::steady_clock::now().time_since_epoch();
     return static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+uint64_t monotonic_ms64() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+int x11_nonfatal_error_handler(Display*, XErrorEvent*) {
+    return 0;
+}
+
+struct XIEventMaskLike {
+    int deviceid;
+    int mask_len;
+    unsigned char* mask;
+};
+
+using XISelectEventsFn = int (*)(Display*, Window, XIEventMaskLike*, int);
+
+std::string to_lower_ascii(const char* s) {
+    if (!s) return {};
+    std::string out(s);
+    for (char& ch : out) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return out;
+}
+
+bool match_wine_token(const std::string& lower) {
+    if (lower.empty()) return false;
+    if (lower.rfind("steam_app_", 0) == 0) return true;
+    if (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".exe") == 0) return true;
+    if (lower.find("wine") != std::string::npos) return true;
+    if (lower.find("proton") != std::string::npos) return true;
+    return false;
+}
+
+bool x11_has_atom_property(Display* xd, Window w, Atom prop) {
+    if (!xd || w == 0 || prop == 0) return false;
+    Atom actual_type = 0;
+    int actual_format = 0;
+    unsigned long nitems = 0;
+    unsigned long bytes_after = 0;
+    unsigned char* data = nullptr;
+    int rc = XGetWindowProperty(xd, w, prop, 0, 1, False, AnyPropertyType,
+                                &actual_type, &actual_format, &nitems, &bytes_after, &data);
+    if (data) XFree(data);
+    return rc == Success && actual_type != 0 && nitems > 0;
+}
+
+bool x11_has_wm_protocol(Display* xd, Window w, Atom wm_protocols, Atom proto) {
+    if (!xd || w == 0 || wm_protocols == 0 || proto == 0) return false;
+    Atom* protos = nullptr;
+    int count = 0;
+    bool found = false;
+    if (XGetWMProtocols(xd, w, &protos, &count) && protos) {
+        for (int i = 0; i < count; ++i) {
+            if (protos[i] == proto) {
+                found = true;
+                break;
+            }
+        }
+        XFree(protos);
+    }
+    return found;
+}
+
+bool x11_is_wine_or_game_window(Display* xd, Window w, Atom steam_game, Atom wine_style) {
+    if (x11_has_atom_property(xd, w, steam_game) || x11_has_atom_property(xd, w, wine_style)) {
+        return true;
+    }
+    XClassHint ch{};
+    bool match = false;
+    if (XGetClassHint(xd, w, &ch)) {
+        match = is_xwayland_wine_class(ch.res_name, ch.res_class);
+        if (ch.res_name) XFree(ch.res_name);
+        if (ch.res_class) XFree(ch.res_class);
+    }
+    return match;
+}
+
+bool x11_promote_wm_hints_input(Display* xd, Window w) {
+    if (!xd || w == 0) return false;
+    XWMHints* hints = XGetWMHints(xd, w);
+    if (!hints) return false;
+    bool needs_update = !(hints->flags & InputHint) || !hints->input;
+    if (needs_update) {
+        hints->flags |= InputHint;
+        hints->input = True;
+        XSetWMHints(xd, w, hints);
+    }
+    XFree(hints);
+    return needs_update;
+}
+
+void x11_send_client_message(Display* xd, Window dest, Window target_win, Atom msg_type,
+                             long d0, long d1, long event_mask) {
+    XEvent ev{};
+    ev.xclient.type = ClientMessage;
+    ev.xclient.serial = 0;
+    ev.xclient.send_event = True;
+    ev.xclient.display = xd;
+    ev.xclient.window = target_win;
+    ev.xclient.message_type = msg_type;
+    ev.xclient.format = 32;
+    ev.xclient.data.l[0] = d0;
+    ev.xclient.data.l[1] = d1;
+    ev.xclient.data.l[2] = 0;
+    ev.xclient.data.l[3] = 0;
+    ev.xclient.data.l[4] = 0;
+    XSendEvent(xd, dest, False, event_mask, &ev);
 }
 
 // Inline wl_interface definitions for wlr-virtual-pointer-unstable-v1 (v2)
@@ -147,6 +266,7 @@ bool is_valid_virtual_keyboard_key(int code) {
         case KEY_POWER:     // 116
         case KEY_SLEEP:     // 142
         case KEY_WAKEUP:    // 143
+        case KEY_SUSPEND:   // 205 -> avoid udev power-switch tag
         case KEY_BLUETOOTH: // 237 -> binds rfkill-input
         case KEY_WLAN:      // 238 -> binds rfkill-input
         case KEY_UWB:       // 239 -> binds rfkill-input
@@ -157,12 +277,18 @@ bool is_valid_virtual_keyboard_key(int code) {
     }
 }
 
+bool is_xwayland_wine_class(const char* res_name, const char* res_class) {
+    return match_wine_token(to_lower_ascii(res_name)) ||
+           match_wine_token(to_lower_ascii(res_class));
+}
+
 WaylandInputInjector::WaylandInputInjector(std::shared_ptr<WaylandPortalSession> portal)
     : portal_(portal ? std::move(portal) : std::make_shared<WaylandPortalSession>()) {}
 
 WaylandInputInjector::~WaylandInputInjector() {
     release_all();
     std::lock_guard<std::mutex> lk(mu_);
+    close_xwayland_locked();
     close_wlr_locked();
     close_uinput_locked();
 }
@@ -184,6 +310,7 @@ void WaylandInputInjector::begin_session() {
         ensure_uinput_mouse_locked();
         ensure_wlr_pointer_locked();
     }
+    promote_xwayland_wine_windows_locked(true);
 }
 
 void WaylandInputInjector::on_wlr_global(uint32_t name, const char* interface, uint32_t version) {
@@ -586,6 +713,216 @@ bool WaylandInputInjector::ensure_uinput_abs_locked() {
     return true;
 }
 
+bool WaylandInputInjector::ensure_xwayland_locked() {
+    if (x11_dpy_) return true;
+
+    uint64_t now_ms = monotonic_ms64();
+    if (last_x11_connect_attempt_ms_ != 0 &&
+        (now_ms - last_x11_connect_attempt_ms_) < 2000u) {
+        return false;
+    }
+    last_x11_connect_attempt_ms_ = now_ms;
+
+    std::string disp_name;
+    Display* xd = open_live_x11_display(&disp_name);
+    if (!xd) return false;
+
+    XSetErrorHandler(x11_nonfatal_error_handler);
+    x11_dpy_ = xd;
+    atom_wm_protocols_ = XInternAtom(xd, "WM_PROTOCOLS", False);
+    atom_wm_take_focus_ = XInternAtom(xd, "WM_TAKE_FOCUS", False);
+    atom_net_active_window_ = XInternAtom(xd, "_NET_ACTIVE_WINDOW", False);
+    atom_steam_game_ = XInternAtom(xd, "STEAM_GAME", False);
+    atom_wine_hwnd_style_ = XInternAtom(xd, "_WINE_HWND_STYLE", False);
+
+    xi_lib_ = ::dlopen("libXi.so.6", RTLD_LAZY);
+    if (xi_lib_) {
+        auto pXISelectEvents = reinterpret_cast<XISelectEventsFn>(
+            ::dlsym(xi_lib_, "XISelectEvents"));
+        int xi_op = 0, xi_ev = 0, xi_err = 0;
+        if (pXISelectEvents &&
+            XQueryExtension(xd, "XInputExtension", &xi_op, &xi_ev, &xi_err)) {
+            unsigned char mask_bytes[4]{};
+            mask_bytes[15 >> 3] |= static_cast<unsigned char>(1u << (15 & 7)); // XI_RawButtonPress
+            XIEventMaskLike em{};
+            em.deviceid = 0; // XIAllDevices
+            em.mask_len = sizeof(mask_bytes);
+            em.mask = mask_bytes;
+            pXISelectEvents(xd, DefaultRootWindow(xd), &em, 1);
+            XFlush(xd);
+            xi_opcode_ = xi_op;
+        }
+    }
+
+    std::cout << "[WaylandInput] XWayland Wine/Proton focus helper attached on DISPLAY="
+              << disp_name << std::endl;
+    return true;
+}
+
+void WaylandInputInjector::close_xwayland_locked() {
+    if (x11_dpy_) {
+        XCloseDisplay(static_cast<Display*>(x11_dpy_));
+        x11_dpy_ = nullptr;
+    }
+    if (xi_lib_) {
+        ::dlclose(xi_lib_);
+        xi_lib_ = nullptr;
+    }
+    xi_opcode_ = -1;
+    last_x11_connect_attempt_ms_ = 0;
+    last_x11_scan_ms_ = 0;
+    last_x11_raw_btn_ms_ = 0;
+    atom_wm_protocols_ = 0;
+    atom_wm_take_focus_ = 0;
+    atom_net_active_window_ = 0;
+    atom_steam_game_ = 0;
+    atom_wine_hwnd_style_ = 0;
+    promoted_x11_wins_.clear();
+}
+
+void WaylandInputInjector::drain_xwayland_events_locked() {
+    if (!x11_dpy_) return;
+    Display* xd = static_cast<Display*>(x11_dpy_);
+    while (XPending(xd) > 0) {
+        XEvent ev{};
+        XNextEvent(xd, &ev);
+        if (xi_opcode_ >= 0 && ev.type == GenericEvent && ev.xcookie.extension == xi_opcode_) {
+            if (XGetEventData(xd, &ev.xcookie)) {
+                if (ev.xcookie.evtype == 15 /* XI_RawButtonPress */) {
+                    last_x11_raw_btn_ms_ = monotonic_ms64();
+                }
+                XFreeEventData(xd, &ev.xcookie);
+            }
+        }
+    }
+}
+
+void WaylandInputInjector::promote_xwayland_wine_windows_locked(bool force_scan) {
+    uint64_t now_ms = monotonic_ms64();
+    if (!force_scan && last_x11_scan_ms_ != 0 && (now_ms - last_x11_scan_ms_) < 500u) {
+        return;
+    }
+    last_x11_scan_ms_ = now_ms;
+
+    if (!ensure_xwayland_locked()) return;
+    Display* xd = static_cast<Display*>(x11_dpy_);
+    Window root = DefaultRootWindow(xd);
+
+    Window r_ret = 0, p_ret = 0;
+    Window* children = nullptr;
+    unsigned int nchildren = 0;
+    if (!XQueryTree(xd, root, &r_ret, &p_ret, &children, &nchildren) || !children) {
+        if (children) XFree(children);
+        return;
+    }
+
+    bool flushed = false;
+    for (unsigned int i = 0; i < nchildren; ++i) {
+        Window w = children[i];
+        XWindowAttributes wa{};
+        if (!XGetWindowAttributes(xd, w, &wa)) continue;
+        if (wa.map_state != IsViewable || wa.override_redirect ||
+            wa.width < 320 || wa.height < 240) {
+            continue;
+        }
+        if (!x11_has_wm_protocol(xd, w, static_cast<Atom>(atom_wm_protocols_),
+                                 static_cast<Atom>(atom_wm_take_focus_)) ||
+            !x11_is_wine_or_game_window(xd, w, static_cast<Atom>(atom_steam_game_),
+                                        static_cast<Atom>(atom_wine_hwnd_style_))) {
+            continue;
+        }
+        if (x11_promote_wm_hints_input(xd, w)) {
+            flushed = true;
+            promoted_x11_wins_.insert(static_cast<uint64_t>(w));
+            std::cout << "[WaylandInput] Promoted XWayland Wine/Proton window 0x"
+                      << std::hex << static_cast<unsigned long>(w) << std::dec
+                      << " (WM_HINTS.input=True) for compositor keyboard focus" << std::endl;
+        }
+    }
+    if (flushed) XFlush(xd);
+    XFree(children);
+}
+
+void WaylandInputInjector::recover_xwayland_click_focus_locked() {
+    if (!ensure_xwayland_locked()) return;
+    drain_xwayland_events_locked();
+
+    Display* xd = static_cast<Display*>(x11_dpy_);
+    Window focus_win = 0;
+    int revert_to = 0;
+    XGetInputFocus(xd, &focus_win, &revert_to);
+    if (focus_win != 0 /* None */ && focus_win != 1 /* PointerRoot */) {
+        return;
+    }
+
+    uint64_t now_ms = monotonic_ms64();
+    if (xi_opcode_ < 0 || last_x11_raw_btn_ms_ == 0 ||
+        (now_ms - last_x11_raw_btn_ms_) > 1500u) {
+        return;
+    }
+
+    Window root = DefaultRootWindow(xd);
+    Window r_ret = 0, child = 0;
+    int rx = 0, ry = 0, wx = 0, wy = 0;
+    unsigned int mask = 0;
+    Window target = 0;
+    if (XQueryPointer(xd, root, &r_ret, &child, &rx, &ry, &wx, &wy, &mask) && child != 0) {
+        XWindowAttributes cwa{};
+        if (XGetWindowAttributes(xd, child, &cwa) &&
+            cwa.map_state == IsViewable && !cwa.override_redirect) {
+            target = child;
+        }
+    }
+
+    if (target == 0) {
+        Window* children = nullptr;
+        unsigned int nchildren = 0;
+        Window qr = 0, qp = 0;
+        if (XQueryTree(xd, root, &qr, &qp, &children, &nchildren) && children) {
+            for (unsigned int i = nchildren; i > 0; --i) {
+                Window w = children[i - 1];
+                XWindowAttributes wa{};
+                if (!XGetWindowAttributes(xd, w, &wa)) continue;
+                if (wa.map_state != IsViewable || wa.override_redirect ||
+                    wa.width < 320 || wa.height < 240) {
+                    continue;
+                }
+                if (rx >= wa.x && rx < wa.x + wa.width &&
+                    ry >= wa.y && ry < wa.y + wa.height) {
+                    target = w;
+                    break;
+                }
+            }
+            XFree(children);
+        }
+    }
+
+    if (target == 0) return;
+    bool eligible = (promoted_x11_wins_.count(static_cast<uint64_t>(target)) > 0) ||
+                    x11_is_wine_or_game_window(xd, target, static_cast<Atom>(atom_steam_game_),
+                                               static_cast<Atom>(atom_wine_hwnd_style_)) ||
+                    x11_has_wm_protocol(xd, target, static_cast<Atom>(atom_wm_protocols_),
+                                        static_cast<Atom>(atom_wm_take_focus_));
+    if (!eligible) return;
+
+    x11_promote_wm_hints_input(xd, target);
+    if (atom_net_active_window_ != 0) {
+        x11_send_client_message(xd, root, target, static_cast<Atom>(atom_net_active_window_),
+                                1, CurrentTime,
+                                SubstructureRedirectMask | SubstructureNotifyMask);
+    }
+    if (x11_has_wm_protocol(xd, target, static_cast<Atom>(atom_wm_protocols_),
+                            static_cast<Atom>(atom_wm_take_focus_))) {
+        x11_send_client_message(xd, target, target, static_cast<Atom>(atom_wm_protocols_),
+                                static_cast<long>(atom_wm_take_focus_), CurrentTime, 0);
+    }
+    XSetInputFocus(xd, target, RevertToPointerRoot, CurrentTime);
+    XFlush(xd);
+    last_x11_raw_btn_ms_ = 0;
+    std::cout << "[WaylandInput] Restored XWayland keyboard focus -> 0x"
+              << std::hex << static_cast<unsigned long>(target) << std::dec << std::endl;
+}
+
 void WaylandInputInjector::inject_mouse_move(float x, float y, bool relative) {
     if (portal_ && portal_->has_portal_pointer()) {
         if (relative) {
@@ -707,15 +1044,14 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
     }
 
     // Emit clicks on kernel USB gaming mouse (seat0 physical click routing + focus)
+    bool emitted = false;
     if (ensure_uinput_mouse_locked()) {
         emit_event(uinput_mouse_fd_, EV_KEY, static_cast<uint16_t>(ev_btn), down ? 1 : 0);
         emit_event(uinput_mouse_fd_, EV_SYN, SYN_REPORT, 0);
         if (down) pressed_buttons_.insert(ev_btn);
         else pressed_buttons_.erase(ev_btn);
-        return;
-    }
-
-    if (ensure_wlr_pointer_locked()) {
+        emitted = true;
+    } else if (ensure_wlr_pointer_locked()) {
         uint32_t t = monotonic_ms();
         wl_proxy_marshal_flags(wlr_vp_, 2 /* button */, nullptr,
                                wlr_vp_mgr_ver_, 0, t,
@@ -725,6 +1061,14 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
         wl_display_flush(wlr_dpy_);
         if (down) pressed_buttons_.insert(ev_btn);
         else pressed_buttons_.erase(ev_btn);
+        emitted = true;
+    }
+
+    if (emitted) {
+        promote_xwayland_wine_windows_locked(false);
+        if (!down) {
+            recover_xwayland_click_focus_locked();
+        }
     }
 }
 
@@ -790,6 +1134,11 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
+    if (down) {
+        promote_xwayland_wine_windows_locked(false);
+        recover_xwayland_click_focus_locked();
+    }
+
     // Sunshine/inputtino primary path: kernel USB HID keyboard on seat0 keyboard_group
     if (ensure_uinput_kbd_locked()) {
         if (!first_key_logged_) {
