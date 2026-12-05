@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
@@ -10,9 +11,85 @@
 #include <linux/input-event-codes.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
+#include <thread>
 #include <unistd.h>
+#include <wayland-client.h>
 
 namespace novadesk {
+
+namespace {
+
+uint32_t monotonic_ms() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch();
+    return static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+}
+
+// Inline wl_interface definitions for wlr-virtual-pointer-unstable-v1 (v2)
+// so no external wayland-scanner protocol headers are required.
+const wl_interface* kWlrVpNullTypes[5] = {
+    nullptr, nullptr, nullptr, nullptr, nullptr
+};
+
+const wl_message kWlrVpRequests[9] = {
+    {"motion", "uff", kWlrVpNullTypes},
+    {"motion_absolute", "uuuuu", kWlrVpNullTypes},
+    {"button", "uuu", kWlrVpNullTypes},
+    {"axis", "uuf", kWlrVpNullTypes},
+    {"frame", "", kWlrVpNullTypes},
+    {"axis_source", "u", kWlrVpNullTypes},
+    {"axis_stop", "uu", kWlrVpNullTypes},
+    {"axis_discrete", "uufi", kWlrVpNullTypes},
+    {"destroy", "", kWlrVpNullTypes},
+};
+
+const wl_interface kWlrVpInterface = {
+    "zwlr_virtual_pointer_v1", 2,
+    9, kWlrVpRequests,
+    0, nullptr
+};
+
+const wl_interface* kCreateVpTypes[2] = {
+    &wl_seat_interface, &kWlrVpInterface
+};
+const wl_interface* kCreateVpWithOutputTypes[3] = {
+    &wl_seat_interface, &wl_output_interface, &kWlrVpInterface
+};
+
+const wl_message kWlrVpMgrRequests[3] = {
+    {"create_virtual_pointer", "?on", kCreateVpTypes},
+    {"destroy", "", kWlrVpNullTypes},
+    {"create_virtual_pointer_with_output", "2?o?on", kCreateVpWithOutputTypes},
+};
+
+const wl_interface kWlrVpMgrInterface = {
+    "zwlr_virtual_pointer_manager_v1", 2,
+    3, kWlrVpMgrRequests,
+    0, nullptr
+};
+
+struct WlrRegDiscover {
+    uint32_t name = 0;
+    uint32_t version = 0;
+};
+
+void on_wlr_reg_global(void* data, wl_registry*, uint32_t name,
+                       const char* interface, uint32_t version) {
+    auto* d = static_cast<WlrRegDiscover*>(data);
+    if (interface && std::strcmp(interface, kWlrVpMgrInterface.name) == 0) {
+        d->name = name;
+        d->version = std::min<uint32_t>(version, 2u);
+    }
+}
+
+void on_wlr_reg_remove(void*, wl_registry*, uint32_t) {}
+
+const wl_registry_listener kWlrRegListener = {
+    on_wlr_reg_global,
+    on_wlr_reg_remove,
+};
+
+} // namespace
 
 int32_t ragudesk_button_to_evdev(uint8_t button) {
     switch (button) {
@@ -33,12 +110,37 @@ int32_t wayland_portal_wheel_steps(float& accum, float delta, bool invert_sign) 
     return invert_sign ? -steps : steps;
 }
 
+int32_t wayland_rel_mouse_steps(float& accum, float delta) {
+    accum += delta;
+    int32_t steps = static_cast<int32_t>(std::trunc(accum));
+    if (steps == 0) return 0;
+    accum -= static_cast<float>(steps);
+    return steps;
+}
+
+bool is_valid_virtual_keyboard_key(int code) {
+    if (code < 1 || code > 246) return false;
+    switch (code) {
+        case KEY_POWER:     // 116
+        case KEY_SLEEP:     // 142
+        case KEY_WAKEUP:    // 143
+        case KEY_BLUETOOTH: // 237 -> binds rfkill-input
+        case KEY_WLAN:      // 238 -> binds rfkill-input
+        case KEY_UWB:       // 239 -> binds rfkill-input
+        case KEY_WWAN:      // 246 -> binds rfkill-input
+            return false;
+        default:
+            return true;
+    }
+}
+
 WaylandInputInjector::WaylandInputInjector(std::shared_ptr<WaylandPortalSession> portal)
     : portal_(portal ? std::move(portal) : std::make_shared<WaylandPortalSession>()) {}
 
 WaylandInputInjector::~WaylandInputInjector() {
     release_all();
     std::lock_guard<std::mutex> lk(mu_);
+    close_wlr_pointer_locked();
     close_uinput_locked();
 }
 
@@ -60,11 +162,91 @@ void WaylandInputInjector::emit_event(int fd, uint16_t type, uint16_t code, int3
     (void)unused;
 }
 
+void WaylandInputInjector::close_wlr_pointer_locked() {
+    if (wlr_vp_) {
+        wl_proxy_marshal_flags(wlr_vp_, 8 /* destroy */, nullptr,
+                               wl_proxy_get_version(wlr_vp_), WL_MARSHAL_FLAG_DESTROY);
+        wlr_vp_ = nullptr;
+    }
+    if (wlr_vp_mgr_) {
+        wl_proxy_marshal_flags(wlr_vp_mgr_, 1 /* destroy */, nullptr,
+                               wl_proxy_get_version(wlr_vp_mgr_), WL_MARSHAL_FLAG_DESTROY);
+        wlr_vp_mgr_ = nullptr;
+    }
+    if (wlr_reg_) {
+        wl_registry_destroy(wlr_reg_);
+        wlr_reg_ = nullptr;
+    }
+    if (wlr_dpy_) {
+        wl_display_disconnect(wlr_dpy_);
+        wlr_dpy_ = nullptr;
+    }
+    wlr_vp_mgr_name_ = 0;
+    wlr_vp_mgr_ver_ = 0;
+}
+
+bool WaylandInputInjector::ensure_wlr_pointer_locked() {
+    if (wlr_vp_ && wlr_dpy_) {
+        if (wl_display_get_error(wlr_dpy_) == 0) {
+            return true;
+        }
+        close_wlr_pointer_locked();
+        wlr_vp_checked_ = false;
+    }
+    if (wlr_vp_checked_) return false;
+    wlr_vp_checked_ = true;
+
+    wlr_dpy_ = wl_display_connect(nullptr);
+    if (!wlr_dpy_) {
+        return false;
+    }
+
+    wlr_reg_ = wl_display_get_registry(wlr_dpy_);
+    if (!wlr_reg_) {
+        close_wlr_pointer_locked();
+        return false;
+    }
+
+    WlrRegDiscover disc{};
+    wl_registry_add_listener(wlr_reg_, &kWlrRegListener, &disc);
+    if (wl_display_roundtrip(wlr_dpy_) < 0 || disc.name == 0 || disc.version == 0) {
+        close_wlr_pointer_locked();
+        return false;
+    }
+
+    wlr_vp_mgr_name_ = disc.name;
+    wlr_vp_mgr_ver_ = disc.version;
+    wlr_vp_mgr_ = static_cast<wl_proxy*>(
+        wl_registry_bind(wlr_reg_, disc.name, &kWlrVpMgrInterface, disc.version));
+    if (!wlr_vp_mgr_) {
+        close_wlr_pointer_locked();
+        return false;
+    }
+
+    wlr_vp_ = wl_proxy_marshal_flags(
+        wlr_vp_mgr_, 0 /* create_virtual_pointer */,
+        &kWlrVpInterface, wlr_vp_mgr_ver_, 0, nullptr, nullptr);
+    if (!wlr_vp_ || wl_display_roundtrip(wlr_dpy_) < 0 || wl_display_get_error(wlr_dpy_) != 0) {
+        close_wlr_pointer_locked();
+        return false;
+    }
+
+    std::cout << "[WaylandInput] Using native wlroots zwlr_virtual_pointer_v1 "
+                 "(zero js0, sub-pixel gaming pointer)"
+              << std::endl;
+    return true;
+}
+
 void WaylandInputInjector::close_uinput_locked() {
-    if (uinput_kbd_rel_fd_ >= 0) {
-        ::ioctl(uinput_kbd_rel_fd_, UI_DEV_DESTROY);
-        ::close(uinput_kbd_rel_fd_);
-        uinput_kbd_rel_fd_ = -1;
+    if (uinput_kbd_fd_ >= 0) {
+        ::ioctl(uinput_kbd_fd_, UI_DEV_DESTROY);
+        ::close(uinput_kbd_fd_);
+        uinput_kbd_fd_ = -1;
+    }
+    if (uinput_mouse_fd_ >= 0) {
+        ::ioctl(uinput_mouse_fd_, UI_DEV_DESTROY);
+        ::close(uinput_mouse_fd_);
+        uinput_mouse_fd_ = -1;
     }
     if (uinput_abs_fd_ >= 0) {
         ::ioctl(uinput_abs_fd_, UI_DEV_DESTROY);
@@ -73,14 +255,13 @@ void WaylandInputInjector::close_uinput_locked() {
     }
 }
 
-bool WaylandInputInjector::ensure_uinput_locked() {
-    if (uinput_kbd_rel_fd_ >= 0 && uinput_abs_fd_ >= 0) return true;
-    if (uinput_failed_) return false;
+bool WaylandInputInjector::ensure_uinput_kbd_locked() {
+    if (uinput_kbd_fd_ >= 0) return true;
+    if (uinput_kbd_failed_) return false;
 
-    // Device 1: Keyboard + Relative Mouse + Wheel (clean libinput classification)
     int kbd_fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (kbd_fd < 0) {
-        uinput_failed_ = true;
+        uinput_kbd_failed_ = true;
         std::cerr << "[WaylandInput] Cannot open /dev/uinput (" << std::strerror(errno)
                   << "). On wlroots/Hyprland/Sway, run: sudo bash scripts/setup_wayland_uinput.sh"
                   << std::endl;
@@ -88,37 +269,79 @@ bool WaylandInputInjector::ensure_uinput_locked() {
     }
 
     ::ioctl(kbd_fd, UI_SET_EVBIT, EV_KEY);
-    ::ioctl(kbd_fd, UI_SET_EVBIT, EV_REL);
+    ::ioctl(kbd_fd, UI_SET_EVBIT, EV_MSC);
+    ::ioctl(kbd_fd, UI_SET_EVBIT, EV_REP);
     ::ioctl(kbd_fd, UI_SET_EVBIT, EV_SYN);
-    for (int code = 1; code <= 248; ++code) {
-        ::ioctl(kbd_fd, UI_SET_KEYBIT, code);
+    ::ioctl(kbd_fd, UI_SET_MSCBIT, MSC_SCAN);
+    for (int code = 1; code <= 246; ++code) {
+        if (is_valid_virtual_keyboard_key(code)) {
+            ::ioctl(kbd_fd, UI_SET_KEYBIT, code);
+        }
     }
-    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
-        ::ioctl(kbd_fd, UI_SET_KEYBIT, btn);
-    }
-    ::ioctl(kbd_fd, UI_SET_RELBIT, REL_X);
-    ::ioctl(kbd_fd, UI_SET_RELBIT, REL_Y);
-    ::ioctl(kbd_fd, UI_SET_RELBIT, REL_WHEEL);
-    ::ioctl(kbd_fd, UI_SET_RELBIT, REL_HWHEEL);
 
     uinput_setup kbd_setup{};
     kbd_setup.id.bustype = BUS_USB;
     kbd_setup.id.vendor = 0x1D6B;
     kbd_setup.id.product = 0x5241;
-    kbd_setup.id.version = 1;
-    std::snprintf(kbd_setup.name, sizeof(kbd_setup.name), "RaguDesk Virtual Input");
+    kbd_setup.id.version = 2;
+    std::snprintf(kbd_setup.name, sizeof(kbd_setup.name), "RaguDesk Virtual Keyboard");
     if (::ioctl(kbd_fd, UI_DEV_SETUP, &kbd_setup) < 0 || ::ioctl(kbd_fd, UI_DEV_CREATE) < 0) {
         ::close(kbd_fd);
-        uinput_failed_ = true;
+        uinput_kbd_failed_ = true;
         return false;
     }
 
-    // Device 2: Separate EV_ABS Pointer (0..65535)
+    uinput_kbd_fd_ = kbd_fd;
+    // Brief pause so udev/libinput register the new keyboard before the first keystroke
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return true;
+}
+
+bool WaylandInputInjector::ensure_uinput_mouse_locked() {
+    if (uinput_mouse_fd_ >= 0) return true;
+    if (uinput_mouse_failed_) return false;
+
+    int mouse_fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    if (mouse_fd < 0) {
+        uinput_mouse_failed_ = true;
+        return false;
+    }
+
+    ::ioctl(mouse_fd, UI_SET_EVBIT, EV_KEY);
+    ::ioctl(mouse_fd, UI_SET_EVBIT, EV_REL);
+    ::ioctl(mouse_fd, UI_SET_EVBIT, EV_SYN);
+    for (int btn : {BTN_LEFT, BTN_RIGHT, BTN_MIDDLE, BTN_SIDE, BTN_EXTRA}) {
+        ::ioctl(mouse_fd, UI_SET_KEYBIT, btn);
+    }
+    ::ioctl(mouse_fd, UI_SET_RELBIT, REL_X);
+    ::ioctl(mouse_fd, UI_SET_RELBIT, REL_Y);
+    ::ioctl(mouse_fd, UI_SET_RELBIT, REL_WHEEL);
+    ::ioctl(mouse_fd, UI_SET_RELBIT, REL_HWHEEL);
+
+    uinput_setup mouse_setup{};
+    mouse_setup.id.bustype = BUS_USB;
+    mouse_setup.id.vendor = 0x1D6B;
+    mouse_setup.id.product = 0x5243;
+    mouse_setup.id.version = 2;
+    std::snprintf(mouse_setup.name, sizeof(mouse_setup.name), "RaguDesk Virtual Mouse");
+    if (::ioctl(mouse_fd, UI_DEV_SETUP, &mouse_setup) < 0 || ::ioctl(mouse_fd, UI_DEV_CREATE) < 0) {
+        ::close(mouse_fd);
+        uinput_mouse_failed_ = true;
+        return false;
+    }
+
+    uinput_mouse_fd_ = mouse_fd;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return true;
+}
+
+bool WaylandInputInjector::ensure_uinput_abs_locked() {
+    if (uinput_abs_fd_ >= 0) return true;
+    if (uinput_abs_failed_) return false;
+
     int abs_fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
     if (abs_fd < 0) {
-        ::ioctl(kbd_fd, UI_DEV_DESTROY);
-        ::close(kbd_fd);
-        uinput_failed_ = true;
+        uinput_abs_failed_ = true;
         return false;
     }
 
@@ -135,32 +358,30 @@ bool WaylandInputInjector::ensure_uinput_locked() {
     ax.code = ABS_X;
     ax.absinfo.minimum = 0;
     ax.absinfo.maximum = 65535;
-    ax.absinfo.resolution = 1;
+    ax.absinfo.resolution = 0;
     ::ioctl(abs_fd, UI_ABS_SETUP, &ax);
 
     uinput_abs_setup ay{};
     ay.code = ABS_Y;
     ay.absinfo.minimum = 0;
     ay.absinfo.maximum = 65535;
-    ay.absinfo.resolution = 1;
+    ay.absinfo.resolution = 0;
     ::ioctl(abs_fd, UI_ABS_SETUP, &ay);
 
     uinput_setup abs_setup{};
     abs_setup.id.bustype = BUS_USB;
     abs_setup.id.vendor = 0x1D6B;
     abs_setup.id.product = 0x5242;
-    abs_setup.id.version = 1;
+    abs_setup.id.version = 2;
     std::snprintf(abs_setup.name, sizeof(abs_setup.name), "RaguDesk Virtual Pointer");
     if (::ioctl(abs_fd, UI_DEV_SETUP, &abs_setup) < 0 || ::ioctl(abs_fd, UI_DEV_CREATE) < 0) {
         ::close(abs_fd);
-        ::ioctl(kbd_fd, UI_DEV_DESTROY);
-        ::close(kbd_fd);
-        uinput_failed_ = true;
+        uinput_abs_failed_ = true;
         return false;
     }
 
-    uinput_kbd_rel_fd_ = kbd_fd;
     uinput_abs_fd_ = abs_fd;
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     return true;
 }
 
@@ -186,16 +407,44 @@ void WaylandInputInjector::inject_mouse_move(float x, float y, bool relative) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (!ensure_uinput_locked()) return;
+    if (ensure_wlr_pointer_locked()) {
+        uint32_t t = monotonic_ms();
+        if (relative) {
+            wl_fixed_t fx = wl_fixed_from_double(static_cast<double>(x));
+            wl_fixed_t fy = wl_fixed_from_double(static_cast<double>(y));
+            if (fx != 0 || fy != 0) {
+                wl_proxy_marshal_flags(wlr_vp_, 0 /* motion */, nullptr,
+                                       wlr_vp_mgr_ver_, 0, t, fx, fy);
+                wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
+                                       wlr_vp_mgr_ver_, 0);
+                wl_display_flush(wlr_dpy_);
+            }
+        } else {
+            float nx = std::clamp(x, 0.0f, 1.0f);
+            float ny = std::clamp(y, 0.0f, 1.0f);
+            uint32_t ax = static_cast<uint32_t>(std::lround(nx * 65535.0f));
+            uint32_t ay = static_cast<uint32_t>(std::lround(ny * 65535.0f));
+            wl_proxy_marshal_flags(wlr_vp_, 1 /* motion_absolute */, nullptr,
+                                   wlr_vp_mgr_ver_, 0, t, ax, ay, 65535u, 65535u);
+            wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
+                                   wlr_vp_mgr_ver_, 0);
+            wl_display_flush(wlr_dpy_);
+        }
+        return;
+    }
+
+    // Uinput fallback
     if (relative) {
-        int32_t dx = static_cast<int32_t>(std::lround(x));
-        int32_t dy = static_cast<int32_t>(std::lround(y));
+        if (!ensure_uinput_mouse_locked()) return;
+        int32_t dx = wayland_rel_mouse_steps(rel_accum_x_, x);
+        int32_t dy = wayland_rel_mouse_steps(rel_accum_y_, y);
         if (dx != 0 || dy != 0) {
-            if (dx != 0) emit_event(uinput_kbd_rel_fd_, EV_REL, REL_X, dx);
-            if (dy != 0) emit_event(uinput_kbd_rel_fd_, EV_REL, REL_Y, dy);
-            emit_event(uinput_kbd_rel_fd_, EV_SYN, SYN_REPORT, 0);
+            if (dx != 0) emit_event(uinput_mouse_fd_, EV_REL, REL_X, dx);
+            if (dy != 0) emit_event(uinput_mouse_fd_, EV_REL, REL_Y, dy);
+            emit_event(uinput_mouse_fd_, EV_SYN, SYN_REPORT, 0);
         }
     } else {
+        if (!ensure_uinput_abs_locked()) return;
         float nx = std::clamp(x, 0.0f, 1.0f);
         float ny = std::clamp(y, 0.0f, 1.0f);
         int32_t ax = static_cast<int32_t>(std::lround(nx * 65535.0f));
@@ -232,15 +481,36 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (!ensure_uinput_locked()) return;
-    if (norm_x >= 0.0f && norm_y >= 0.0f) {
+    if (ensure_wlr_pointer_locked()) {
+        uint32_t t = monotonic_ms();
+        if (norm_x >= 0.0f && norm_y >= 0.0f) {
+            uint32_t ax = static_cast<uint32_t>(std::lround(std::clamp(norm_x, 0.0f, 1.0f) * 65535.0f));
+            uint32_t ay = static_cast<uint32_t>(std::lround(std::clamp(norm_y, 0.0f, 1.0f) * 65535.0f));
+            wl_proxy_marshal_flags(wlr_vp_, 1 /* motion_absolute */, nullptr,
+                                   wlr_vp_mgr_ver_, 0, t, ax, ay, 65535u, 65535u);
+        }
+        wl_proxy_marshal_flags(wlr_vp_, 2 /* button */, nullptr,
+                               wlr_vp_mgr_ver_, 0, t,
+                               static_cast<uint32_t>(ev_btn), down ? 1u : 0u);
+        wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
+                               wlr_vp_mgr_ver_, 0);
+        wl_display_flush(wlr_dpy_);
+        if (down) pressed_buttons_.insert(ev_btn);
+        else pressed_buttons_.erase(ev_btn);
+        return;
+    }
+
+    // Uinput fallback: move abs pointer only when norm_x >= 0, emit clicks on pure mouse device!
+    if (norm_x >= 0.0f && norm_y >= 0.0f && ensure_uinput_abs_locked()) {
         int32_t ax = static_cast<int32_t>(std::lround(std::clamp(norm_x, 0.0f, 1.0f) * 65535.0f));
         int32_t ay = static_cast<int32_t>(std::lround(std::clamp(norm_y, 0.0f, 1.0f) * 65535.0f));
         emit_event(uinput_abs_fd_, EV_ABS, ABS_X, ax);
         emit_event(uinput_abs_fd_, EV_ABS, ABS_Y, ay);
+        emit_event(uinput_abs_fd_, EV_SYN, SYN_REPORT, 0);
     }
-    emit_event(uinput_abs_fd_, EV_KEY, static_cast<uint16_t>(ev_btn), down ? 1 : 0);
-    emit_event(uinput_abs_fd_, EV_SYN, SYN_REPORT, 0);
+    if (!ensure_uinput_mouse_locked()) return;
+    emit_event(uinput_mouse_fd_, EV_KEY, static_cast<uint16_t>(ev_btn), down ? 1 : 0);
+    emit_event(uinput_mouse_fd_, EV_SYN, SYN_REPORT, 0);
     if (down) pressed_buttons_.insert(ev_btn);
     else pressed_buttons_.erase(ev_btn);
 }
@@ -258,13 +528,38 @@ void WaylandInputInjector::inject_mouse_wheel(float dx, float dy) {
         return;
     }
 
-    if (!ensure_uinput_locked()) return;
+    if (ensure_wlr_pointer_locked()) {
+        // Wayland wl_pointer vertical axis: + is scroll DOWN, - is scroll UP
+        int32_t vsteps = wayland_portal_wheel_steps(wheel_accum_y_, dy, true);
+        int32_t hsteps = wayland_portal_wheel_steps(wheel_accum_x_, dx, false);
+        if (vsteps != 0 || hsteps != 0) {
+            uint32_t t = monotonic_ms();
+            wl_proxy_marshal_flags(wlr_vp_, 5 /* axis_source */, nullptr,
+                                   wlr_vp_mgr_ver_, 0, 0u /* WL_POINTER_AXIS_SOURCE_WHEEL */);
+            if (vsteps != 0) {
+                wl_proxy_marshal_flags(wlr_vp_, 7 /* axis_discrete */, nullptr,
+                                       wlr_vp_mgr_ver_, 0, t, 0u /* VERTICAL */,
+                                       wl_fixed_from_double(vsteps * 15.0), vsteps);
+            }
+            if (hsteps != 0) {
+                wl_proxy_marshal_flags(wlr_vp_, 7 /* axis_discrete */, nullptr,
+                                       wlr_vp_mgr_ver_, 0, t, 1u /* HORIZONTAL */,
+                                       wl_fixed_from_double(hsteps * 15.0), hsteps);
+            }
+            wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
+                                   wlr_vp_mgr_ver_, 0);
+            wl_display_flush(wlr_dpy_);
+        }
+        return;
+    }
+
+    if (!ensure_uinput_mouse_locked()) return;
     int32_t vsteps = wayland_portal_wheel_steps(wheel_accum_y_, dy, false);
     int32_t hsteps = wayland_portal_wheel_steps(wheel_accum_x_, dx, false);
-    if (vsteps != 0) emit_event(uinput_kbd_rel_fd_, EV_REL, REL_WHEEL, vsteps);
-    if (hsteps != 0) emit_event(uinput_kbd_rel_fd_, EV_REL, REL_HWHEEL, hsteps);
+    if (vsteps != 0) emit_event(uinput_mouse_fd_, EV_REL, REL_WHEEL, vsteps);
+    if (hsteps != 0) emit_event(uinput_mouse_fd_, EV_REL, REL_HWHEEL, hsteps);
     if (vsteps != 0 || hsteps != 0) {
-        emit_event(uinput_kbd_rel_fd_, EV_SYN, SYN_REPORT, 0);
+        emit_event(uinput_mouse_fd_, EV_SYN, SYN_REPORT, 0);
     }
 }
 
@@ -283,9 +578,10 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
     }
 
     std::lock_guard<std::mutex> lk(mu_);
-    if (!ensure_uinput_locked()) return;
-    emit_event(uinput_kbd_rel_fd_, EV_KEY, evdev, down ? 1 : 0);
-    emit_event(uinput_kbd_rel_fd_, EV_SYN, SYN_REPORT, 0);
+    if (!ensure_uinput_kbd_locked()) return;
+    emit_event(uinput_kbd_fd_, EV_MSC, MSC_SCAN, static_cast<int32_t>(evdev));
+    emit_event(uinput_kbd_fd_, EV_KEY, evdev, down ? 1 : 0);
+    emit_event(uinput_kbd_fd_, EV_SYN, SYN_REPORT, 0);
     if (down) pressed_keys_.insert(evdev);
     else pressed_keys_.erase(evdev);
 }
@@ -293,30 +589,47 @@ void WaylandInputInjector::inject_key(uint16_t hid_code, bool down, uint16_t) {
 void WaylandInputInjector::release_all() {
     std::unordered_set<int32_t> keys;
     std::unordered_set<int32_t> btns;
-    int abs_fd = -1;
-    int kbd_fd = -1;
     {
         std::lock_guard<std::mutex> lk(mu_);
         keys.swap(pressed_keys_);
         btns.swap(pressed_buttons_);
-        abs_fd = uinput_abs_fd_;
-        kbd_fd = uinput_kbd_rel_fd_;
+        rel_accum_x_ = 0.0f;
+        rel_accum_y_ = 0.0f;
     }
 
     if (portal_ && portal_->has_portal_keyboard()) {
         for (int32_t k : keys) portal_->notify_keyboard_keycode(k, 0u);
-    } else if (kbd_fd >= 0) {
+    } else {
         std::lock_guard<std::mutex> lk(mu_);
-        for (int32_t k : keys) emit_event(uinput_kbd_rel_fd_, EV_KEY, static_cast<uint16_t>(k), 0);
-        if (!keys.empty()) emit_event(uinput_kbd_rel_fd_, EV_SYN, SYN_REPORT, 0);
+        if (uinput_kbd_fd_ >= 0 && !keys.empty()) {
+            for (int32_t k : keys) {
+                emit_event(uinput_kbd_fd_, EV_MSC, MSC_SCAN, k);
+                emit_event(uinput_kbd_fd_, EV_KEY, static_cast<uint16_t>(k), 0);
+            }
+            emit_event(uinput_kbd_fd_, EV_SYN, SYN_REPORT, 0);
+        }
     }
 
     if (portal_ && portal_->has_portal_pointer()) {
         for (int32_t b : btns) portal_->notify_pointer_button(b, 0u);
-    } else if (abs_fd >= 0) {
+    } else {
         std::lock_guard<std::mutex> lk(mu_);
-        for (int32_t b : btns) emit_event(uinput_abs_fd_, EV_KEY, static_cast<uint16_t>(b), 0);
-        if (!btns.empty()) emit_event(uinput_abs_fd_, EV_SYN, SYN_REPORT, 0);
+        if (wlr_vp_ && wlr_dpy_ && !btns.empty()) {
+            uint32_t t = monotonic_ms();
+            for (int32_t b : btns) {
+                wl_proxy_marshal_flags(wlr_vp_, 2 /* button */, nullptr,
+                                       wlr_vp_mgr_ver_, 0, t,
+                                       static_cast<uint32_t>(b), 0u);
+            }
+            wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
+                                   wlr_vp_mgr_ver_, 0);
+            wl_display_flush(wlr_dpy_);
+        } else if (uinput_mouse_fd_ >= 0 && !btns.empty()) {
+            for (int32_t b : btns) {
+                emit_event(uinput_mouse_fd_, EV_KEY, static_cast<uint16_t>(b), 0);
+            }
+            emit_event(uinput_mouse_fd_, EV_SYN, SYN_REPORT, 0);
+        }
     }
 }
 

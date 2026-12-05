@@ -50,9 +50,13 @@ void X11InputInjector::inject_mouse_move(float x, float y, bool relative) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!dpy_) return;
     if (relative) {
-        int dx = static_cast<int>(std::lround(x));
-        int dy = static_cast<int>(std::lround(y));
+        rel_accum_x_ += x;
+        rel_accum_y_ += y;
+        int dx = static_cast<int>(std::trunc(rel_accum_x_));
+        int dy = static_cast<int>(std::trunc(rel_accum_y_));
         if (dx != 0 || dy != 0) {
+            rel_accum_x_ -= static_cast<float>(dx);
+            rel_accum_y_ -= static_cast<float>(dy);
             XTestFakeRelativeMotionEvent(dpy_, dx, dy, CurrentTime);
             XFlush(dpy_);
         }
@@ -135,6 +139,8 @@ void X11InputInjector::release_all() {
     }
     pressed_keys_.clear();
     pressed_buttons_.clear();
+    rel_accum_x_ = 0.0f;
+    rel_accum_y_ = 0.0f;
     XFlush(dpy_);
 }
 

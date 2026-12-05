@@ -1139,8 +1139,9 @@ NSString* safeNSString(const std::string& s) {
     NSString* resTag = (_streamWidth > 0 && _streamHeight > 0)
         ? [NSString stringWithFormat:@"  ·  %u×%u", _streamWidth, _streamHeight]
         : @"";
-    _orbButton.title = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@  %@",
-                        _clientFps, _rttUs / 1000.0, resTag, _panelExpanded ? @"▴" : @"▾"];
+    NSString* lockTag = _metalView.relativeMouseMode ? @"  ·  GAME LOCK" : @"";
+    _orbButton.title = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@%@  %@",
+                        _clientFps, _rttUs / 1000.0, resTag, lockTag, _panelExpanded ? @"▴" : @"▾"];
     _tileFpsVal.stringValue = [NSString stringWithFormat:@"%u", _clientFps];
     _tileRttVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _rttUs / 1000.0];
     _tileEncVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _hostEncUs / 1000.0];
@@ -1316,6 +1317,9 @@ NSString* safeNSString(const std::string& s) {
     w.write_u16(cfg.desired_height);
     w.write_u8(cfg.virtual_display_mode);
     [self enqueueTcpHigh:novadesk::TcpMsgType::STREAM_CONFIG payload:w.data()];
+    if (_metalView && (!_customResRow || _customResRow.hidden)) {
+        [self.window makeFirstResponder:_metalView];
+    }
 }
 
 - (void)sendLocalFile:(NSString*)localPath {
@@ -1441,18 +1445,27 @@ NSString* safeNSString(const std::string& s) {
     _audioMuted = !_audioMuted;
     _btnAudio.title = _audioMuted ? @"Muted" : @"Audio On";
     [self streamSettingsChanged:nil];
+    [self.window makeFirstResponder:_metalView];
 }
 
 - (void)toggleCmdMap:(id)sender {
     (void)sender;
     _metalView.mapCmdToCtrl = !_metalView.mapCmdToCtrl;
     _btnCmdCtrl.title = _metalView.mapCmdToCtrl ? @"Cmd→Ctrl" : @"Cmd=Super";
+    [self.window makeFirstResponder:_metalView];
 }
 
 - (void)toggleMouseLock:(id)sender {
     (void)sender;
-    _metalView.relativeMouseMode = !_metalView.relativeMouseMode;
-    _btnLock.title = _metalView.relativeMouseMode ? @"Unlock" : @"Mouse Lock";
+    BOOL nextLock = !_metalView.relativeMouseMode;
+    if (nextLock) {
+        _panelExpanded = NO;
+        _controlPanel.hidden = YES;
+    }
+    _metalView.relativeMouseMode = nextLock;
+    _btnLock.title = nextLock ? @"Unlock" : @"Mouse Lock";
+    [self.window makeFirstResponder:_metalView];
+    [self updateHudTimer];
 }
 
 - (void)togglePrivacy:(id)sender {
@@ -1462,6 +1475,7 @@ NSString* safeNSString(const std::string& s) {
     novadesk::ByteWriter w;
     w.write_u8(_privacyOn ? 1 : 0);
     [self enqueueTcpHigh:novadesk::TcpMsgType::PRIVACY_MODE payload:w.data()];
+    [self.window makeFirstResponder:_metalView];
 }
 
 - (void)toggleHud {
@@ -1477,6 +1491,7 @@ NSString* safeNSString(const std::string& s) {
 - (void)toggleFull:(id)sender {
     (void)sender;
     [self.window toggleFullScreen:nil];
+    [self.window makeFirstResponder:_metalView];
 }
 
 - (void)disconnectClicked:(id)sender {
@@ -1484,11 +1499,33 @@ NSString* safeNSString(const std::string& s) {
     [self.window close];
 }
 
+- (void)windowDidBecomeKey:(NSNotification*)notification {
+    (void)notification;
+    if (_metalView && (!_customResRow || _customResRow.hidden)) {
+        [self.window makeFirstResponder:_metalView];
+    }
+}
+
+- (void)windowDidEnterFullScreen:(NSNotification*)notification {
+    (void)notification;
+    if (_metalView && (!_customResRow || _customResRow.hidden)) {
+        [self.window makeFirstResponder:_metalView];
+    }
+}
+
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+    (void)notification;
+    if (_metalView && (!_customResRow || _customResRow.hidden)) {
+        [self.window makeFirstResponder:_metalView];
+    }
+}
+
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
     if (_metalView.relativeMouseMode) {
         _metalView.relativeMouseMode = NO;
         _btnLock.title = @"Mouse Lock";
+        [self updateHudTimer];
     }
     [_metalView releaseAllPressedKeys];
 }

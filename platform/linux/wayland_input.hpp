@@ -8,11 +8,17 @@
 #include <mutex>
 #include <unordered_set>
 
+struct wl_display;
+struct wl_proxy;
+struct wl_registry;
+
 namespace novadesk {
 
 // Mapping helpers exported for unit tests.
 int32_t ragudesk_button_to_evdev(uint8_t button);
 int32_t wayland_portal_wheel_steps(float& accum, float delta, bool invert_sign);
+int32_t wayland_rel_mouse_steps(float& accum, float delta);
+bool is_valid_virtual_keyboard_key(int code);
 
 class WaylandInputInjector : public IInputInjector {
 public:
@@ -27,7 +33,12 @@ public:
     void release_all() override;
 
 private:
-    bool ensure_uinput_locked();
+    bool ensure_wlr_pointer_locked();
+    void close_wlr_pointer_locked();
+
+    bool ensure_uinput_kbd_locked();
+    bool ensure_uinput_mouse_locked();
+    bool ensure_uinput_abs_locked();
     void close_uinput_locked();
     void emit_event(int fd, uint16_t type, uint16_t code, int32_t value);
 
@@ -41,13 +52,28 @@ private:
 
     float wheel_accum_x_ = 0.0f;
     float wheel_accum_y_ = 0.0f;
+    float rel_accum_x_ = 0.0f;
+    float rel_accum_y_ = 0.0f;
 
     std::unordered_set<int32_t> pressed_keys_;
     std::unordered_set<int32_t> pressed_buttons_;
 
-    int uinput_kbd_rel_fd_ = -1;
+    // Native wlroots zwlr_virtual_pointer_v1 (compositor-native, sub-pixel, zero js0)
+    struct wl_display* wlr_dpy_ = nullptr;
+    struct wl_registry* wlr_reg_ = nullptr;
+    struct wl_proxy* wlr_vp_mgr_ = nullptr;
+    struct wl_proxy* wlr_vp_ = nullptr;
+    bool wlr_vp_checked_ = false;
+    uint32_t wlr_vp_mgr_name_ = 0;
+    uint32_t wlr_vp_mgr_ver_ = 0;
+
+    // Cleanly separated fallback /dev/uinput devices
+    int uinput_kbd_fd_ = -1;
+    int uinput_mouse_fd_ = -1;
     int uinput_abs_fd_ = -1;
-    bool uinput_failed_ = false;
+    bool uinput_kbd_failed_ = false;
+    bool uinput_mouse_failed_ = false;
+    bool uinput_abs_failed_ = false;
 };
 
 } // namespace novadesk

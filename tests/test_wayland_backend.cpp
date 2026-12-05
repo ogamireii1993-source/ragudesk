@@ -85,7 +85,25 @@ int main() {
     assert(wayland_portal_wheel_steps(accum, -1.2f, true) == 1); // scroll down -> portal positive
     float uinput_acc = 0.0f;
     assert(wayland_portal_wheel_steps(uinput_acc, 1.0f, false) == 1); // uinput REL_WHEEL +1 = up
-    std::cout << "[PASS] Evdev button & Wayland scroll axis mapping\n";
+
+    // Sub-pixel relative mouse accumulator & gaming keyboard key whitelist
+    float rel_acc = 0.0f;
+    assert(wayland_rel_mouse_steps(rel_acc, 0.35f) == 0);
+    assert(wayland_rel_mouse_steps(rel_acc, 0.40f) == 0);
+    assert(wayland_rel_mouse_steps(rel_acc, 0.40f) == 1); // 1.15 -> 1, rem 0.15
+    assert(wayland_rel_mouse_steps(rel_acc, -0.50f) == 0); // -0.35 -> 0
+    assert(wayland_rel_mouse_steps(rel_acc, -0.80f) == -1); // -1.15 -> -1
+
+    assert(is_valid_virtual_keyboard_key(KEY_W));
+    assert(is_valid_virtual_keyboard_key(KEY_SPACE));
+    assert(is_valid_virtual_keyboard_key(KEY_ESC));
+    assert(is_valid_virtual_keyboard_key(KEY_LEFTSHIFT));
+    assert(!is_valid_virtual_keyboard_key(KEY_POWER));
+    assert(!is_valid_virtual_keyboard_key(KEY_SLEEP));
+    assert(!is_valid_virtual_keyboard_key(KEY_WAKEUP));
+    assert(!is_valid_virtual_keyboard_key(KEY_RFKILL));
+    assert(!is_valid_virtual_keyboard_key(0));
+    std::cout << "[PASS] Evdev button, scroll axis, sub-pixel aim, and pure gaming keyboard mask\n";
 
     // 5. Safe lazy construction/destruction (must not hang or open portal dialogs)
     {

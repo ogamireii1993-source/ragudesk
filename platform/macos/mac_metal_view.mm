@@ -259,6 +259,17 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     if (_relativeMouseMode == relativeMouseMode) return;
     _relativeMouseMode = relativeMouseMode;
     if (relativeMouseMode) {
+        if (self.window) {
+            [self.window makeFirstResponder:self];
+            NSRect winRect = [self convertRect:self.bounds toView:nil];
+            NSRect scrRect = [self.window convertRectToScreen:winRect];
+            CGFloat primaryH = NSScreen.screens.count > 0
+                ? NSScreen.screens.firstObject.frame.size.height
+                : (self.window.screen ? self.window.screen.frame.size.height : 0.0);
+            if (primaryH > 0.0) {
+                CGWarpMouseCursorPosition(CGPointMake(NSMidX(scrRect), primaryH - NSMidY(scrRect)));
+            }
+        }
         CGAssociateMouseAndMouseCursorPosition(false);
         [NSCursor hide];
     } else {
@@ -475,6 +486,7 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
         return;
     }
     if (_relativeMouseMode) {
+        if (event.deltaX == 0.0 && event.deltaY == 0.0) return;
         _onMouseMove(static_cast<float>(event.deltaX), static_cast<float>(event.deltaY), YES);
     } else {
         auto now = std::chrono::steady_clock::now();
@@ -492,29 +504,30 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
 
 - (void)mouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
-    NSPoint np = [self normalizedPointForEvent:event];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     if (_onMouseButton) _onMouseButton(1, YES, static_cast<float>(np.x), static_cast<float>(np.y));
 }
 - (void)mouseUp:(NSEvent*)event {
-    NSPoint np = [self normalizedPointForEvent:event];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     if (_onMouseButton) _onMouseButton(1, NO, static_cast<float>(np.x), static_cast<float>(np.y));
 }
 - (void)rightMouseDown:(NSEvent*)event {
     [self.window makeFirstResponder:self];
-    NSPoint np = [self normalizedPointForEvent:event];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     if (_onMouseButton) _onMouseButton(3, YES, static_cast<float>(np.x), static_cast<float>(np.y));
 }
 - (void)rightMouseUp:(NSEvent*)event {
-    NSPoint np = [self normalizedPointForEvent:event];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     if (_onMouseButton) _onMouseButton(3, NO, static_cast<float>(np.x), static_cast<float>(np.y));
 }
 - (void)otherMouseDown:(NSEvent*)event {
-    NSPoint np = [self normalizedPointForEvent:event];
+    [self.window makeFirstResponder:self];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     uint8_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
     if (_onMouseButton) _onMouseButton(btn, YES, static_cast<float>(np.x), static_cast<float>(np.y));
 }
 - (void)otherMouseUp:(NSEvent*)event {
-    NSPoint np = [self normalizedPointForEvent:event];
+    NSPoint np = _relativeMouseMode ? NSMakePoint(-1.0, -1.0) : [self normalizedPointForEvent:event];
     uint8_t btn = (event.buttonNumber == 2) ? 2 : (event.buttonNumber == 3 ? 4 : 5);
     if (_onMouseButton) _onMouseButton(btn, NO, static_cast<float>(np.x), static_cast<float>(np.y));
 }
@@ -582,7 +595,12 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent*)event {
-    if (self.window.firstResponder == self) {
+    id fr = self.window ? self.window.firstResponder : nil;
+    BOOL editingText = ([fr isKindOfClass:[NSText class]] || [fr isKindOfClass:[NSTextView class]]);
+    if (self.window.isKeyWindow && (!editingText || _relativeMouseMode)) {
+        if (fr != self) {
+            [self.window makeFirstResponder:self];
+        }
         [self keyDown:event];
         return YES;
     }

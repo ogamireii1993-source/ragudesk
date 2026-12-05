@@ -693,6 +693,8 @@ void HostEngine::udp_rx_loop() {
 
         bool has_abs_move = false;
         float abs_x = 0.0f, abs_y = 0.0f;
+        bool has_rel_move = false;
+        float rel_dx = 0.0f, rel_dy = 0.0f;
 
         do {
             if (!parse_udp_packet(buf, static_cast<size_t>(n), session_id_,
@@ -727,8 +729,20 @@ void HostEngine::udp_rx_loop() {
                     float y = r.read_f32();
                     if (r.ok() && input_) {
                         if ((mflags & kMouseFlagRelative) != 0) {
-                            input_->inject_mouse_move(x, y, true);
+                            if (has_abs_move) {
+                                input_->inject_mouse_move(abs_x, abs_y, false);
+                                has_abs_move = false;
+                            }
+                            rel_dx += x;
+                            rel_dy += y;
+                            has_rel_move = true;
                         } else {
+                            if (has_rel_move) {
+                                input_->inject_mouse_move(rel_dx, rel_dy, true);
+                                rel_dx = 0.0f;
+                                rel_dy = 0.0f;
+                                has_rel_move = false;
+                            }
                             has_abs_move = true;
                             abs_x = x;
                             abs_y = y;
@@ -764,6 +778,9 @@ void HostEngine::udp_rx_loop() {
             }
         } while ((n = udp_sock_.recv_from_nowait(buf, sizeof(buf), src)) > 0);
 
+        if (has_rel_move && input_) {
+            input_->inject_mouse_move(rel_dx, rel_dy, true);
+        }
         if (has_abs_move && input_) {
             input_->inject_mouse_move(abs_x, abs_y, false);
         }

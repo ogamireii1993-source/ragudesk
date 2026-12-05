@@ -32,6 +32,8 @@ private:
 
     float wheel_accum_x_ = 0.0f;
     float wheel_accum_y_ = 0.0f;
+    float rel_accum_x_ = 0.0f;
+    float rel_accum_y_ = 0.0f;
 
     std::unordered_set<unsigned int> pressed_keys_;
     std::unordered_set<unsigned int> pressed_buttons_;
