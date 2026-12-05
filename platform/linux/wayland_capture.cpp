@@ -314,17 +314,22 @@ const spa_pod* build_format_pod(spa_pod_builder* b) {
     spa_pod_builder_rectangle(b, max_sz.width, max_sz.height);
     spa_pod_builder_pop(b, &size_f);
 
-    // Framerate range
+    // Framerate range (variable 0..240 fps + maxFramerate 120 fps for compositor pacing)
     spa_pod_frame fps_f{};
     spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_framerate, 0);
     spa_pod_builder_push_choice(b, &fps_f, SPA_CHOICE_Range, 0);
-    spa_fraction def_fps{60, 1};
-    spa_fraction min_fps{0, 1};
-    spa_fraction max_fps{240, 1};
-    spa_pod_builder_fraction(b, def_fps.num, def_fps.denom);
-    spa_pod_builder_fraction(b, min_fps.num, min_fps.denom);
-    spa_pod_builder_fraction(b, max_fps.num, max_fps.denom);
+    spa_pod_builder_fraction(b, 0, 1);
+    spa_pod_builder_fraction(b, 0, 1);
+    spa_pod_builder_fraction(b, 240, 1);
     spa_pod_builder_pop(b, &fps_f);
+
+    spa_pod_frame maxfps_f{};
+    spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_maxFramerate, 0);
+    spa_pod_builder_push_choice(b, &maxfps_f, SPA_CHOICE_Range, 0);
+    spa_pod_builder_fraction(b, 120, 1);
+    spa_pod_builder_fraction(b, 1, 1);
+    spa_pod_builder_fraction(b, 240, 1);
+    spa_pod_builder_pop(b, &maxfps_f);
 
     return static_cast<const spa_pod*>(spa_pod_builder_pop(b, &obj_f));
 }
@@ -334,24 +339,41 @@ const spa_pod* build_format_pod(spa_pod_builder* b) {
 void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
                                  uint32_t width, uint32_t spa_video_format) {
     if (!src || !dst || width == 0) return;
-    if (spa_video_format == SPA_VIDEO_FORMAT_RGBx || spa_video_format == SPA_VIDEO_FORMAT_RGBA) {
-        for (uint32_t x = 0; x < width; ++x) {
-            const uint8_t* s = src + static_cast<size_t>(x) * 4;
-            uint8_t* d = dst + static_cast<size_t>(x) * 4;
-            d[0] = s[2]; // B
-            d[1] = s[1]; // G
-            d[2] = s[0]; // R
-            d[3] = (spa_video_format == SPA_VIDEO_FORMAT_RGBx) ? 0xFF : s[3];
-        }
-    } else {
-        // BGRx or BGRA matches AV_PIX_FMT_BGRA byte order [B, G, R, A]
+    if (spa_video_format == SPA_VIDEO_FORMAT_BGRA) {
         std::memcpy(dst, src, static_cast<size_t>(width) * 4);
-        if (spa_video_format == SPA_VIDEO_FORMAT_BGRx) {
-            for (uint32_t x = 0; x < width; ++x) {
-                dst[static_cast<size_t>(x) * 4 + 3] = 0xFF;
-            }
-        }
+        return;
     }
+    if (spa_video_format == SPA_VIDEO_FORMAT_BGRx) {
+        for (uint32_t x = 0; x < width; ++x) {
+            uint32_t px = 0;
+            std::memcpy(&px, src + static_cast<size_t>(x) * 4, 4);
+            px |= 0xFF000000u;
+            std::memcpy(dst + static_cast<size_t>(x) * 4, &px, 4);
+        }
+        return;
+    }
+    if (spa_video_format == SPA_VIDEO_FORMAT_RGBx) {
+        for (uint32_t x = 0; x < width; ++x) {
+            uint32_t px = 0;
+            std::memcpy(&px, src + static_cast<size_t>(x) * 4, 4);
+            // Little-endian RGBx = [R, G, B, x] -> BGRA = [B, G, R, FF]
+            uint32_t out = (px & 0x0000FF00u) | ((px & 0x000000FFu) << 16) |
+                           ((px & 0x00FF0000u) >> 16) | 0xFF000000u;
+            std::memcpy(dst + static_cast<size_t>(x) * 4, &out, 4);
+        }
+        return;
+    }
+    if (spa_video_format == SPA_VIDEO_FORMAT_RGBA) {
+        for (uint32_t x = 0; x < width; ++x) {
+            uint32_t px = 0;
+            std::memcpy(&px, src + static_cast<size_t>(x) * 4, 4);
+            uint32_t out = (px & 0xFF00FF00u) | ((px & 0x000000FFu) << 16) |
+                           ((px & 0x00FF0000u) >> 16);
+            std::memcpy(dst + static_cast<size_t>(x) * 4, &out, 4);
+        }
+        return;
+    }
+    std::memcpy(dst, src, static_cast<size_t>(width) * 4);
 }
 
 // ============================================================================
@@ -361,28 +383,43 @@ WaylandScreenCapture::WaylandScreenCapture(std::shared_ptr<WaylandPortalSession>
     : portal_(portal ? std::move(portal) : std::make_shared<WaylandPortalSession>()) {}
 
 WaylandScreenCapture::~WaylandScreenCapture() {
+    restore_resolution();
     stop_pipewire();
     if (portal_) portal_->close();
 }
 
 std::vector<RemoteDisplayInfo> WaylandScreenCapture::list_displays() {
+    if (probed_output_names_.empty()) {
+        auto initial = probe_wayland_outputs();
+        for (const auto& d : initial) {
+            probed_output_names_.push_back(d.name);
+        }
+    }
+
     // 1. If PipeWire stream has active negotiated dimensions, return authoritative portal stream(s)
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
-        if (neg_w_ > 0 && neg_h_ > 0 && portal_ && portal_->is_active()) {
+        uint32_t live_w = frame_w_ ? frame_w_ : neg_w_;
+        uint32_t live_h = frame_h_ ? frame_h_ : neg_h_;
+        if (live_w > 0 && live_h > 0 && portal_ && portal_->is_active()) {
             auto pstreams = portal_->streams();
             std::vector<RemoteDisplayInfo> out;
             uint16_t idx = 0;
             for (const auto& ps : pstreams) {
                 RemoteDisplayInfo d;
-                d.index = idx++;
+                d.index = idx;
                 d.x = ps.x;
                 d.y = ps.y;
-                d.width = static_cast<uint16_t>(ps.width ? ps.width : neg_w_);
-                d.height = static_cast<uint16_t>(ps.height ? ps.height : neg_h_);
+                d.width = static_cast<uint16_t>((idx == selected_index_ || !ps.width) ? live_w : ps.width);
+                d.height = static_cast<uint16_t>((idx == selected_index_ || !ps.height) ? live_h : ps.height);
                 d.refresh_hz = 60;
-                d.is_primary = (d.index == 0) ? 1 : 0;
-                d.name = (ps.source_type == 4 ? "Virtual-" : "Wayland-") + std::to_string(d.index + 1);
+                d.is_primary = (idx == 0) ? 1 : 0;
+                if (idx < probed_output_names_.size() && !probed_output_names_[idx].empty()) {
+                    d.name = probed_output_names_[idx];
+                } else {
+                    d.name = (ps.source_type == 4 ? "Virtual-" : "Wayland-") + std::to_string(idx + 1);
+                }
+                ++idx;
                 out.push_back(std::move(d));
             }
             if (!out.empty()) return out;
@@ -391,7 +428,13 @@ std::vector<RemoteDisplayInfo> WaylandScreenCapture::list_displays() {
 
     // 2. Otherwise read-only Wayland wl_output probe (zero portal popups)
     auto probed = probe_wayland_outputs();
-    if (!probed.empty()) return probed;
+    if (!probed.empty()) {
+        probed_output_names_.clear();
+        for (const auto& d : probed) {
+            probed_output_names_.push_back(d.name);
+        }
+        return probed;
+    }
 
     RemoteDisplayInfo fallback;
     fallback.index = 0;
@@ -650,12 +693,16 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
 
     if (info.size.width > 0 && info.size.height > 0) {
         std::lock_guard<std::mutex> lk(frame_mu_);
+        bool size_changed = (neg_w_ != info.size.width || neg_h_ != info.size.height);
         neg_format_ = static_cast<uint32_t>(info.format);
         neg_w_ = info.size.width;
         neg_h_ = info.size.height;
-        if (frame_w_ == 0 || frame_h_ == 0) {
+        if (size_changed || frame_w_ == 0 || frame_h_ == 0) {
             frame_w_ = neg_w_;
             frame_h_ = neg_h_;
+            if (size_changed) {
+                has_fresh_frame_ = false;
+            }
         }
     }
 
@@ -767,19 +814,24 @@ void WaylandScreenCapture::on_pw_process() {
             if (static_cast<size_t>(crop_y + crop_h - 1) * stride +
                     static_cast<size_t>(crop_x + crop_w) * 4 <=
                 avail) {
-                std::lock_guard<std::mutex> lk(frame_mu_);
-                latest_bgra_.resize(static_cast<size_t>(crop_w) * crop_h * 4);
+                // Convert outside frame_mu_ into PipeWire-owned write_bgra_
+                write_bgra_.resize(static_cast<size_t>(crop_w) * crop_h * 4);
                 for (uint32_t y = 0; y < crop_h; ++y) {
                     const uint8_t* row_src = pixels + static_cast<size_t>(crop_y + y) * stride +
                                              static_cast<size_t>(crop_x) * 4;
-                    uint8_t* row_dst = latest_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
+                    uint8_t* row_dst = write_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
                     convert_wayland_row_to_bgra(row_src, row_dst, crop_w, fmt);
                 }
-                frame_w_ = crop_w;
-                frame_h_ = crop_h;
-                has_frame_ = true;
-                ++frame_seq_;
-                frame_cv_.notify_one();
+                {
+                    std::lock_guard<std::mutex> lk(frame_mu_);
+                    write_bgra_.swap(ready_bgra_);
+                    frame_w_ = crop_w;
+                    frame_h_ = crop_h;
+                    has_frame_ = true;
+                    has_fresh_frame_ = true;
+                    ++frame_seq_;
+                    frame_cv_.notify_one();
+                }
             }
         }
     }
@@ -799,21 +851,28 @@ bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
         return false;
     }
 
-    std::unique_lock<std::mutex> lk(frame_mu_);
-    if (frame_seq_ == last_delivered_seq_) {
-        frame_cv_.wait_for(lk, std::chrono::milliseconds(16), [&]() {
-            return frame_seq_ != last_delivered_seq_ || stream_broken_.load();
-        });
+    uint32_t w = 0;
+    uint32_t h = 0;
+    {
+        std::unique_lock<std::mutex> lk(frame_mu_);
+        if (!has_fresh_frame_) {
+            frame_cv_.wait_for(lk, std::chrono::milliseconds(24), [&]() {
+                return has_fresh_frame_ || stream_broken_.load();
+            });
+        }
+        if (has_fresh_frame_ && !ready_bgra_.empty() && frame_w_ > 0 && frame_h_ > 0) {
+            deliver_bgra_.swap(ready_bgra_);
+            deliver_w_ = frame_w_;
+            deliver_h_ = frame_h_;
+            has_fresh_frame_ = false;
+            last_delivered_seq_ = frame_seq_;
+        }
+        if (deliver_bgra_.empty() || deliver_w_ == 0 || deliver_h_ == 0) {
+            return false;
+        }
+        w = deliver_w_;
+        h = deliver_h_;
     }
-    if (!has_frame_ || frame_w_ == 0 || frame_h_ == 0 || latest_bgra_.empty()) {
-        return false;
-    }
-
-    deliver_bgra_ = latest_bgra_;
-    last_delivered_seq_ = frame_seq_;
-    uint32_t w = frame_w_;
-    uint32_t h = frame_h_;
-    lk.unlock();
 
     out_frame.width = w;
     out_frame.height = h;
@@ -848,35 +907,81 @@ void WaylandScreenCapture::set_privacy_mode(bool) {}
 
 bool WaylandScreenCapture::set_resolution(uint16_t width, uint16_t height) {
     if (width < 320 || height < 240) return false;
-    std::string mode = std::to_string(width) + "x" + std::to_string(height);
+    width &= ~1u;
+    height &= ~1u;
 
-    // Best-effort compositor output resize for wlroots/Hyprland/Sway/KDE if available
-    if (find_executable_in_path("hyprctl")) {
+    std::string target_out;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (selected_index_ < probed_output_names_.size()) {
+            target_out = probed_output_names_[selected_index_];
+        }
+    }
+    if (target_out.empty()) {
         auto disps = list_displays();
-        if (!disps.empty() && !disps[0].name.empty()) {
-            std::string arg = disps[0].name + "," + mode + "@60,auto,1";
-            if (run_cmd_capture("hyprctl", {"keyword", "monitor", arg}, nullptr, nullptr)) {
-                return true;
-            }
+        uint16_t idx = selected_index_ < disps.size() ? selected_index_ : 0;
+        if (idx < disps.size()) target_out = disps[idx].name;
+    }
+    if (target_out.empty() || target_out == "Wayland Display") return false;
+
+    std::string mode = std::to_string(width) + "x" + std::to_string(height);
+    std::string mode_hz = mode + "@60Hz";
+    std::string applied_tool;
+
+    const char* hypr_sig = std::getenv("HYPRLAND_INSTANCE_SIGNATURE");
+    const char* sway_sock = std::getenv("SWAYSOCK");
+
+    if (hypr_sig && *hypr_sig && find_executable_in_path("hyprctl")) {
+        std::string arg = target_out + "," + mode + "@60,auto,1";
+        if (run_cmd_capture("hyprctl", {"keyword", "monitor", arg}, nullptr, nullptr)) {
+            applied_tool = "hyprctl";
         }
     }
-    if (find_executable_in_path("swaymsg")) {
-        if (run_cmd_capture("swaymsg", {"output", "*", "mode", mode}, nullptr, nullptr)) {
-            return true;
+    if (applied_tool.empty() && sway_sock && *sway_sock && find_executable_in_path("swaymsg")) {
+        if (run_cmd_capture("swaymsg", {"output", target_out, "mode", mode_hz}, nullptr, nullptr) ||
+            run_cmd_capture("swaymsg", {"output", target_out, "mode", "--custom", mode_hz}, nullptr, nullptr)) {
+            applied_tool = "swaymsg";
         }
     }
-    if (find_executable_in_path("wlr-randr")) {
-        auto disps = list_displays();
-        if (!disps.empty() && !disps[0].name.empty()) {
-            if (run_cmd_capture("wlr-randr", {"--output", disps[0].name, "--mode", mode}, nullptr, nullptr)) {
-                return true;
-            }
+    if (applied_tool.empty() && find_executable_in_path("wlr-randr")) {
+        if (run_cmd_capture("wlr-randr", {"--output", target_out, "--mode", mode}, nullptr, nullptr) ||
+            run_cmd_capture("wlr-randr", {"--output", target_out, "--custom-mode", mode_hz}, nullptr, nullptr) ||
+            run_cmd_capture("wlr-randr", {"--output", target_out, "--custom-mode", mode}, nullptr, nullptr)) {
+            applied_tool = "wlr-randr";
         }
     }
-    return false;
+    if (applied_tool.empty() && find_executable_in_path("kscreen-doctor")) {
+        std::string arg = "output." + target_out + ".mode." + mode + "@60";
+        if (run_cmd_capture("kscreen-doctor", {arg}, nullptr, nullptr)) {
+            applied_tool = "kscreen-doctor";
+        }
+    }
+
+    if (applied_tool.empty()) return false;
+
+    if (!has_orig_res_) {
+        orig_output_name_ = target_out;
+        has_orig_res_ = true;
+    }
+    active_res_tool_ = applied_tool;
+    std::this_thread::sleep_for(std::chrono::milliseconds(140));
+    return true;
 }
 
-void WaylandScreenCapture::restore_resolution() {}
+void WaylandScreenCapture::restore_resolution() {
+    if (!has_orig_res_ || orig_output_name_.empty()) return;
+    if (active_res_tool_ == "hyprctl" && find_executable_in_path("hyprctl")) {
+        std::string arg = orig_output_name_ + ",preferred,auto,1";
+        run_cmd_capture("hyprctl", {"keyword", "monitor", arg}, nullptr, nullptr);
+    } else if (active_res_tool_ == "swaymsg" && find_executable_in_path("swaymsg")) {
+        run_cmd_capture("swaymsg", {"output", orig_output_name_, "mode", "--preferred"}, nullptr, nullptr);
+    } else if (active_res_tool_ == "wlr-randr" && find_executable_in_path("wlr-randr")) {
+        run_cmd_capture("wlr-randr", {"--output", orig_output_name_, "--preferred"}, nullptr, nullptr);
+    }
+    has_orig_res_ = false;
+    orig_output_name_.clear();
+    active_res_tool_.clear();
+}
 
 bool WaylandScreenCapture::ensure_virtual_display(uint16_t, uint16_t, uint16_t, bool,
                                                   RemoteDisplayInfo*) {

@@ -82,11 +82,20 @@ private:
     uint32_t neg_h_ = 0;
     uint32_t frame_w_ = 0;
     uint32_t frame_h_ = 0;
+    uint32_t deliver_w_ = 0;
+    uint32_t deliver_h_ = 0;
     uint64_t frame_seq_ = 0;
     uint64_t last_delivered_seq_ = 0;
     bool has_frame_ = false;
-    std::vector<uint8_t> latest_bgra_;
+    bool has_fresh_frame_ = false;
+    std::vector<uint8_t> write_bgra_;
+    std::vector<uint8_t> ready_bgra_;
     std::vector<uint8_t> deliver_bgra_;
+
+    std::vector<std::string> probed_output_names_;
+    bool has_orig_res_ = false;
+    std::string orig_output_name_;
+    std::string active_res_tool_;
 };
 
 class WaylandClipboard : public IClipboard {

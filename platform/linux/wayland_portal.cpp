@@ -414,7 +414,7 @@ bool WaylandPortalSession::start_combined_locked(bool prefer_virtual,
     if (prefer_virtual && (avail_sources & 4u)) {
         src_types = 1u | 4u; // MONITOR | VIRTUAL
     }
-    uint32_t cursor_mode = (avail_cursors & 2u) ? 2u : 1u; // Embedded preferred
+    uint32_t cursor_mode = (avail_cursors & 1u) ? 1u : ((avail_cursors & 2u) ? 2u : 1u); // Hidden preferred
     cursor_embedded_ = (cursor_mode == 2u);
 
     h_tok = make_token("ragu_sc_src");
@@ -564,7 +564,7 @@ bool WaylandPortalSession::start_screencast_only_locked(bool prefer_virtual,
     }
 
     uint32_t src_types = (prefer_virtual && (avail_sources & 4u)) ? (1u | 4u) : 1u;
-    uint32_t cursor_mode = (avail_cursors & 2u) ? 2u : 1u;
+    uint32_t cursor_mode = (avail_cursors & 1u) ? 1u : ((avail_cursors & 2u) ? 2u : 1u);
     cursor_embedded_ = (cursor_mode == 2u);
 
     h_tok = make_token("ragu_sc_src2");

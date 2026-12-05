@@ -235,9 +235,19 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     [self addTrackingArea:_trackingArea];
 }
 
+- (BOOL)isPointOverOverlaySubview:(NSPoint)winPoint {
+    if (!self.superview || !self.window) return NO;
+    NSPoint sp = [self.superview convertPoint:winPoint fromView:nil];
+    NSView* hit = [self.superview hitTest:sp];
+    return hit != nil && hit != self && ![hit isDescendantOf:self];
+}
+
 - (void)cursorUpdate:(NSEvent*)event {
-    (void)event;
     if (_relativeMouseMode) return;
+    if (event && [self isPointOverOverlaySubview:event.locationInWindow]) {
+        [[NSCursor arrowCursor] set];
+        return;
+    }
     if (_cursorHidden && _invisibleCursor) {
         [_invisibleCursor set];
     } else if (_remoteCursor) {
@@ -397,10 +407,19 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
                           hotX:(uint16_t)hotX
                           hotY:(uint16_t)hotY
                        visible:(BOOL)visible {
+    BOOL overOverlay = NO;
+    if (self.window) {
+        NSPoint winPt = [self.window mouseLocationOutsideOfEventStream];
+        overOverlay = [self isPointOverOverlaySubview:winPt];
+    }
     if (!visible || !rgba || width == 0 || height == 0) {
         _cursorHidden = YES;
-        if (!_relativeMouseMode && _invisibleCursor) {
-            [_invisibleCursor set];
+        if (!_relativeMouseMode) {
+            if (overOverlay) {
+                [[NSCursor arrowCursor] set];
+            } else if (_invisibleCursor) {
+                [_invisibleCursor set];
+            }
         }
         return;
     }
@@ -423,7 +442,11 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     _remoteCursor = [[NSCursor alloc] initWithImage:img hotSpot:NSMakePoint(hotX, hotY)];
     _cursorHidden = NO;
     if (!_relativeMouseMode) {
-        [_remoteCursor set];
+        if (overOverlay) {
+            [[NSCursor arrowCursor] set];
+        } else {
+            [_remoteCursor set];
+        }
     }
 }
 
@@ -447,6 +470,10 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
 
 - (void)dispatchMouseMove:(NSEvent*)event {
     if (!_onMouseMove) return;
+    if (!_relativeMouseMode && event && [self isPointOverOverlaySubview:event.locationInWindow]) {
+        [[NSCursor arrowCursor] set];
+        return;
+    }
     if (_relativeMouseMode) {
         _onMouseMove(static_cast<float>(event.deltaX), static_cast<float>(event.deltaY), YES);
     } else {
