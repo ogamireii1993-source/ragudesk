@@ -4,160 +4,179 @@
 
 <br/><br/>
 
+**English** · [Español](README.es.md)
+
+<br/>
+
 [![Release](https://img.shields.io/github/v/release/ogamireii1993-source/ragudesk?style=flat-square&color=EF4444&label=Release)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![macOS Universal DMG](https://img.shields.io/badge/macOS-Universal%20.dmg-22C55E?style=flat-square&logo=apple&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Linux x86_64](https://img.shields.io/badge/Linux-x86__64%20.tar.gz-22C55E?style=flat-square&logo=linux&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Windows Coming Soon](https://img.shields.io/badge/Windows-Coming%20Soon-F59E0B?style=flat-square&logo=windows&logoColor=white)](#roadmap)
+[![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-EF4444?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/ragudesk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1B202A?style=flat-square)](LICENSE)
 
-**Escritorio remoto nativo escrito 100% desde cero en C++20 y Objective-C++ — cero Electron, cero WebView, cero copias CPU en renderizado — diseñado para controlar Linux desde macOS (y viceversa) a 60–120 FPS por LAN.**
+**Native remote desktop written 100% from scratch in C++20 and Objective-C++ — zero Electron, zero WebView, zero CPU copies on GPU render — engineered to control Linux from macOS (and vice versa) at 60–120 FPS over LAN.**
 
-[Descargar macOS `.dmg`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Descargar Linux `.tar.gz`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Arquitectura](#arquitectura) · [Compilar](#compilar-desde-código-fuente)
+[Download macOS `.dmg`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Download Linux `.tar.gz`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Support on Ko-fi](https://ko-fi.com/ragudesk) · [Architecture](#architecture)
 
 </div>
 
 ---
 
-## Descargas (Releases)
+## Downloads (Releases)
 
 <img src="docs/images/platforms.png" alt="RaguDesk Platform Availability" width="100%" />
 
-| Plataforma | Paquete | Estado | Notas |
+| Platform | Package | Status | Notes |
 |---|---|---|---|
-| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.2.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS muestra advertencia de firma ad-hoc, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux** (`x86_64`) | `RaguDesk-1.2.0-linux-x86_64.tar.gz` | **Disponible** | Incluye `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3) y `./install.sh`. |
-| **Windows 10 / 11** (`x64`) | — | **Coming Soon** | En desarrollo para `v1.3`: DXGI Desktop Duplication, D3D11 NV12, NVENC / AMF / QSV, WASAPI y driver de monitor virtual IDD. |
+| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.2.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux** (`x86_64`) | `RaguDesk-1.2.0-linux-x86_64.tar.gz` | **Available** | Includes `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3), and `./install.sh`. |
+| **Windows 10 / 11** (`x64`) | — | **Coming Soon** | In development for `v1.3`: DXGI Desktop Duplication, D3D11 NV12, NVENC / AMF / QSV, WASAPI loopback, and IDD virtual display driver. |
 
-> Descarga siempre la última compilación verificada en **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
+> Always grab the latest verified build from **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
 
 ---
 
-## Interfaz RaguOS Obsidian Precision
+## RaguOS Coral-Obsidian Interface
 
 <div align="center">
 <img src="docs/images/macos-ui.png" alt="RaguDesk macOS Cocoa & Metal 3-Pane UI" width="92%" />
 <br/>
-<sub><b>RaguDesk Client en macOS (Cocoa + Metal + VideoToolbox — 3 paneles):</b> Dispositivos emparejados en 1 clic sin PIN, descubrimiento LAN automático, panel derecho integrado de <i>File Transfers</i> con Drag & Drop E2EE y renderizado GPU NV12 zero-copy.</sub>
+<sub><b>RaguDesk Client on macOS (Cocoa + Metal + VideoToolbox — 3-pane layout):</b> 1-click paired devices without re-entering PIN, automatic LAN discovery, integrated <i>File Transfers</i> drawer with encrypted Drag &amp; Drop, and zero-copy GPU NV12 rendering.</sub>
 <br/><br/>
-<img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 UI" width="92%" />
+<img src="docs/images/linux-host-ui.png" alt="RaguDesk Linux Host GTK4 3-Pane UI" width="92%" />
 <br/>
-<sub><b>RaguDesk Host en Linux (GTK4 — diseño 3 paneles):</b> Navegación lateral, tarjeta PIN con keycaps individuales, telemetría en vivo (resolución virtual CVT-RBv2, FPS, encode y bitrate), panel derecho de <i>File Transfers</i> con Drag & Drop cifrado y cierre limpio a segundo plano.</sub>
+<sub><b>RaguDesk Host on Linux (GTK4 — 3-pane layout):</b> Coral-Obsidian sidebar navigation, individual PIN keycaps, live telemetry with sparklines (exact CVT-RBv2 virtual resolution, FPS, encode latency, bitrate), integrated <i>File Transfers</i> drawer, and clean minimize-to-background.</sub>
 </div>
 
-### Características clave
+### Key Features
 
-- **60–120 FPS reales con baja latencia**: Renderizado **Metal** directo desde `CVPixelBuffer` NV12 (conversión BT.709 en GPU, **cero copias CPU**) en macOS y **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **MIT-SHM** en Linux.
-- **Monitor virtual dedicado en Linux (Solo / Extend)**:
-  - Crea automáticamente un display virtual (**VKMS** o respaldo **AMDGPU synthetic EDID**).
-  - Generador puro en C++20 de timings **VESA CVT-RBv2** a nivel de píxel par exacto (soporta `1636×1024`, `1470×956`, `1512×982`, `2880×1800`, `3840×2160` o resolución personalizada sin errores de `cvt` ni desbordes de `--fb`).
-  - Resincronización automática del compositor **picom GLX** y shell (`SIGUSR1`) en cada cambio de resolución.
-- **Emparejamiento persistente 1-Click**: Autenticación inicial con PIN de 6 dígitos; tras el primer enlace intercambia un token criptográfico por dispositivo para reconectar en 1 clic sin volver a escribir el PIN.
-- **Cifrado de extremo a extremo (E2EE)**: Handshake efímero **X25519** + verificación HMAC del PIN + cifrado autenticado **ChaCha20-Poly1305** con protección anti-replay en TCP y UDP.
-- **Gestor de archivos bidireccional**: Exploración remota local/host en doble panel, arrastrar y soltar archivos a la ventana de sesión y verificación automática **SHA-256**.
-- **Audio estéreo y portapapeles sincronizado**: Audio **IMA-ADPCM** 48 kHz en paquetes de 10 ms con retardo algorítmico 0 + portapapeles bidireccional UTF-8 + Modo Privacidad (oculta monitores físicos).
-- **Segundo plano inteligente**: Cerrar la ventana en Linux minimiza a segundo plano manteniendo el túnel activo sin perder la conexión; botón explícito `Cerrar servidor y salir` en la barra lateral.
+- **Real 60–120 FPS with ultra-low latency**: Direct **Metal** rendering from `CVPixelBuffer` NV12 (BT.709 GPU shader, **zero CPU copies**) on macOS and hardware **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** on Linux.
+- **Dedicated Linux Virtual Monitor (Solo / Extend)**:
+  - Automatically provisions a virtual display (**VKMS** or **AMDGPU synthetic EDID** fallback).
+  - Pure C++20 **VESA CVT-RBv2** modeline generator with exact even-pixel granularity (supports `1636×1024`, `1470×956`, `1512×982`, `2880×1800`, `3840×2160`, or any custom `W × H` without `cvt` 8px rounding or `--fb` mismatches).
+  - Automatic compositor (**picom GLX**) and shell resync (`SIGUSR1`) on every display mode transition.
+- **1-Click Persistent Pairing**: Initial 6-digit PIN authentication followed by per-device token exchange so trusted devices reconnect in one click without re-typing the PIN.
+- **End-to-End Encryption (E2EE)**: Ephemeral **X25519** key exchange + HMAC PIN verification + authenticated **ChaCha20-Poly1305** across both TCP and UDP with replay protection.
+- **Bidirectional File Manager**: Dual-pane local/remote browser, drag-and-drop upload from the main window or active stream, live MB/s progress, and automatic **SHA-256** verification.
+- **Stereo Audio & Clipboard Sync**: Zero-algorithmic-delay 48 kHz **IMA-ADPCM** audio (10 ms packets), UTF-8 clipboard sync, and Privacy Mode (blanks physical host monitors).
+- **Smart Background Keepalive**: Closing the Linux host window minimizes cleanly to the background without tearing down active remote sessions, with an explicit `Stop Server & Exit` confirmation guard.
 
 ---
 
-## Arquitectura
+## Architecture
 
 <img src="docs/images/architecture.png" alt="RaguDesk Zero-Copy Pipeline Architecture" width="100%" />
 
 ```text
 v1.2/
-├── core/                    # Motor C++20 portable (0 dependencias externas)
+├── core/                    # Portable C++20 engine (zero external dependencies)
 │   ├── crypto.*             # X25519, ChaCha20-Poly1305, SHA-256, HMAC-SHA256
-│   ├── session.*            # Handshake, canal TCP seguro, file manager + checksums
-│   ├── video_transport.*    # Fragmentación UDP MTU<=1280, NACK <3ms y PLI
-│   ├── audio_codec.*        # IMA-ADPCM estéreo 48kHz (0 muestras de retardo)
-│   ├── trust_store.*        # PIN persistente + tokens por dispositivo (con migración)
-│   ├── discovery.*          # Beacon auto-descubrimiento LAN (UDP 47988)
-│   └── host_engine.*        # Loop captura->encode->UDP, input remoto y archivos
+│   ├── session.*            # Handshake, encrypted TCP channel, file transfers + SHA-256
+│   ├── video_transport.*    # UDP MTU<=1280 packetization, <3ms NACK & instant PLI
+│   ├── audio_codec.*        # Stereo 48kHz IMA-ADPCM (zero algorithmic delay)
+│   ├── trust_store.*        # Persistent PIN + trusted device tokens (with legacy migration)
+│   ├── discovery.*          # LAN auto-discovery UDP beacon (port 47988)
+│   └── host_engine.*        # Capture->Encode->UDP loop, remote input & file events
 ├── platform/
 │   ├── linux/               # X11 MIT-SHM, VKMS/XRandR + CVT-RBv2, VAAPI, GTK4, SDL3
-│   └── macos/               # Metal NV12 shader, VideoToolbox, AudioToolbox, Cocoa UI
+│   └── macos/               # Metal NV12 shader, VideoToolbox, AudioToolbox, Cocoa 3-pane UI
 ├── scripts/
-│   ├── build_macos.sh       # Compila RaguDesk.app universal (--universal --dmg)
-│   ├── package_linux.sh     # Empaqueta dist/RaguDesk-<ver>-linux-x86_64.tar.gz
+│   ├── build_macos.sh       # Builds universal RaguDesk.app (--universal --dmg --install)
+│   ├── package_linux.sh     # Packages dist/RaguDesk-<ver>-linux-x86_64.tar.gz
 │   ├── setup_virtual_display.sh
 │   └── install_linux_service.sh
-└── tests/                   # Suite unitaria criptográfica, transporte y benchmark VAAPI
+└── tests/                   # Crypto RFC vectors, transport NACK/CVT tests & VAAPI benchmark
 ```
 
 ---
 
-## Instalación rápida desde Release
+## Quick Install
 
-### macOS (`RaguDesk.app` desde `.dmg`)
-1. Descarga `RaguDesk-1.2.0-macOS-universal.dmg` desde [Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
-2. Abre el `.dmg` y arrastra **RaguDesk** a `Applications`.
-3. Si macOS indica app de desarrollador no identificado (firma ad-hoc local):
+### macOS (`RaguDesk.app` from `.dmg`)
+1. Download `RaguDesk-1.2.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+2. Open the `.dmg` and drag **RaguDesk** into `Applications`.
+3. If macOS Gatekeeper warns about the ad-hoc local signature on first launch:
    ```bash
    xattr -cr /Applications/RaguDesk.app
    ```
-4. Permite acceso a **Red local** (y **Grabación de pantalla / Accesibilidad** solo si usarás *Share This Mac*).
+4. Grant **Local Network** permission (and **Screen Recording / Accessibility** if using *Share This Mac*).
 
-### Linux (`x86_64` desde `.tar.gz`)
+### Linux (`x86_64` from `.tar.gz`)
 ```bash
 tar -xzf RaguDesk-1.2.0-linux-x86_64.tar.gz
 cd RaguDesk-1.2.0-linux-x86_64
 ./install.sh
 ```
-Dependencias en runtime (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libx11 libxext libxtst libxfixes libxrandr`.
+Runtime dependencies (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libx11 libxext libxtst libxfixes libxrandr`.
 
-Para habilitar el **Monitor Virtual dedicado (VKMS Solo / Extend)** en Linux sin pedir contraseña `sudo` en cada conexión:
+To enable the dedicated **Linux Virtual Monitor (VKMS Solo / Extend)** without `sudo` prompts during connections:
 ```bash
 sudo bash scripts/setup_virtual_display.sh
 ```
 
 ---
 
-## Compilar desde código fuente
+## Build from Source
 
-### Linux (Arch / Ubuntu / Fedora)
+### Linux
 ```bash
 make -j"$(nproc)" tests all
 ./build/ragudesk
 ```
-- `./build/ragudesk` — Interfaz gráfica Host & Connect (GTK4).
-- `./build/ragudesk-host` — Host headless CLI (`--pin`, `--fps`, `--bitrate`, `--codec`, `--res WxH`).
-- `./build/ragudesk-client <host_ip>` — Cliente nativo Linux (SDL3 + FFmpeg).
-- `bash scripts/package_linux.sh` — Genera el paquete distribuible `.tar.gz` en `dist/`.
+- `./build/ragudesk` — 3-pane Host & Connect GUI (GTK4).
+- `./build/ragudesk-host` — Headless CLI Host (`--pin`, `--fps`, `--bitrate`, `--codec`, `--res WxH`).
+- `./build/ragudesk-client <host_ip>` — Native Linux Viewer (SDL3 + FFmpeg).
+- `bash scripts/package_linux.sh` — Builds the distributable `.tar.gz` archive in `dist/`.
 
-### macOS (solo requiere Xcode Command Line Tools)
+### macOS (requires Apple Xcode Command Line Tools only)
 ```bash
-xcode-select --install   # si aún no está instalado
+xcode-select --install
 bash scripts/build_macos.sh --universal --dmg
-# O para compilar e instalar directo en ~/Applications:
+# Or build & install directly to ~/Applications:
 bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 ```
 
 ---
 
-## Atajos en sesión
+## Keyboard Shortcuts
 
-| Acción | Linux (SDL3) | macOS (Metal) |
+| Action | Linux (SDL3) | macOS (Metal) |
 |---|---|---|
-| Pantalla completa | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` |
-| Bloqueo de ratón (FPS / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` |
-| Mostrar / ocultar HUD | `Ctrl+Alt+H` | `Ctrl+Opt+H` |
-| Silenciar audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` |
-| Cambiar monitor remoto | `Ctrl+Alt+D` | Selector en barra HUD |
-| Desconectar sesión | `Ctrl+Alt+Q` | `Ctrl+Opt+Q` |
-| Enviar archivos | Arrastrar archivo a la ventana | Arrastrar archivo o panel **Files** |
+| Toggle Fullscreen | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` |
+| Mouse Lock (FPS / 3D) | `Ctrl+Alt+G` | `Ctrl+Opt+G` |
+| Toggle HUD Pill | `Ctrl+Alt+H` | `Ctrl+Opt+H` |
+| Mute / Unmute Audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` |
+| Switch Remote Monitor | `Ctrl+Alt+D` | HUD Display picker |
+| Disconnect Session | `Ctrl+Alt+Q` | `Ctrl+Opt+Q` |
+| Send Files | Drag & drop onto window | Drag & drop or **Files** drawer |
+
+---
+
+## Support RaguDesk
+
+If **RaguDesk** saves you time or powers your Linux + Mac setup, consider buying a coffee to keep the project **100% free, ad-free, and open-source**, and help fund the upcoming **Windows (DXGI / D3D11)** release:
+
+<div align="center">
+
+[![Support RaguDesk on Ko-fi](https://img.shields.io/badge/Buy%20me%20a%20coffee%20on-Ko--fi%20(ragudesk)-EF4444?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/ragudesk)
+
+**[https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)**
+
+</div>
 
 ---
 
 ## Roadmap
 
-- [x] Motor C++20 cifrado E2EE (X25519 + ChaCha20-Poly1305) y transporte UDP NACK/PLI
-- [x] Cliente macOS nativo Metal NV12 zero-copy + VideoToolbox + AudioToolbox + HUD Control Center
-- [x] Monitor virtual Linux VKMS con CVT-RBv2 exacto y resincronización automática de `picom`
-- [x] Emparejamiento 1-Click persistente y Gestor de Archivos bidireccional con SHA-256
-- [ ] **Windows 10/11 (Coming Soon — v1.3)**: Captura DXGI Desktop Duplication, renderizado D3D11, NVENC / AMF / QuickSync, audio WASAPI y monitor virtual IDD.
+- [x] Portable E2EE C++20 engine (X25519 + ChaCha20-Poly1305) & NACK/PLI UDP transport
+- [x] Native macOS Metal NV12 zero-copy client + VideoToolbox + AudioToolbox + 3-pane Cocoa UI
+- [x] Dedicated Linux VKMS virtual monitor with exact CVT-RBv2 timings & `picom` sync
+- [x] 1-Click persistent pairing & SHA-256 encrypted bidirectional File Transfers
+- [ ] **Windows 10/11 (Coming Soon — v1.3)**: DXGI Desktop Duplication capture, D3D11 zero-copy rendering, NVENC / AMF / QuickSync, WASAPI loopback audio, and IDD virtual monitor driver.
 
 ---
 
 <div align="center">
-<sub>Construido con precisión en C++20, Metal & GTK4 · Licencia <a href="LICENSE">MIT</a></sub>
+<sub>Crafted in C++20, Metal &amp; GTK4 · <a href="LICENSE">MIT License</a> · <a href="README.es.md">Leer en Español</a></sub>
 </div>
