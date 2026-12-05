@@ -1,0 +1,14 @@
+build/
+dist/
+*.o
+*.d
+*.a
+*.so
+*.dylib
+*.bak*
+*.dmg
+*.tar.gz
+*.sha256
+*.edid
+.DS_Store
+._*

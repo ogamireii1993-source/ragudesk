@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+cmd="${1:-}"
+case "$cmd" in
+    ensure-vkms)
+        if [[ ! -d /sys/module/vkms ]]; then
+            /usr/bin/modprobe vkms enable_cursor=1
+        fi
+        for _ in $(seq 1 20); do
+            for p in /sys/class/drm/card*-Virtual-*; do
+                if [[ -e "$p" ]]; then
+                    basename "$p"
+                    exit 0
+                fi
+            done
+            /usr/bin/sleep 0.1
+        done
+        echo "vkms loaded, no Virtual connector found yet" >&2
+        exit 1
+        ;;
+    amdgpu-on)
+        conn="${2:-}"
+        edid_file="${3:-}"
+        if [[ ! "$conn" =~ ^card([0-9]+)-DP-([0-9]+)$ ]]; then
+            echo "Invalid connector name" >&2
+            exit 2
+        fi
+        card_num="${BASH_REMATCH[1]}"
+        dp_num="${BASH_REMATCH[2]}"
+        status_path="/sys/class/drm/${conn}/status"
+        edid_path="/sys/kernel/debug/dri/${card_num}/DP-${dp_num}/edid_override"
+        if [[ ! -e "$status_path" ]]; then
+            echo "Connector not found: $conn" >&2
+            exit 3
+        fi
+        if [[ -n "$edid_file" && -f "$edid_file" ]]; then
+            sz=$(/usr/bin/wc -c < "$edid_file" | /usr/bin/tr -d ' ')
+            if [[ "$sz" == "128" || "$sz" == "256" ]] && [[ -w "$edid_path" ]]; then
+                /usr/bin/cat "$edid_file" > "$edid_path"
+            fi
+        fi
+        printf 'on\n' > "$status_path"
+        exit 0
+        ;;
+    amdgpu-off)
+        conn="${2:-}"
+        if [[ ! "$conn" =~ ^card([0-9]+)-DP-([0-9]+)$ ]]; then
+            echo "Invalid connector name" >&2
+            exit 2
+        fi
+        card_num="${BASH_REMATCH[1]}"
+        dp_num="${BASH_REMATCH[2]}"
+        status_path="/sys/class/drm/${conn}/status"
+        edid_path="/sys/kernel/debug/dri/${card_num}/DP-${dp_num}/edid_override"
+        if [[ -w "$edid_path" ]]; then
+            printf 'reset\n' > "$edid_path" || true
+        fi
+        if [[ -w "$status_path" ]]; then
+            printf 'detect\n' > "$status_path"
+        fi
+        exit 0
+        ;;
+    status)
+        if [[ -d /sys/module/vkms ]]; then
+            echo "vkms=loaded"
+        else
+            echo "vkms=unloaded"
+        fi
+        for p in /sys/class/drm/card*-Virtual-* /sys/class/drm/card*-DP-*; do
+            if [[ -e "$p/status" ]]; then
+                echo "$(basename "$p")=$(cat "$p/status" 2>/dev/null || echo unknown)"
+            fi
+        done
+        exit 0
+        ;;
+    *)
+        echo "Usage: novadesk-vdisplay-helper {ensure-vkms|amdgpu-on|amdgpu-off|status}" >&2
+        exit 1
+        ;;
+esac

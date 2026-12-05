@@ -1,0 +1,131 @@
+#pragma once
+
+#include "../platform/interfaces.hpp"
+#include "audio_codec.hpp"
+#include "discovery.hpp"
+#include "net_socket.hpp"
+#include "protocol.hpp"
+#include "session.hpp"
+#include "trust_store.hpp"
+#include "video_transport.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+
+namespace novadesk {
+
+struct HostOptions {
+    uint16_t tcp_port = kControlPort;
+    uint16_t udp_port = kMediaPort;
+    uint16_t display_index = 0;
+    uint16_t default_fps = 60;
+    uint32_t default_bitrate_kbps = 15000;
+    VideoCodec default_codec = VideoCodec::H264;
+    bool enable_audio = true;
+    bool encrypt = true;
+    bool prefer_hw = true;
+    uint8_t virtual_display_mode = 2; // 0 = physical/legacy, 1 = virtual extend, 2 = virtual solo
+    uint16_t override_width = 0;      // 0 = follow client
+    uint16_t override_height = 0;
+    std::string pin;
+    std::string os_name = "linux";
+};
+
+class HostEngine {
+public:
+    HostEngine(std::unique_ptr<IScreenCapture> capture,
+               std::unique_ptr<IVideoEncoder> encoder,
+               std::unique_ptr<IInputInjector> input,
+               std::unique_ptr<IAudioCapture> audio,
+               std::unique_ptr<IClipboard> clipboard);
+    ~HostEngine();
+
+    bool start(const HostOptions& opts);
+    void stop();
+    bool is_running() const { return running_; }
+
+    std::string pin() const;
+    void set_pin(const std::string& new_pin);
+    HostStats stats() const;
+    std::vector<RemoteDisplayInfo> displays() const;
+    std::vector<TrustedClient> trusted_clients() const;
+    void revoke_trusted_clients();
+    void set_resolution_override(uint16_t width, uint16_t height);
+
+    std::function<void(const std::string&)> on_log;
+    std::function<void(const std::string&)> on_file_received;
+
+private:
+    void accept_loop();
+    void stop_active_session();
+    void run_session(TcpSocket client_sock);
+
+    void video_loop();
+    void audio_loop();
+    void udp_rx_loop();
+    void tcp_rx_loop();
+
+    void send_udp_payload(const std::vector<uint8_t>& payload);
+    void send_display_list(uint16_t active_idx);
+    void log(const std::string& msg);
+
+    std::unique_ptr<IScreenCapture> capture_;
+    std::unique_ptr<IVideoEncoder> encoder_;
+    std::unique_ptr<IInputInjector> input_;
+    std::unique_ptr<IAudioCapture> audio_;
+    std::unique_ptr<IClipboard> clipboard_;
+
+    HostOptions opts_{};
+    std::string host_id_;
+    mutable std::mutex pin_mu_;
+    std::string pin_;
+    std::atomic<bool> custom_res_applied_{false};
+    std::atomic<bool> virtual_display_active_{false};
+    std::atomic<bool> privacy_override_solo_{false};
+
+    std::atomic<bool> running_{false};
+    TcpListener listener_;
+    UdpSocket udp_sock_;
+    DiscoveryBeacon beacon_;
+    std::thread accept_thread_;
+
+    // Active session state
+    std::atomic<bool> session_active_{false};
+    uint32_t session_id_ = 0;
+    StreamConfig active_cfg_{};
+    uint16_t override_width_ = 0;
+    uint16_t override_height_ = 0;
+    std::atomic<bool> cfg_dirty_{false};
+    std::mutex cfg_mu_;
+
+    SecureTcpChannel tcp_ch_;
+    SessionCipher udp_tx_cipher_;
+    SessionCipher udp_rx_cipher_;
+    std::mutex udp_tx_mu_;
+    std::atomic<uint64_t> udp_tx_seq_{1};
+    std::atomic<bool> cancel_transfers_{false};
+    std::atomic<int> active_transfers_{0};
+    std::mutex pli_mu_;
+    std::chrono::steady_clock::time_point last_pli_ts_{};
+
+    std::mutex client_ep_mu_;
+    Endpoint client_udp_ep_{};
+
+    VideoFragmenter fragmenter_;
+    FileReceiver file_rx_;
+
+    std::thread video_thread_;
+    std::thread audio_thread_;
+    std::thread udp_rx_thread_;
+    std::thread tcp_rx_thread_;
+
+    mutable std::mutex stats_mu_;
+    HostStats stats_{};
+};
+
+} // namespace novadesk

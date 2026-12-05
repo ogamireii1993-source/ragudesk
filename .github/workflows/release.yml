@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.2.0)'
+        required: true
+        default: 'v1.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  macos-dmg:
+    name: Build macOS Universal DMG
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build RaguDesk Universal DMG
+        run: |
+          bash scripts/build_macos.sh --universal --dmg
+          ls -lh dist/
+
+      - name: Upload macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: |
+            dist/RaguDesk-*.dmg
+            dist/RaguDesk-*.dmg.sha256
+
+  linux-release:
+    name: Build Linux x86_64 Release Tarball
+    runs-on: ubuntu-24.04
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Install build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            base-devel pkgconf git gtk4 sdl3 ffmpeg libpulse \
+            libx11 libxext libxtst libxfixes libxrandr
+
+      - uses: actions/checkout@v4
+
+      - name: Configure git safe directory & run tests
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make check-core-portable
+          make -j"$(nproc)" build/test_crypto build/test_transport
+          ./build/test_crypto
+          ./build/test_transport
+
+      - name: Package Linux release archive
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG_VER="${{ github.event.inputs.tag }}"
+            TAG_VER="${TAG_VER#v}"
+          fi
+          VERSION="$TAG_VER" bash scripts/package_linux.sh
+          ls -lh dist/
+
+      - name: Upload Linux tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: |
+            dist/RaguDesk-*-linux-*.tar.gz
+            dist/RaguDesk-*-linux-*.tar.gz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [macos-dmg, linux-release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          rm -f *.sha256 SHA256SUMS.txt
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+
+          cat > /tmp/release_notes.md <<'NOTES'
+          ## RaguDesk — Native Ultra-Low-Latency Remote Desktop
+
+          ### Descargas incluidas
+          - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
+          - **Linux (`x86_64`)**: `RaguDesk-*-linux-x86_64.tar.gz` (ejecuta `./install.sh` tras descomprimir)
+          - **Windows (`x64`)**: **Coming Soon** *(en desarrollo para v1.3 — DXGI + D3D11 + NVENC/AMF)*
+
+          ### Novedades destacadas de v1.2.0
+          - Rebrand completo a **RaguDesk** con interfaz **Obsidian Precision** en Linux (GTK4) y macOS (Cocoa + Metal).
+          - Monitor virtual Linux con modelines **VESA CVT-RBv2** exactos a nivel de píxel par y resincronización automática de `picom` GLX.
+          - Emparejamiento 1-Click persistente, gestor de archivos bidireccional con SHA-256, audio IMA-ADPCM 48 kHz y cierre limpio a segundo plano.
+
+          > **Nota macOS Gatekeeper**: Al ser firma ad-hoc local, si macOS bloquea el primer inicio ejecuta `xattr -cr /Applications/RaguDesk.app`.
+          NOTES
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+            gh release edit "$TAG" --notes-file /tmp/release_notes.md
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "RaguDesk ${TAG} (macOS Universal DMG & Linux x86_64)" \
+              --notes-file /tmp/release_notes.md
+          fi

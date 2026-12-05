@@ -1,0 +1,116 @@
+CXX      := g++
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -pthread -I.
+BUILD    := build
+OBJ      := $(BUILD)/obj
+
+CORE_SRCS := \
+	core/crypto.cpp \
+	core/audio_codec.cpp \
+	core/net_socket.cpp \
+	core/discovery.cpp \
+	core/video_transport.cpp \
+	core/session.cpp \
+	core/trust_store.cpp \
+	core/host_engine.cpp
+
+CORE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(CORE_SRCS))
+
+LINUX_HOST_SRCS := \
+	platform/linux/x11_virtual_display.cpp \
+	platform/linux/x11_capture.cpp \
+	platform/linux/x11_input.cpp \
+	platform/linux/ffmpeg_encoder.cpp \
+	platform/linux/pulse_audio.cpp
+
+LINUX_HOST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_HOST_SRCS))
+
+LINUX_CLIENT_SRCS := \
+	platform/linux/ffmpeg_decoder.cpp \
+	platform/linux/pulse_audio.cpp \
+	platform/linux/sdl3_client.cpp
+
+LINUX_CLIENT_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_CLIENT_SRCS))
+
+FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil libswscale)
+FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavutil libswscale)
+X11_LIBS      := $(shell pkg-config --libs x11 xext xtst xfixes xrandr)
+PULSE_LIBS    := $(shell pkg-config --libs libpulse-simple)
+SDL3_CFLAGS   := $(shell pkg-config --cflags sdl3)
+SDL3_LIBS     := $(shell pkg-config --libs sdl3)
+GTK4_CFLAGS   := $(shell pkg-config --cflags gtk4)
+GTK4_LIBS     := $(shell pkg-config --libs gtk4)
+
+.PHONY: all tests macos check-core-portable clean
+
+all: $(BUILD)/ragudesk-host $(BUILD)/ragudesk-client $(BUILD)/ragudesk
+
+check-core-portable:
+	$(CXX) -std=c++20 -Wall -Wextra -Werror -O2 -I. -fsyntax-only $(CORE_SRCS)
+	@echo "Core portability check passed (zero external dependencies)."
+
+$(OBJ)/core/%.o: core/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/x11_%.o: platform/linux/x11_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/ffmpeg_%.o: platform/linux/ffmpeg_%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/pulse_audio.o: platform/linux/pulse_audio.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/sdl3_client.o: platform/linux/sdl3_client.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/linux_host_main.o: platform/linux/linux_host_main.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/linux_client_main.o: platform/linux/linux_client_main.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/gtk4_app.o: platform/linux/gtk4_app.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(GTK4_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+
+$(BUILD)/ragudesk-host: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/linux_host_main.o
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+
+$(BUILD)/ragudesk-client: $(CORE_OBJS) $(LINUX_CLIENT_OBJS) $(OBJ)/platform/linux/linux_client_main.o
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(SDL3_LIBS) $(FFMPEG_LIBS) $(PULSE_LIBS)
+
+$(BUILD)/ragudesk: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/gtk4_app.o
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+
+$(BUILD)/test_crypto: $(CORE_OBJS) tests/test_crypto.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BUILD)/test_transport: $(CORE_OBJS) tests/test_transport.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BUILD)/test_loopback_bench: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_loopback_bench.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(PULSE_LIBS)
+
+tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_loopback_bench
+	./$(BUILD)/test_crypto
+	./$(BUILD)/test_transport
+	./$(BUILD)/test_loopback_bench
+
+macos:
+	bash scripts/build_macos.sh
+
+clean:
+	rm -rf $(BUILD)

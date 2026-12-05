@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+VERSION="${VERSION:-1.2.0}"
+ARCH="$(uname -m)"
+PKG_NAME="RaguDesk-${VERSION}-linux-${ARCH}"
+DIST_DIR="$ROOT_DIR/dist"
+STAGE_DIR="$DIST_DIR/$PKG_NAME"
+OUT_TAR="$DIST_DIR/${PKG_NAME}.tar.gz"
+
+cd "$ROOT_DIR"
+NPROC="$(nproc 2>/dev/null || echo 4)"
+make -j"$NPROC" all
+
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/libexec" "$STAGE_DIR/share/icons"
+
+install -m 0755 build/ragudesk        "$STAGE_DIR/bin/ragudesk"
+install -m 0755 build/ragudesk-host   "$STAGE_DIR/bin/ragudesk-host"
+install -m 0755 build/ragudesk-client "$STAGE_DIR/bin/ragudesk-client"
+
+if [[ -f scripts/novadesk-vdisplay-helper ]]; then
+    install -m 0755 scripts/novadesk-vdisplay-helper "$STAGE_DIR/libexec/ragudesk-vdisplay-helper"
+fi
+if [[ -f assets/ragudesk-icon.svg ]]; then
+    cp assets/ragudesk-icon.svg "$STAGE_DIR/share/icons/ragudesk.svg"
+fi
+[[ -f LICENSE ]] && cp LICENSE "$STAGE_DIR/"
+[[ -f README.md ]] && cp README.md "$STAGE_DIR/"
+
+cat > "$STAGE_DIR/install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_DIR="$HOME/.local/bin"
+APP_DIR="$HOME/.local/share/applications"
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+
+mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+install -m 0755 "$PKG_DIR/bin/ragudesk"        "$BIN_DIR/ragudesk"
+install -m 0755 "$PKG_DIR/bin/ragudesk-host"   "$BIN_DIR/ragudesk-host"
+install -m 0755 "$PKG_DIR/bin/ragudesk-client" "$BIN_DIR/ragudesk-client"
+
+if [[ -f "$PKG_DIR/share/icons/ragudesk.svg" ]]; then
+    cp "$PKG_DIR/share/icons/ragudesk.svg" "$ICON_DIR/ragudesk.svg"
+fi
+
+cat > "$APP_DIR/ragudesk.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=RaguDesk
+Comment=Ultra-Low Latency Native Remote Desktop (60-120 FPS)
+Exec=$BIN_DIR/ragudesk
+Icon=ragudesk
+Terminal=false
+Categories=Network;RemoteAccess;
+DESKTOP
+
+echo "Installed RaguDesk into $BIN_DIR and $APP_DIR/ragudesk.desktop"
+echo ""
+echo "Optional: To enable Linux Virtual Monitor (VKMS Solo/Extend) without password prompts:"
+echo "  sudo install -d -m 0755 /usr/local/libexec"
+echo "  sudo install -o root -g root -m 0755 \"$PKG_DIR/libexec/ragudesk-vdisplay-helper\" /usr/local/libexec/ragudesk-vdisplay-helper"
+echo "  echo \"$(whoami) ALL=(root) NOPASSWD: /usr/local/libexec/ragudesk-vdisplay-helper\" | sudo tee /etc/sudoers.d/ragudesk-vdisplay >/dev/null"
+echo "  sudo chmod 0440 /etc/sudoers.d/ragudesk-vdisplay"
+EOF
+chmod +x "$STAGE_DIR/install.sh"
+
+cat > "$STAGE_DIR/uninstall.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+rm -f "$HOME/.local/bin/ragudesk" \
+      "$HOME/.local/bin/ragudesk-host" \
+      "$HOME/.local/bin/ragudesk-client" \
+      "$HOME/.local/share/applications/ragudesk.desktop" \
+      "$HOME/.local/share/icons/hicolor/scalable/apps/ragudesk.svg"
+echo "Removed user RaguDesk binaries and desktop entry."
+EOF
+chmod +x "$STAGE_DIR/uninstall.sh"
+
+rm -f "$OUT_TAR" "${OUT_TAR}.sha256"
+tar -C "$DIST_DIR" -czf "$OUT_TAR" "$PKG_NAME"
+(cd "$DIST_DIR" && sha256sum "$(basename "$OUT_TAR")" > "$(basename "${OUT_TAR}.sha256")")
+rm -rf "$STAGE_DIR"
+
+echo "Linux release archive ready: $OUT_TAR"
+ls -lh "$OUT_TAR"

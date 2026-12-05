@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  core-tests:
+    name: Core Portability & Crypto/Transport Tests (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run portability check and core unit tests
+        run: |
+          make check-core-portable
+          make -j4 build/test_crypto build/test_transport
+          ./build/test_crypto
+          ./build/test_transport
+
+  macos-build:
+    name: macOS Universal App Build (arm64 + x86_64)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Universal RaguDesk.app
+        run: |
+          bash scripts/build_macos.sh --universal
+          lipo -info "build/RaguDesk.app/Contents/MacOS/RaguDesk"
