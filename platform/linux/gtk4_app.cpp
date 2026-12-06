@@ -1197,6 +1197,7 @@ std::string resolve_device_asset_path(const std::string& exe_dir, const std::str
         (std::filesystem::path(exe_dir) / "assets" / "devices" / filename).string(),
         (std::filesystem::path(exe_dir) / ".." / "assets" / "devices" / filename).string(),
         (std::filesystem::path(exe_dir) / ".." / "share" / "ragudesk" / "devices" / filename).string(),
+        "/usr/share/ragudesk/devices/" + filename,
         "assets/devices/" + filename,
     };
     if (home && *home) {
@@ -1535,6 +1536,8 @@ std::string find_bundled_input_setup_script(const std::string& exe_dir) {
         std::filesystem::path(exe_dir) / ".." / "scripts" / "setup_wayland_uinput.sh",
         std::filesystem::path(exe_dir) / ".." / "libexec" / "setup_wayland_uinput.sh",
         std::filesystem::path(exe_dir) / "setup_wayland_uinput.sh",
+        "/usr/share/ragudesk/setup_wayland_uinput.sh",
+        "/usr/libexec/ragudesk/setup_wayland_uinput.sh",
     };
     const char* home = std::getenv("HOME");
     if (home && *home) {

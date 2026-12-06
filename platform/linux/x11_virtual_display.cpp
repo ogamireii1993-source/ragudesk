@@ -23,10 +23,12 @@ namespace {
 
 constexpr const char* kPrimaryHelperPath = "/usr/local/libexec/ragudesk-vdisplay-helper";
 constexpr const char* kLegacyHelperPath = "/usr/local/libexec/novadesk-vdisplay-helper";
+constexpr const char* kPkgHelperPath = "/usr/libexec/ragudesk/ragudesk-vdisplay-helper";
 
 const char* resolve_helper_path() {
     if (::access(kPrimaryHelperPath, X_OK) == 0) return kPrimaryHelperPath;
     if (::access(kLegacyHelperPath, X_OK) == 0) return kLegacyHelperPath;
+    if (::access(kPkgHelperPath, X_OK) == 0) return kPkgHelperPath;
     return nullptr;
 }
 

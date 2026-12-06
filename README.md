@@ -30,7 +30,10 @@
 | Platform | Package | Status | Notes |
 |---|---|---|---|
 | **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Available** | Includes `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3), and `./install.sh`. |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Available** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (includes `udev` rules + `ragudesk-host` & `ragudesk` GTK4). |
+| **Linux — Fedora / Nobara / RHEL** | `RaguDesk-1.3.0-fedora-x86_64.rpm` | **Available** | `sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm` (`AutoReq` works with `ffmpeg-free` or RPM Fusion `ffmpeg-libs`). |
+| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Available** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
+| **Linux — Portable Archive** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Available** | Extract and run `./install.sh`. |
 | **Windows 10 / 11** (`x64`) | `RaguDesk-1.3.0-Windows-x64-Setup.exe` | **Beta · Known Bugs** | Native Win32 + Direct2D / DXGI / D3D11 / Media Foundation installer bundling `usbip-win2` & `ViGEmBus`. **Still under active testing with known bugs (see warning below).** |
 
 > [!WARNING]
@@ -133,13 +136,28 @@ ragudesk/
    ```
 4. Grant **Local Network** permission (and **Screen Recording / Accessibility** if using *Share This Mac*).
 
-### Linux (`x86_64` from `.tar.gz`)
-```bash
-tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
-cd RaguDesk-1.3.0-linux-x86_64
-./install.sh
-```
-Runtime & build dependencies on **Ubuntu, Debian, Fedora, Arch/RaguOS, or openSUSE**:
+### Linux (Native `.deb`, `.rpm`, `.pkg.tar.zst` & Portable `.tar.gz`)
+
+- **Ubuntu / Debian / Pop!_OS / Mint**:
+  ```bash
+  sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb
+  ```
+- **Fedora / Nobara / RHEL**:
+  ```bash
+  sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm
+  ```
+- **Arch Linux / CachyOS / Manjaro / RaguOS**:
+  ```bash
+  sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst
+  ```
+- **Portable `.tar.gz` (any distro)**:
+  ```bash
+  tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
+  cd RaguDesk-1.3.0-linux-x86_64
+  ./install.sh
+  ```
+
+All native Linux packages automatically install `/usr/lib/udev/rules.d/65-ragudesk-input.rules` for `/dev/uinput`, `/dev/uhid`, and Sony DualSense raw HID access. Runtime dependencies from source on **Ubuntu, Debian, Fedora, Arch/RaguOS, or openSUSE**:
 ```bash
 sudo bash scripts/install_linux_deps.sh
 make -j"$(nproc)" tests all
@@ -178,7 +196,7 @@ make -j"$(nproc)" tests all
 | Area | Status | Notes |
 |---|---|---|
 | **AMD / Intel GPUs (`VAAPI`)** | **Validated** | Auto-scans all `/dev/dri/renderD*` nodes (plus `RAGUDESK_VAAPI_DEVICE`). Tested 60–120 FPS H.264/HEVC. |
-| **NVIDIA GPUs on Linux (`NVENC`)** | **Testing · Seeking testers** | Automatic cascade (`h264_nvenc` / `hevc_nvenc` via system-memory NV12 → `VAAPI` → `libx264` → `libopenh264`). **Run `ragudesk-host --probe` and share the output in an Issue!** |
+| **NVIDIA GPUs on Linux (`NVENC`)** | **Validated on Tesla T4 (Ubuntu 24.04)** | Automatic cascade (`h264_nvenc` / `hevc_nvenc` via system-memory NV12 → `VAAPI` → `libx264` → `libopenh264`). Verified 120/120 H.264 & HEVC frames on NVIDIA Tesla T4 (`580.82.07`, CUDA 13.0). Consumer RTX + Wayland field reports welcome via `ragudesk-host --probe`. |
 | **Windows NVIDIA / AMD / Intel** | **Supported** | Media Foundation enumerates all vendor-agnostic hardware MFTs (`NVENC`, `AMF`, `QSV`). |
 | **Wayland Fractional Scaling (125% / 150%) & Multi-Monitor** | **Supported (in field testing)** | Resolves logical layout via `zxdg_output_manager_v1`, targets active portal stream `node_id`, maps mixed-resolution monitors accurately. |
 | **GNOME Mutter & KDE Plasma Portals** | **Implemented · Seeking testers** | Queries `RemoteDesktop`/`ScreenCast` capability versions, negotiates aligned PipeWire buffers, and embeds cursor on pure Wayland desktops. |

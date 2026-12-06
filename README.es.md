@@ -30,7 +30,10 @@
 | Plataforma | Paquete | Estado | Notas |
 |---|---|---|---|
 | **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Incluye `ragudesk` (GTK4), `ragudesk-host` (CLI), `ragudesk-client` (SDL3) e `./install.sh`. |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Disponible** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (incluye reglas `udev` + `ragudesk-host` y `ragudesk` GTK4). |
+| **Linux — Fedora / Nobara / RHEL** | `RaguDesk-1.3.0-fedora-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm` (compatible con `ffmpeg-free` y `ffmpeg-libs` de RPM Fusion). |
+| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Disponible** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
+| **Linux — Portable** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Descomprime y ejecuta `./install.sh`. |
 | **Windows 10 / 11** (`x64`) | `RaguDesk-1.3.0-Windows-x64-Setup.exe` | **Beta · Con errores** | Instalador nativo Win32 + Direct2D / DXGI / D3D11 / Media Foundation con `usbip-win2` y `ViGEmBus` incluidos. **Todavía en pruebas y con errores conocidos (ver aviso abajo).** |
 
 > [!WARNING]
@@ -130,13 +133,28 @@ ragudesk/
    ```
 4. Concede permisos de **Red local** (y **Grabación de pantalla / Accesibilidad** si usarás *Share This Mac*).
 
-### Linux (`x86_64` desde `.tar.gz`)
-```bash
-tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
-cd RaguDesk-1.3.0-linux-x86_64
-./install.sh
-```
-Dependencias en **Ubuntu, Debian, Fedora, Arch/RaguOS u openSUSE**:
+### Linux (Instaladores nativos `.deb`, `.rpm`, `.pkg.tar.zst` y `.tar.gz`)
+
+- **Ubuntu / Debian / Pop!_OS / Mint**:
+  ```bash
+  sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb
+  ```
+- **Fedora / Nobara / RHEL**:
+  ```bash
+  sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm
+  ```
+- **Arch Linux / CachyOS / Manjaro / RaguOS**:
+  ```bash
+  sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst
+  ```
+- **Archivo portable `.tar.gz` (cualquier distro)**:
+  ```bash
+  tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
+  cd RaguDesk-1.3.0-linux-x86_64
+  ./install.sh
+  ```
+
+Todos los paquetes nativos configuran automáticamente `/usr/lib/udev/rules.d/65-ragudesk-input.rules` para `/dev/uinput`, `/dev/uhid` y DualSense raw HID. Dependencias para compilar desde código fuente en **Ubuntu, Debian, Fedora, Arch/RaguOS u openSUSE**:
 ```bash
 sudo bash scripts/install_linux_deps.sh
 make -j"$(nproc)" tests all
@@ -174,7 +192,7 @@ make -j"$(nproc)" tests all
 | Área | Estado | Detalles |
 |---|---|---|
 | **GPU AMD / Intel (`VAAPI`)** | **Validado** | Escanea todos los nodos `/dev/dri/renderD*` (y `RAGUDESK_VAAPI_DEVICE`). Probado a 60–120 FPS H.264/HEVC. |
-| **GPU NVIDIA en Linux (`NVENC`)** | **En pruebas · Buscamos testers** | Cascada automática `h264_nvenc` / `hevc_nvenc` (NV12 en memoria de sistema) → `VAAPI` → `libx264` → `libopenh264`. **Ejecuta `ragudesk-host --probe` y pega la salida en un Issue.** |
+| **GPU NVIDIA en Linux (`NVENC`)** | **Validado en Tesla T4 (Ubuntu 24.04)** | Cascada automática `h264_nvenc` / `hevc_nvenc` (NV12 en memoria de sistema) → `VAAPI` → `libx264` → `libopenh264`. Verificado 120/120 frames H.264 y HEVC en NVIDIA Tesla T4 (`580.82.07`, CUDA 13.0). Agradecemos reportes en RTX de escritorio + Wayland con `ragudesk-host --probe`. |
 | **Windows NVIDIA / AMD / Intel** | **Soportado** | Media Foundation enumera MFTs hardware sin filtrar por fabricante (`NVENC`, `AMF`, `QSV`). |
 | **Wayland Escalado Fraccional (125% / 150%) y Multimonitor** | **Soportado (en pruebas)** | Geometría lógica vía `zxdg_output_manager_v1`, selección correcta del `node_id` activo y mapeo combinado de monitores de distinta resolución. |
 | **Portales estrictos GNOME y KDE Plasma** | **Implementado · Buscamos testers** | Consulta versiones de `RemoteDesktop`/`ScreenCast`, negocia rangos de buffers PipeWire compatibles con Mutter/KWin y cursor embebido en Wayland puro. |

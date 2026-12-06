@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=RaguDesk
+Comment=Ultra-Low Latency Native Remote Desktop (60-120 FPS)
+Exec=/usr/bin/ragudesk
+Icon=ragudesk
+Terminal=false
+Categories=Network;RemoteAccess;
+StartupWMClass=ragudesk

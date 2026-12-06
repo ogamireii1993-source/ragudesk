@@ -39,8 +39,74 @@ jobs:
             dist/RaguDesk-*.dmg
             dist/RaguDesk-*.dmg.sha256
 
-  linux-release:
-    name: Build Linux x86_64 Release Tarball
+  linux-deb:
+    name: Build Ubuntu/Debian .deb Installer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Ubuntu/Debian build & packaging dependencies
+        run: |
+          sudo bash scripts/install_linux_deps.sh
+          sudo apt-get install -y dpkg-dev
+
+      - name: Build & verify .deb package
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG_VER="${{ github.event.inputs.tag }}"
+            TAG_VER="${TAG_VER#v}"
+          fi
+          DISTRO_TAG=ubuntu24.04 VERSION="$TAG_VER" bash scripts/package_deb.sh
+          dpkg-deb -I dist/RaguDesk-*.deb
+          dpkg-deb -c dist/RaguDesk-*.deb
+          sudo apt-get install -y ./dist/RaguDesk-*.deb
+          /usr/bin/ragudesk-host --probe
+
+      - name: Upload .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: |
+            dist/RaguDesk-*.deb
+            dist/RaguDesk-*.deb.sha256
+
+  linux-rpm:
+    name: Build Fedora/RHEL .rpm Installer
+    runs-on: ubuntu-24.04
+    container:
+      image: fedora:41
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora build & packaging dependencies
+        run: |
+          dnf install -y rpm-build
+          bash scripts/install_linux_deps.sh
+
+      - name: Build & verify .rpm package
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG_VER="${{ github.event.inputs.tag }}"
+            TAG_VER="${TAG_VER#v}"
+          fi
+          VERSION="$TAG_VER" bash scripts/package_rpm.sh
+          rpm -qpi dist/RaguDesk-*.rpm
+          rpm -qpl dist/RaguDesk-*.rpm
+          dnf install -y ./dist/RaguDesk-*.rpm
+          /usr/bin/ragudesk-host --probe
+
+      - name: Upload .rpm artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: |
+            dist/RaguDesk-*.rpm
+            dist/RaguDesk-*.rpm.sha256
+
+  linux-arch:
+    name: Build Arch/RaguOS .pkg.tar.zst & Portable .tar.gz
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
@@ -49,7 +115,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             base-devel pkgconf git gtk4 sdl3 ffmpeg libpulse \
-            libx11 libxext libxtst libxfixes libxrandr libpipewire wayland libxkbcommon
+            libx11 libxext libxtst libxfixes libxrandr libpipewire wayland libxkbcommon wl-clipboard
 
       - uses: actions/checkout@v4
 
@@ -57,28 +123,35 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           make check-core-portable
-          make -j"$(nproc)" build/test_crypto build/test_transport build/test_gamepad build/test_usbip_dualsense build/test_wayland_backend
+          make -j"$(nproc)" build/test_crypto build/test_transport build/test_gamepad build/test_usbip_dualsense build/test_encoder_cascade build/test_wayland_backend
           ./build/test_crypto
           ./build/test_transport
           ./build/test_gamepad
           ./build/test_usbip_dualsense
+          ./build/test_encoder_cascade
           ./build/test_wayland_backend
 
-      - name: Package Linux release archive
+      - name: Package Arch .pkg.tar.zst & portable .tar.gz
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG_VER="${{ github.event.inputs.tag }}"
             TAG_VER="${TAG_VER#v}"
           fi
+          VERSION="$TAG_VER" bash scripts/package_arch.sh
           VERSION="$TAG_VER" bash scripts/package_linux.sh
+          pacman -Qpi dist/RaguDesk-*.pkg.tar.zst
+          pacman -U --noconfirm ./dist/RaguDesk-*-arch-*.pkg.tar.zst
+          /usr/bin/ragudesk-host --probe
           ls -lh dist/
 
-      - name: Upload Linux tarball artifact
+      - name: Upload Arch & portable tarball artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linux-release
+          name: linux-arch
           path: |
+            dist/RaguDesk-*.pkg.tar.zst
+            dist/RaguDesk-*.pkg.tar.zst.sha256
             dist/RaguDesk-*-linux-*.tar.gz
             dist/RaguDesk-*-linux-*.tar.gz.sha256
 
@@ -118,7 +191,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [macos-dmg, linux-release, windows-installer]
+    needs: [macos-dmg, linux-deb, linux-rpm, linux-arch, windows-installer]
     steps:
       - uses: actions/checkout@v4
 
@@ -151,18 +224,21 @@ jobs:
           > [!WARNING]
           > **Windows x64 is Beta & Still Has Known Bugs / La versión de Windows x64 está en Beta y todavía tiene errores:**
           > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) is published for early testing and **still contains known bugs**. Recent fixes for DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics and Parsec-style Immersive Mode (`Ctrl+Alt+I`) compiled and passed Wine startup smoke tests, **but have not yet been verified on physical Windows hardware**.
-          > La compilación de Windows todavía tiene errores conocidos y sus últimos arreglos de gatillos/háptica DualSense y Modo Inmersivo (`Ctrl+Alt+I`) aún no han sido probados en un equipo Windows real.
+          > La compilación de Windows todavía tiene errores conocidos y sus últimos arreglos de gatillos/háptica DualSense y Modo Inmersivo (`Ctrl+Alt+I`) aún no han sido probados en una PC real con Windows.
 
           ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
-          - **Linux (`x86_64` — X11 & Wayland)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh` / descomprime y ejecuta `./install.sh`)
+          - **Linux Ubuntu / Debian / Mint / Pop!_OS (`.deb`)**: `sudo apt install ./RaguDesk-*-ubuntu24.04-amd64.deb`
+          - **Linux Fedora / Nobara / RHEL (`.rpm`)**: `sudo dnf install ./RaguDesk-*-fedora-x86_64.rpm`
+          - **Linux Arch / CachyOS / Manjaro / RaguOS (`.pkg.tar.zst`)**: `sudo pacman -U ./RaguDesk-*-arch-x86_64.pkg.tar.zst`
+          - **Linux Portable (`x86_64` `.tar.gz`)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh`)
           - **Windows (`x64` — Beta / Con errores)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / Media Foundation installer with bundled `usbip-win2` & `ViGEmBus`)
 
           ### Highlights / Novedades destacadas (v1.3.0)
+          - **Native Multi-Distro Linux Packages & GPU Auto-Cascade**: Native `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` installers with auto-configured `udev` rules (`/dev/uinput`, `/dev/uhid`, Sony DualSense HID), automatic **`NVENC` (validated on NVIDIA Tesla T4 / Ubuntu 24.04) → `VAAPI` (multi-`/dev/dri/renderD*`) → `libx264` → `libopenh264`** cascade, `ragudesk-host --probe` diagnostics, and Wayland fractional scaling (`125%`/`150%`), mixed multi-monitor pointer mapping, and GNOME/KDE portal fixes.
           - **Native Windows x64 Port (Beta) / Port nativo Windows x64 (Beta)**: Zero-WebView pure Win32 + Direct2D Coral-Obsidian UI, DXGI Desktop Duplication, hardware Media Foundation H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`), zero-copy D3D11 NV12 rendering, WASAPI audio, Parsec-style **Immersive Mode (`Ctrl+Alt+I`)**, movable/collapsible **Favicon HUD (`Ctrl+Alt+H`)**, and Inno Setup installer bundling official WHQL `usbip-win2` & `ViGEmBus`.
           - **Full DualSense & Gamepad Passthrough / Passthrough completo de DualSense**: Native Sony DualSense & DualSense Edge Adaptive Triggers, 4-channel 48 kHz HD Voice-Coil Haptics (`IMA-ADPCM 4ch`), gyroscope/IMU, touchpad & lightbar/LEDs across macOS (`IOHIDManager` + AUHAL), Linux (`/dev/uhid` + 4ch PipeWire/PulseAudio sink), and Windows (Raw HID + WASAPI 4ch + `ViGEmBus` + `USB/IP`), alongside DualShock 4 & Xbox 360.
           - **Unified v1.3 Interface / Interfaz v1.3 unificada**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, Wake-on-LAN (`Wake PC`), Remote Relay / USB-IP tunnel tab, Quick Connect bar, 1-click pairing, and SHA-256 bidirectional File Transfers.
-          - **Native Linux Wayland & X11 VKMS**: `PipeWire + xdg-desktop-portal` (`restore_token` + `/dev/uinput` + `wl-clipboard`), exact even-pixel **VESA CVT-RBv2** virtual displays, and `WM_TAKE_FOCUS` XWayland Steam Proton fixes.
           - **End-to-End Encryption / Cifrado E2EE**: Ephemeral **X25519** + HMAC PIN + **ChaCha20-Poly1305** across TCP & UDP (`MTU <= 1280`, `< 3 ms` NACK/PLI recovery).
 
           ### Tip for Steam Games / Consejo en Steam (Linux Host)
@@ -177,6 +253,6 @@ jobs:
             gh release edit "$TAG" --notes-file /tmp/release_notes.md
           else
             gh release create "$TAG" release-artifacts/* \
-              --title "RaguDesk ${TAG} (macOS Universal DMG, Linux x86_64 & Windows x64)" \
+              --title "RaguDesk ${TAG} (macOS Universal DMG, Linux .deb/.rpm/.pkg.tar.zst & Windows x64)" \
               --notes-file /tmp/release_notes.md
           fi
