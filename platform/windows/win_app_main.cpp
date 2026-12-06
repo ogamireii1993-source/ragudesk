@@ -145,6 +145,32 @@ std::wstring resolve_asset_path(const std::wstring& rel) {
     return {};
 }
 
+std::wstring resolve_bundled_driver_path(const wchar_t* pattern) {
+    if (!pattern || !*pattern) return {};
+    std::filesystem::path base(get_exe_dir());
+    const std::filesystem::path dirs[] = {
+        base / L"drivers",
+        base.parent_path() / L"drivers",
+    };
+    for (const auto& dir : dirs) {
+        std::filesystem::path mask = dir / pattern;
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW(mask.c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+            std::wstring found;
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                    found = (dir / fd.cFileName).wstring();
+                    break;
+                }
+            } while (FindNextFileW(h, &fd));
+            FindClose(h);
+            if (!found.empty()) return found;
+        }
+    }
+    return {};
+}
+
 std::string lower_ascii(std::string s) {
     for (char& ch : s) {
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
@@ -375,6 +401,8 @@ struct AppState {
     std::string host_pin;
     std::string local_rid;
     novadesk::WinGamepadDriverStatus drv_status{};
+    std::wstring bundled_usbip_installer;
+    std::wstring bundled_vigem_installer;
     std::chrono::steady_clock::time_point last_drv_query_ts{};
     std::atomic<bool> ui_wakeup_pending{false};
 
@@ -1506,8 +1534,12 @@ void render_ui(AppState* st) {
         st->rt->DrawTextW(st->drv_status.usbip_win2_installed ? L"Installed" : L"Not Installed",
                           st->drv_status.usbip_win2_installed ? 9 : 13, st->fmt_btn.Get(), b1r,
                           st->drv_status.usbip_win2_installed ? br_emerald.Get() : br_sec.Get());
+        const wchar_t* usbip_btn_lbl = !st->bundled_usbip_installer.empty()
+            ? (st->drv_status.usbip_win2_installed ? L"Reinstall" : L"Install")
+            : L"Get Driver";
+        int usbip_btn_style = (!st->bundled_usbip_installer.empty() && !st->drv_status.usbip_win2_installed) ? 1 : 0;
         draw_button(st, D2D1::RectF(drv_r.right - 130.0f, r1y, drv_r.right - 16.0f, r1y + 28.0f),
-                    L"Get Driver", ActionId::HostDownloadUsbip, -1, 0);
+                    usbip_btn_lbl, ActionId::HostDownloadUsbip, -1, usbip_btn_style);
 
         // Row 2: ViGEmBus
         float r2y = drv_r.top + 78.0f;
@@ -1519,8 +1551,12 @@ void render_ui(AppState* st) {
         draw_text_w(st, st->drv_status.vigem_installed ? L"Installed" : L"Not Installed",
                     st->fmt_btn.Get(), b2r,
                     st->drv_status.vigem_installed ? br_emerald.Get() : br_sec.Get());
+        const wchar_t* vigem_btn_lbl = !st->bundled_vigem_installer.empty()
+            ? (st->drv_status.vigem_installed ? L"Reinstall" : L"Install")
+            : L"Get Driver";
+        int vigem_btn_style = (!st->bundled_vigem_installer.empty() && !st->drv_status.vigem_installed) ? 1 : 0;
         draw_button(st, D2D1::RectF(drv_r.right - 130.0f, r2y, drv_r.right - 16.0f, r2y + 28.0f),
-                    L"Get Driver", ActionId::HostDownloadVigem, -1, 0);
+                    vigem_btn_lbl, ActionId::HostDownloadVigem, -1, vigem_btn_style);
         y += 154.0f;
 
         // Paired Clients card
@@ -1946,10 +1982,20 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             set_bottom_status(st, "Revoked all paired clients");
             break;
         case ActionId::HostDownloadUsbip:
-            open_url_in_browser(L"https://github.com/vadimgrn/usbip-win2/releases/latest");
+            if (!st->bundled_usbip_installer.empty()) {
+                ShellExecuteW(st->hwnd, L"runas", st->bundled_usbip_installer.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                set_bottom_status(st, "Launching bundled usbip-win2 installer...");
+            } else {
+                open_url_in_browser(L"https://github.com/vadimgrn/usbip-win2/releases/latest");
+            }
             break;
         case ActionId::HostDownloadVigem:
-            open_url_in_browser(L"https://github.com/nefarius/ViGEmBus/releases/latest");
+            if (!st->bundled_vigem_installer.empty()) {
+                ShellExecuteW(st->hwnd, L"runas", st->bundled_vigem_installer.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                set_bottom_status(st, "Launching bundled ViGEmBus installer...");
+            } else {
+                open_url_in_browser(L"https://github.com/nefarius/ViGEmBus/releases/latest");
+            }
             break;
         case ActionId::RelayCopyId:
         case ActionId::DrawerCopyId:
@@ -2095,9 +2141,20 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
             DragAcceptFiles(hwnd, TRUE);
 
+            st->bundled_usbip_installer = resolve_bundled_driver_path(L"USBip-*.exe");
+            st->bundled_vigem_installer = resolve_bundled_driver_path(L"ViGEmBus_*.exe");
+
             add_tray_icon(st);
             SetTimer(hwnd, kRefreshTimerId, 1000, nullptr);
             SetTimer(hwnd, kCaretTimerId, 500, nullptr);
+            return 0;
+        }
+        case WM_ACTIVATE: {
+            if (LOWORD(wp) != WA_INACTIVE && st->page == NavPage::Host) {
+                st->drv_status = novadesk::WinGamepadHost::query_driver_status();
+                st->last_drv_query_ts = std::chrono::steady_clock::now();
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
             return 0;
         }
         case WM_GETMINMAXINFO: {
