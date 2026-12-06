@@ -1707,6 +1707,37 @@ void render_ui(AppState* st) {
                     ActionId::ToggleAutostart, -1, st->pref_autostart ? 3 : 0);
 
         y += 312.0f;
+
+        // Session shortcuts & floating HUD quick reference
+        D2D1_RECT_F scr = D2D1::RectF(cx0, y, cx0 + cw, y + 172.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        st->rt->DrawTextW(L"SESSION SHORTCUTS & FLOATING HUD", 32, st->fmt_kicker.Get(),
+                          D2D1::RectF(scr.left + 18.0f, scr.top + 12.0f, scr.right - 18.0f, scr.top + 30.0f),
+                          br_muted.Get());
+
+        struct ShortcutRow {
+            const wchar_t* keys;
+            const wchar_t* desc;
+        };
+        const ShortcutRow kShortcuts[5] = {
+            {L"F11 / Ctrl+Alt+F / Ctrl+Alt+Enter", L"Toggle Fullscreen"},
+            {L"Ctrl+Alt+H", L"Compress / Expand HUD Pill (Favicon)"},
+            {L"Drag HUD or Favicon", L"Move Anywhere on Screen"},
+            {L"Ctrl+Alt+G", L"Toggle Game Mode (Raw Mouse)"},
+            {L"Ctrl+Alt+M / Ctrl+Alt+Q", L"Mute Audio / Disconnect"},
+        };
+        float sy = scr.top + 38.0f;
+        for (const auto& sc : kShortcuts) {
+            st->rt->DrawTextW(sc.keys, static_cast<UINT32>(std::wcslen(sc.keys)), st->fmt_mono.Get(),
+                              D2D1::RectF(scr.left + 18.0f, sy, scr.left + 266.0f, sy + 22.0f),
+                              br_coral.Get());
+            st->rt->DrawTextW(sc.desc, static_cast<UINT32>(std::wcslen(sc.desc)), st->fmt_small.Get(),
+                              D2D1::RectF(scr.left + 274.0f, sy, scr.right - 18.0f, sy + 22.0f),
+                              br_sec.Get());
+            sy += 25.0f;
+        }
+        y += 188.0f;
     }
 
     st->center_content_h = std::max(body_h, (y + st->center_scroll_y) + 24.0f);

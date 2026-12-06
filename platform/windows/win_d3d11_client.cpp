@@ -31,6 +31,7 @@
 #include <dxgi1_5.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
@@ -78,6 +79,25 @@ std::string wide_to_utf8(const std::wstring& w) {
     std::string out(static_cast<size_t>(needed), '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
     return out;
+}
+
+std::wstring resolve_client_asset_path(const std::wstring& rel) {
+    wchar_t exe_path[MAX_PATH * 2]{};
+    DWORD len = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
+    std::filesystem::path base = (len > 0) ? std::filesystem::path(std::wstring(exe_path, len)).parent_path()
+                                           : std::filesystem::path(L".");
+    const std::filesystem::path candidates[] = {
+        base / L"assets" / rel,
+        base.parent_path() / L"assets" / rel,
+        base.parent_path().parent_path() / L"assets" / rel,
+    };
+    for (const auto& c : candidates) {
+        DWORD attr = GetFileAttributesW(c.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return c.wstring();
+        }
+    }
+    return {};
 }
 
 static const char* kVideoVsHlsl = R"HLSL(
@@ -139,10 +159,27 @@ struct ModeCBData {
     float pad[3]{};
 };
 
+enum class HudMode {
+    Expanded = 0,
+    Bubble = 1,
+};
+
+enum HudBtnId : int {
+    kHudBtnNone = 0,
+    kHudBtnFavicon = 1,    // Favicon inside expanded pill (click: collapse to bubble; drag >5px: move pill)
+    kHudBtnFullscreen = 2, // Toggle Fullscreen [F11]
+    kHudBtnGameMode = 3,   // Toggle Game Mode [Ctrl+Alt+G]
+    kHudBtnAudio = 4,      // Mute / Unmute Audio
+    kHudBtnSendFile = 5,   // Send File dialog
+    kHudBtnDisconnect = 6, // Close session
+    kHudBtnMinimize = 7,   // Dedicated "—" minimize button -> collapse to bubble
+    kHudBtnBubble = 100,   // Collapsed floating favicon bubble
+};
+
 struct HudButton {
     D2D1_RECT_F rect{};
     std::wstring label;
-    int id = 0; // 1=GameMode, 2=Mute, 3=SendFile, 4=Disconnect
+    int id = kHudBtnNone;
     bool active = false;
     bool danger = false;
 };
@@ -302,20 +339,42 @@ struct WinD3D11ClientSession::Impl {
     bool allow_tearing = false;
     bool raw_input_registered = false;
     bool relative_mouse = false;
-    bool show_hud = true;
+    HudMode hud_mode = HudMode::Expanded;
     bool is_fullscreen = false;
     bool os_cursor_hidden = false;
     uint8_t held_buttons_mask = 0;
     std::chrono::steady_clock::time_point last_abs_move_ts{};
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
     DWORD saved_style = 0;
+    DWORD saved_exstyle = 0;
+
+    static constexpr float kHudMargin = 10.0f;
+    static constexpr float kHudBubbleSize = 42.0f;
+    static constexpr float kHudPillH = 38.0f;
+
+    float hud_anchor_nx = 0.5f;
+    float hud_anchor_ny = 0.0f;
+    bool hud_pointer_down = false;
+    bool hud_dragging = false;
+    int hud_down_btn = kHudBtnNone;
+    float hud_drag_start_x = 0.0f;
+    float hud_drag_start_y = 0.0f;
+    float hud_drag_orig_left = 0.0f;
+    float hud_drag_orig_top = 0.0f;
+    bool hovered_hud_area = false;
+    bool hud_favicon_on_right = false;
 
     float mouse_client_x = 0.0f;
     float mouse_client_y = 0.0f;
     bool mouse_in_client = false;
-    int hovered_hud_btn = 0;
-    D2D1_RECT_F hud_pill_rect{};
-    std::array<HudButton, 4> hud_buttons{};
+    int hovered_hud_btn = kHudBtnNone;
+    D2D1_RECT_F hud_rect{};
+    D2D1_RECT_F hud_favicon_rect{};
+    D2D1_RECT_F hud_telem_rect{};
+    float hud_grip_x = 0.0f;
+    D2D1_POINT_2F hud_dot_pt{};
+    std::vector<HudButton> hud_buttons;
+    std::array<bool, 256> swallowed_hids{};
     D2D1_RECT_F video_dst_rect{0.0f, 0.0f, 1280.0f, 720.0f};
 
     // D3D11 + D2D1
@@ -350,11 +409,15 @@ struct WinD3D11ClientSession::Impl {
     ComPtr<IDWriteTextFormat> hud_btn_font;
     ComPtr<IDWriteTextFormat> toast_font;
 
-    // Pre-allocated HUD brushes (zero per-frame COM creation)
+    // Pre-allocated HUD brushes & favicon (zero per-frame COM creation)
+    ComPtr<ID2D1Bitmap> app_icon_bitmap;
+    bool app_icon_tried = false;
     ComPtr<ID2D1SolidColorBrush> br_bg;
+    ComPtr<ID2D1SolidColorBrush> br_bg_dark;
     ComPtr<ID2D1SolidColorBrush> br_border;
     ComPtr<ID2D1SolidColorBrush> br_emerald;
     ComPtr<ID2D1SolidColorBrush> br_coral;
+    ComPtr<ID2D1SolidColorBrush> br_coral_glow;
     ComPtr<ID2D1SolidColorBrush> br_btn;
     ComPtr<ID2D1SolidColorBrush> br_btn_hover;
     ComPtr<ID2D1SolidColorBrush> br_danger;
@@ -505,7 +568,7 @@ struct WinD3D11ClientSession::Impl {
         }
     }
 
-    void set_relative_mouse(bool enable) {
+    void set_relative_mouse(bool enable, bool announce = true) {
         relative_mouse = enable;
         register_raw_mouse(enable);
         if (enable && hwnd && GetForegroundWindow() == hwnd) {
@@ -518,11 +581,13 @@ struct WinD3D11ClientSession::Impl {
             RECT clip{tl.x, tl.y, br.x, br.y};
             ClipCursor(&clip);
             set_os_cursor_hidden(true);
-            set_status("Game Mode ON (Ctrl+Alt+G to release)");
+            if (announce) {
+                set_status("Game Mode ON (Ctrl+Alt+G to release)");
+            }
         } else {
             ClipCursor(nullptr);
             set_os_cursor_hidden(false);
-            if (!enable) {
+            if (!enable && announce) {
                 set_status("Game Mode OFF");
             }
         }
@@ -532,24 +597,36 @@ struct WinD3D11ClientSession::Impl {
         if (!hwnd) return;
         if (!is_fullscreen) {
             saved_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+            saved_exstyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+            saved_placement.length = sizeof(WINDOWPLACEMENT);
             GetWindowPlacement(hwnd, &saved_placement);
             MONITORINFO mi{sizeof(MONITORINFO)};
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-                SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(saved_style & ~WS_OVERLAPPEDWINDOW));
+                DWORD fs_style = (saved_style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP;
+                DWORD fs_exstyle = saved_exstyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+                SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(fs_style));
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(fs_exstyle));
                 SetWindowPos(hwnd, HWND_TOP,
                              mi.rcMonitor.left, mi.rcMonitor.top,
                              mi.rcMonitor.right - mi.rcMonitor.left,
                              mi.rcMonitor.bottom - mi.rcMonitor.top,
-                             SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                             SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
                 is_fullscreen = true;
+                set_status("Fullscreen ON (F11 / Ctrl+Alt+F)");
             }
         } else {
             SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(saved_style));
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, static_cast<LONG_PTR>(saved_exstyle));
             SetWindowPlacement(hwnd, &saved_placement);
             SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             is_fullscreen = false;
+            set_status("Fullscreen OFF");
         }
+        if (relative_mouse) {
+            set_relative_mouse(true, false);
+        }
+        request_render();
     }
 
     void open_send_file_dialog() {
@@ -710,9 +787,11 @@ struct WinD3D11ClientSession::Impl {
 
     void reset_hud_brushes() {
         br_bg.Reset();
+        br_bg_dark.Reset();
         br_border.Reset();
         br_emerald.Reset();
         br_coral.Reset();
+        br_coral_glow.Reset();
         br_btn.Reset();
         br_btn_hover.Reset();
         br_danger.Reset();
@@ -724,16 +803,18 @@ struct WinD3D11ClientSession::Impl {
         if (!d2d_ctx) return false;
         reset_hud_brushes();
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x111722, 0.92f), &br_bg);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x0A0C12, 0.96f), &br_bg_dark);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &br_border);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x34D399, 1.0f), &br_emerald);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xE9534F, 0.95f), &br_coral);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF47A60, 0.85f), &br_coral_glow);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x1F2736, 0.95f), &br_btn);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2B3549, 0.98f), &br_btn_hover);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x521C22, 0.95f), &br_danger);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &br_txt);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &br_muted);
-        return br_bg && br_border && br_emerald && br_coral &&
-               br_btn && br_btn_hover && br_danger && br_txt && br_muted;
+        return br_bg && br_bg_dark && br_border && br_emerald && br_coral &&
+               br_coral_glow && br_btn && br_btn_hover && br_danger && br_txt && br_muted;
     }
 
     bool create_swapchain_targets() {
@@ -875,21 +956,168 @@ struct WinD3D11ClientSession::Impl {
                               ci.width * 4u, &props, &cursor_bitmap);
     }
 
+    void load_app_icon_bitmap() {
+        if (app_icon_bitmap || app_icon_tried || !d2d_ctx) return;
+        app_icon_tried = true;
+
+        ComPtr<IWICImagingFactory> wic;
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(&wic))) || !wic) {
+            return;
+        }
+
+        auto make_from_wic = [&](IWICBitmapSource* src) -> bool {
+            if (!src) return false;
+            ComPtr<IWICFormatConverter> conv;
+            if (FAILED(wic->CreateFormatConverter(&conv)) || !conv) return false;
+            if (FAILED(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA,
+                                        WICBitmapDitherTypeNone, nullptr, 0.0,
+                                        WICBitmapPaletteTypeMedianCut))) {
+                return false;
+            }
+            return SUCCEEDED(d2d_ctx->CreateBitmapFromWicBitmap(
+                conv.Get(), static_cast<const D2D1_BITMAP_PROPERTIES*>(nullptr), &app_icon_bitmap));
+        };
+
+        std::wstring png_path = resolve_client_asset_path(L"ragudesk-icon.png");
+        if (!png_path.empty()) {
+            ComPtr<IWICBitmapDecoder> decoder;
+            ComPtr<IWICBitmapFrameDecode> frame;
+            if (SUCCEEDED(wic->CreateDecoderFromFilename(png_path.c_str(), nullptr, GENERIC_READ,
+                                                         WICDecodeMetadataCacheOnDemand, &decoder)) &&
+                decoder && SUCCEEDED(decoder->GetFrame(0, &frame)) && frame &&
+                make_from_wic(frame.Get())) {
+                return;
+            }
+        }
+
+        HICON hico = static_cast<HICON>(LoadImageW(
+            GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APPICON),
+            IMAGE_ICON, 64, 64, LR_DEFAULTCOLOR));
+        if (hico) {
+            ComPtr<IWICBitmap> wic_bmp;
+            if (SUCCEEDED(wic->CreateBitmapFromHICON(hico, &wic_bmp)) && wic_bmp) {
+                make_from_wic(wic_bmp.Get());
+            }
+            DestroyIcon(hico);
+        }
+    }
+
+    void draw_app_icon_or_fallback(const D2D1_RECT_F& dst, float opacity = 1.0f) {
+        if (app_icon_bitmap) {
+            d2d_ctx->DrawBitmap(app_icon_bitmap.Get(), &dst, opacity,
+                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
+        } else {
+            float rx = std::max(4.0f, (dst.right - dst.left) * 0.25f);
+            D2D1_ROUNDED_RECT frr = D2D1::RoundedRect(dst, rx, rx);
+            d2d_ctx->FillRoundedRectangle(frr, br_coral.Get());
+            if (hud_btn_font) {
+                d2d_ctx->DrawTextW(L"RD", 2, hud_btn_font.Get(), dst, br_txt.Get());
+            }
+        }
+    }
+
+    void compute_hud_layout(float cw, float ch) {
+        hud_buttons.clear();
+        if (hud_mode == HudMode::Bubble) {
+            float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - kHudBubbleSize);
+            float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudBubbleSize);
+            float bx = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
+            float by = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
+            hud_rect = D2D1::RectF(bx, by, bx + kHudBubbleSize, by + kHudBubbleSize);
+            hud_favicon_rect = hud_rect;
+            hud_telem_rect = D2D1::RectF{};
+            hud_grip_x = 0.0f;
+            hud_dot_pt = D2D1::Point2F(hud_rect.right - 6.5f, hud_rect.bottom - 6.5f);
+            hud_buttons.push_back({hud_rect, L"", kHudBtnBubble, false, false});
+            return;
+        }
+
+        bool compact = (cw < 820.0f);
+        float pill_w = compact ? std::max(460.0f, std::min(760.0f, cw - 16.0f))
+                               : std::min(796.0f, std::max(600.0f, cw - 20.0f));
+        pill_w = std::min(pill_w, std::max(280.0f, cw - 2.0f * kHudMargin));
+
+        float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - pill_w);
+        float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudPillH);
+        float px = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
+        float py = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
+        hud_rect = D2D1::RectF(px, py, px + pill_w, py + kHudPillH);
+        hud_favicon_on_right = (hud_anchor_nx > 0.65f);
+
+        const float min_w = compact ? 24.0f : 26.0f;
+        const float exit_w = compact ? 46.0f : 82.0f;
+        const float file_w = compact ? 44.0f : 72.0f;
+        const float aud_w = compact ? 50.0f : 58.0f;
+        const float game_w = compact ? 54.0f : 136.0f;
+        const float full_w = compact ? 48.0f : 92.0f;
+
+        std::wstring full_lbl = compact ? L"Full" : (is_fullscreen ? L"Window [F11]" : L"Full [F11]");
+        std::wstring game_lbl = compact ? L"Game" : L"Game [Ctrl+Alt+G]";
+        std::wstring aud_lbl = audio_muted.load() ? L"Muted" : L"Audio";
+        std::wstring file_lbl = compact ? L"File" : L"Send File";
+        std::wstring exit_lbl = compact ? L"Exit" : L"Disconnect";
+
+        if (!hud_favicon_on_right) {
+            hud_favicon_rect = D2D1::RectF(px + 5.0f, py + 4.0f, px + 35.0f, py + 34.0f);
+            hud_buttons.push_back({hud_favicon_rect, L"", kHudBtnFavicon, false, false});
+            hud_grip_x = px + 42.0f;
+            hud_dot_pt = D2D1::Point2F(px + 57.0f, py + kHudPillH * 0.5f);
+
+            float rx = px + pill_w - 6.0f;
+            auto push_btn = [&](float bw, const std::wstring& lbl, int id, bool active, bool danger) {
+                float bx0 = rx - bw;
+                hud_buttons.push_back({D2D1::RectF(bx0, py + 6.0f, rx, py + kHudPillH - 6.0f), lbl, id, active, danger});
+                rx = bx0 - 5.0f;
+            };
+            push_btn(min_w, L"\u2014", kHudBtnMinimize, false, false);
+            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
+            push_btn(file_w, file_lbl, kHudBtnSendFile, false, false);
+            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
+
+            hud_telem_rect = D2D1::RectF(px + 66.0f, py, std::max(px + 66.0f, rx - 6.0f), py + kHudPillH);
+        } else {
+            hud_favicon_rect = D2D1::RectF(px + pill_w - 35.0f, py + 4.0f, px + pill_w - 5.0f, py + 34.0f);
+            hud_buttons.push_back({hud_favicon_rect, L"", kHudBtnFavicon, false, false});
+            hud_buttons.push_back({D2D1::RectF(px + 6.0f, py + 6.0f, px + 6.0f + min_w, py + kHudPillH - 6.0f),
+                                   L"\u2014", kHudBtnMinimize, false, false});
+            hud_grip_x = px + 12.0f + min_w;
+            hud_dot_pt = D2D1::Point2F(hud_grip_x + 15.0f, py + kHudPillH * 0.5f);
+
+            float rx = px + pill_w - 41.0f;
+            auto push_btn = [&](float bw, const std::wstring& lbl, int id, bool active, bool danger) {
+                float bx0 = rx - bw;
+                hud_buttons.push_back({D2D1::RectF(bx0, py + 6.0f, rx, py + kHudPillH - 6.0f), lbl, id, active, danger});
+                rx = bx0 - 5.0f;
+            };
+            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
+            push_btn(file_w, file_lbl, kHudBtnSendFile, false, false);
+            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
+
+            float tx0 = hud_dot_pt.x + 9.0f;
+            hud_telem_rect = D2D1::RectF(tx0, py, std::max(tx0, rx - 6.0f), py + kHudPillH);
+        }
+    }
+
     bool point_in_hud(float x, float y) const {
-        if (!show_hud) return false;
-        return x >= hud_pill_rect.left && x <= hud_pill_rect.right &&
-               y >= hud_pill_rect.top && y <= hud_pill_rect.bottom;
+        return x >= hud_rect.left && x <= hud_rect.right &&
+               y >= hud_rect.top && y <= hud_rect.bottom;
     }
 
     int hit_test_hud_button(float x, float y) const {
-        if (!show_hud) return 0;
+        if (!point_in_hud(x, y)) return kHudBtnNone;
+        if (hud_mode == HudMode::Bubble) return kHudBtnBubble;
         for (const auto& b : hud_buttons) {
             if (x >= b.rect.left && x <= b.rect.right &&
                 y >= b.rect.top && y <= b.rect.bottom) {
                 return b.id;
             }
         }
-        return 0;
+        return kHudBtnNone;
     }
 
     void map_client_to_norm(float x, float y, float& nx, float& ny) const {
@@ -985,14 +1213,18 @@ struct WinD3D11ClientSession::Impl {
             video_dst_rect = D2D1::RectF(0.0f, 0.0f, cw, ch);
         }
 
-        // 4. Direct2D overlay (Cursor + Floating Obsidian-Coral HUD Pill)
+        // 4. Direct2D overlay (Cursor + Movable/Collapsible Obsidian-Coral HUD)
         if (d2d_ctx && d2d_target_bitmap) {
+            compute_hud_layout(cw, ch);
+            load_app_icon_bitmap();
+
             d2d_ctx->SetTarget(d2d_target_bitmap.Get());
             d2d_ctx->BeginDraw();
             d2d_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
 
-            // Software remote cursor overlay when not over HUD
-            if (!relative_mouse && mouse_in_client && !point_in_hud(mouse_client_x, mouse_client_y) &&
+            // Software remote cursor overlay when not over HUD or dragging HUD
+            if (!relative_mouse && mouse_in_client && !hud_dragging &&
+                !point_in_hud(mouse_client_x, mouse_client_y) &&
                 cursor_bitmap && active_cursor.visible) {
                 float cx = mouse_client_x - static_cast<float>(active_cursor.hot_x);
                 float cy = mouse_client_y - static_cast<float>(active_cursor.hot_y);
@@ -1003,7 +1235,7 @@ struct WinD3D11ClientSession::Impl {
                                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
             }
 
-            if (show_hud && (br_bg || create_hud_brushes())) {
+            if (br_bg || create_hud_brushes()) {
                 uint32_t cfps = 0, rtt = 0, sw = 0, sh = 0;
                 std::string st_txt;
                 std::chrono::steady_clock::time_point st_ts{};
@@ -1017,69 +1249,112 @@ struct WinD3D11ClientSession::Impl {
                     st_ts = last_status_ts;
                 }
 
-                wchar_t telem_buf[128]{};
-                std::swprintf(telem_buf, std::size(telem_buf),
-                              L"%u FPS  \u00B7  %.1fms  \u00B7  %ux%u",
-                              cfps, static_cast<double>(rtt) / 1000.0, sw, sh);
+                bool toast_active = !st_txt.empty() &&
+                    (std::chrono::steady_clock::now() - st_ts < std::chrono::milliseconds(3500));
 
-                const float pill_w = std::min(760.0f, std::max(560.0f, cw - 24.0f));
-                const float pill_h = 34.0f;
-                const float px = (cw - pill_w) * 0.5f;
-                const float py = 10.0f;
-                hud_pill_rect = D2D1::RectF(px, py, px + pill_w, py + pill_h);
+                if (hud_mode == HudMode::Bubble) {
+                    bool hi = hovered_hud_area || hud_dragging;
+                    float op = hi ? 1.0f : 0.88f;
+                    D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(hud_rect, 11.0f, 11.0f);
+                    d2d_ctx->FillRoundedRectangle(brr, br_bg.Get());
+                    d2d_ctx->DrawRoundedRectangle(brr, hi ? br_coral_glow.Get() : br_border.Get(),
+                                                  hi ? 1.75f : 1.1f);
 
-                D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_pill_rect, 17.0f, 17.0f);
-                d2d_ctx->FillRoundedRectangle(pill_rr, br_bg.Get());
-                d2d_ctx->DrawRoundedRectangle(pill_rr, br_border.Get(), 1.0f);
+                    D2D1_RECT_F ir = D2D1::RectF(hud_rect.left + 3.0f, hud_rect.top + 3.0f,
+                                                 hud_rect.right - 3.0f, hud_rect.bottom - 3.0f);
+                    draw_app_icon_or_fallback(ir, op);
 
-                // Emerald indicator dot
-                d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 15.0f, py + pill_h * 0.5f), 3.5f, 3.5f),
-                                     br_emerald.Get());
+                    d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 5.2f, 5.2f), br_bg_dark.Get());
+                    d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.6f, 3.6f),
+                                         relative_mouse ? br_coral.Get() : br_emerald.Get());
 
-                // Buttons laid out right-to-left inside the pill
-                hud_buttons[3] = {D2D1_RECT_F{}, L"Disconnect", 4, false, true};
-                hud_buttons[2] = {D2D1_RECT_F{}, L"Send File", 3, false, false};
-                hud_buttons[1] = {D2D1_RECT_F{}, audio_muted.load() ? L"Muted" : L"Audio", 2, audio_muted.load(), false};
-                hud_buttons[0] = {D2D1_RECT_F{}, L"Game Mode [Ctrl+Alt+G]", 1, relative_mouse, false};
+                    if (hovered_hud_area && !hud_dragging && !toast_active && !relative_mouse) {
+                        wchar_t tip_buf[128]{};
+                        std::swprintf(tip_buf, std::size(tip_buf),
+                                      L"%u FPS  \u00B7  %.1fms  \u00B7  Click: Menu  \u00B7  Drag: Move",
+                                      cfps, static_cast<double>(rtt) / 1000.0);
+                        float tip_w = 276.0f;
+                        float tip_x = std::clamp(
+                            (hud_rect.left + hud_rect.right - tip_w) * 0.5f,
+                            kHudMargin, std::max(kHudMargin, cw - kHudMargin - tip_w));
+                        float tip_y = (hud_rect.bottom + 34.0f <= ch) ? (hud_rect.bottom + 6.0f)
+                                                                      : (hud_rect.top - 28.0f);
+                        D2D1_RECT_F tr = D2D1::RectF(tip_x, tip_y, tip_x + tip_w, tip_y + 22.0f);
+                        D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(tr, 11.0f, 11.0f);
+                        d2d_ctx->FillRoundedRectangle(trr, br_bg.Get());
+                        d2d_ctx->DrawRoundedRectangle(trr, br_border.Get(), 0.75f);
+                        if (toast_font) {
+                            d2d_ctx->DrawTextW(tip_buf, static_cast<UINT32>(std::wcslen(tip_buf)),
+                                               toast_font.Get(), tr, br_txt.Get());
+                        }
+                    }
+                } else {
+                    D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_rect, kHudPillH * 0.5f, kHudPillH * 0.5f);
+                    d2d_ctx->FillRoundedRectangle(pill_rr, br_bg.Get());
+                    d2d_ctx->DrawRoundedRectangle(pill_rr, hud_dragging ? br_coral_glow.Get() : br_border.Get(),
+                                                  hud_dragging ? 1.5f : 1.0f);
 
-                const float widths[4] = {152.0f, 64.0f, 76.0f, 84.0f};
-                float rx = px + pill_w - 8.0f;
-                for (int idx = 3; idx >= 0; --idx) {
-                    float bw = widths[idx];
-                    float bx0 = rx - bw;
-                    hud_buttons[idx].rect = D2D1::RectF(bx0, py + 5.0f, rx, py + pill_h - 5.0f);
-                    rx = bx0 - 6.0f;
-                }
+                    // 6-dot vertical drag grip
+                    for (int row = 0; row < 3; ++row) {
+                        float gy = hud_rect.top + 13.0f + static_cast<float>(row) * 6.0f;
+                        for (int col = 0; col < 2; ++col) {
+                            float gx = hud_grip_x + static_cast<float>(col) * 4.5f;
+                            d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), 1.2f, 1.2f),
+                                                 br_muted.Get());
+                        }
+                    }
 
-                D2D1_RECT_F telem_rect = D2D1::RectF(px + 25.0f, py, rx - 6.0f, py + pill_h);
-                if (hud_font) {
-                    d2d_ctx->DrawTextW(telem_buf, static_cast<UINT32>(std::wcslen(telem_buf)),
-                                       hud_font.Get(), telem_rect, br_txt.Get(),
-                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                }
+                    // Live status dot
+                    d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.5f, 3.5f),
+                                         relative_mouse ? br_coral.Get() : br_emerald.Get());
 
-                for (const auto& b : hud_buttons) {
-                    ID2D1SolidColorBrush* fill = br_btn.Get();
-                    if (b.active) fill = br_coral.Get();
-                    else if (b.danger) fill = (hovered_hud_btn == b.id) ? br_coral.Get() : br_danger.Get();
-                    else if (hovered_hud_btn == b.id) fill = br_btn_hover.Get();
+                    if (hud_telem_rect.right > hud_telem_rect.left + 20.0f && hud_font) {
+                        wchar_t telem_buf[128]{};
+                        std::swprintf(telem_buf, std::size(telem_buf),
+                                      L"%u FPS  \u00B7  %.1fms  \u00B7  %ux%u",
+                                      cfps, static_cast<double>(rtt) / 1000.0, sw, sh);
+                        d2d_ctx->DrawTextW(telem_buf, static_cast<UINT32>(std::wcslen(telem_buf)),
+                                           hud_font.Get(), hud_telem_rect, br_txt.Get(),
+                                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
 
-                    D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 11.0f, 11.0f);
-                    d2d_ctx->FillRoundedRectangle(brr, fill);
-                    d2d_ctx->DrawRoundedRectangle(brr, br_border.Get(), 0.75f);
-                    if (hud_btn_font) {
-                        d2d_ctx->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()),
-                                           hud_btn_font.Get(), b.rect, br_txt.Get());
+                    for (const auto& b : hud_buttons) {
+                        if (b.id == kHudBtnFavicon) {
+                            D2D1_RECT_F ir = D2D1::RectF(b.rect.left + 1.0f, b.rect.top + 1.0f,
+                                                         b.rect.right - 1.0f, b.rect.bottom - 1.0f);
+                            draw_app_icon_or_fallback(ir, 1.0f);
+                            if (hovered_hud_btn == kHudBtnFavicon) {
+                                d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 8.0f, 8.0f),
+                                                              br_coral_glow.Get(), 1.4f);
+                            }
+                            continue;
+                        }
+
+                        ID2D1SolidColorBrush* fill = br_btn.Get();
+                        if (b.active) fill = br_coral.Get();
+                        else if (b.danger) fill = (hovered_hud_btn == b.id) ? br_coral.Get() : br_danger.Get();
+                        else if (hovered_hud_btn == b.id) fill = br_btn_hover.Get();
+
+                        D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 11.0f, 11.0f);
+                        d2d_ctx->FillRoundedRectangle(brr, fill);
+                        d2d_ctx->DrawRoundedRectangle(brr, br_border.Get(), 0.75f);
+                        if (hud_btn_font) {
+                            d2d_ctx->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()),
+                                               hud_btn_font.Get(), b.rect, br_txt.Get());
+                        }
                     }
                 }
 
-                // Brief toast pill below main HUD for 4s after status changes
-                if (!st_txt.empty() &&
-                    std::chrono::steady_clock::now() - st_ts < std::chrono::seconds(4)) {
+                // Brief toast pill anchored near HUD (below or above if near bottom edge)
+                if (toast_active) {
                     std::wstring wst = utf8_to_wide(st_txt);
                     float tw = std::min(520.0f, std::max(220.0f, static_cast<float>(wst.size()) * 7.2f + 28.0f));
-                    D2D1_RECT_F tr = D2D1::RectF((cw - tw) * 0.5f, py + pill_h + 6.0f,
-                                                 (cw + tw) * 0.5f, py + pill_h + 28.0f);
+                    float tx = std::clamp(
+                        (hud_rect.left + hud_rect.right - tw) * 0.5f,
+                        kHudMargin, std::max(kHudMargin, cw - kHudMargin - tw));
+                    float ty = (hud_rect.bottom + 34.0f <= ch) ? (hud_rect.bottom + 6.0f)
+                                                                 : (hud_rect.top - 28.0f);
+                    D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + 22.0f);
                     D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(tr, 11.0f, 11.0f);
                     d2d_ctx->FillRoundedRectangle(trr, br_bg.Get());
                     d2d_ctx->DrawRoundedRectangle(trr, br_border.Get(), 0.75f);
@@ -1094,6 +1369,8 @@ struct WinD3D11ClientSession::Impl {
             if (hr == D2DERR_RECREATE_TARGET) {
                 d2d_ctx->SetTarget(nullptr);
                 d2d_target_bitmap.Reset();
+                app_icon_bitmap.Reset();
+                app_icon_tried = false;
                 reset_hud_brushes();
                 create_swapchain_targets();
             }
@@ -1122,13 +1399,22 @@ struct WinD3D11ClientSession::Impl {
                 return 0;
             }
             case WM_ACTIVATE: {
-                if (LOWORD(wp) == WA_INACTIVE && relative_mouse) {
-                    set_relative_mouse(false);
+                if (LOWORD(wp) == WA_INACTIVE) {
+                    hud_pointer_down = false;
+                    hud_dragging = false;
+                    hud_down_btn = kHudBtnNone;
+                    if (relative_mouse) {
+                        set_relative_mouse(false);
+                    }
                 }
                 return 0;
             }
             case WM_KILLFOCUS: {
                 held_buttons_mask = 0;
+                hud_pointer_down = false;
+                hud_dragging = false;
+                hud_down_btn = kHudBtnNone;
+                swallowed_hids.fill(false);
                 if (relative_mouse) {
                     set_relative_mouse(false);
                 }
@@ -1137,18 +1423,29 @@ struct WinD3D11ClientSession::Impl {
             case WM_CAPTURECHANGED: {
                 if (reinterpret_cast<HWND>(lp) != w) {
                     held_buttons_mask = 0;
+                    hud_pointer_down = false;
+                    hud_dragging = false;
+                    hud_down_btn = kHudBtnNone;
                 }
                 return 0;
             }
             case WM_SETCURSOR: {
                 if (LOWORD(lp) == HTCLIENT) {
+                    if (hud_dragging) {
+                        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        return TRUE;
+                    }
+                    if (!relative_mouse && point_in_hud(mouse_client_x, mouse_client_y)) {
+                        if (hud_mode == HudMode::Bubble || hovered_hud_btn != kHudBtnNone) {
+                            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        } else {
+                            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                        }
+                        return TRUE;
+                    }
                     if (relative_mouse ||
                         (!point_in_hud(mouse_client_x, mouse_client_y) && cursor_bitmap && active_cursor.visible)) {
                         SetCursor(nullptr);
-                        return TRUE;
-                    }
-                    if (hovered_hud_btn != 0) {
-                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
                         return TRUE;
                     }
                 }
@@ -1187,9 +1484,38 @@ struct WinD3D11ClientSession::Impl {
                 mouse_client_x = static_cast<float>(GET_X_LPARAM(lp));
                 mouse_client_y = static_cast<float>(GET_Y_LPARAM(lp));
                 mouse_in_client = true;
+
+                if (hud_pointer_down) {
+                    float dx = mouse_client_x - hud_drag_start_x;
+                    float dy = mouse_client_y - hud_drag_start_y;
+                    bool draggable = (hud_mode == HudMode::Bubble) ||
+                                     (hud_down_btn == kHudBtnNone) ||
+                                     (hud_down_btn == kHudBtnFavicon);
+                    if (draggable && !hud_dragging && (dx * dx + dy * dy >= 25.0f)) {
+                        hud_dragging = true;
+                    }
+                    if (hud_dragging) {
+                        float cw = static_cast<float>(std::max<uint32_t>(1, client_w));
+                        float ch = static_cast<float>(std::max<uint32_t>(1, client_h));
+                        float rw = std::max(1.0f, hud_rect.right - hud_rect.left);
+                        float rh = std::max(1.0f, hud_rect.bottom - hud_rect.top);
+                        float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - rw);
+                        float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - rh);
+                        float nl = std::clamp(hud_drag_orig_left + dx, kHudMargin, kHudMargin + avail_x);
+                        float nt = std::clamp(hud_drag_orig_top + dy, kHudMargin, kHudMargin + avail_y);
+                        hud_anchor_nx = (avail_x > 1.0f) ? std::clamp((nl - kHudMargin) / avail_x, 0.0f, 1.0f) : 0.5f;
+                        hud_anchor_ny = (avail_y > 1.0f) ? std::clamp((nt - kHudMargin) / avail_y, 0.0f, 1.0f) : 0.0f;
+                        compute_hud_layout(cw, ch);
+                        request_render();
+                    }
+                    return 0;
+                }
+
+                bool prev_hover_area = hovered_hud_area;
                 int prev_hover = hovered_hud_btn;
-                hovered_hud_btn = hit_test_hud_button(mouse_client_x, mouse_client_y);
-                if (!relative_mouse && running.load() && !point_in_hud(mouse_client_x, mouse_client_y)) {
+                hovered_hud_area = (!relative_mouse && point_in_hud(mouse_client_x, mouse_client_y));
+                hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(mouse_client_x, mouse_client_y) : kHudBtnNone;
+                if (!relative_mouse && running.load() && !hovered_hud_area) {
                     auto now = std::chrono::steady_clock::now();
                     if (now - last_abs_move_ts >= std::chrono::milliseconds(3)) {
                         last_abs_move_ts = now;
@@ -1204,7 +1530,7 @@ struct WinD3D11ClientSession::Impl {
                         send_udp(mw.data());
                     }
                 }
-                if (hovered_hud_btn != prev_hover ||
+                if (hovered_hud_area != prev_hover_area || hovered_hud_btn != prev_hover ||
                     (!relative_mouse && cursor_bitmap && active_cursor.visible)) {
                     request_render();
                 }
@@ -1220,21 +1546,69 @@ struct WinD3D11ClientSession::Impl {
             case WM_XBUTTONUP: {
                 float mx = static_cast<float>(GET_X_LPARAM(lp));
                 float my = static_cast<float>(GET_Y_LPARAM(lp));
-                if (msg == WM_LBUTTONDOWN && point_in_hud(mx, my)) {
-                    int bid = hit_test_hud_button(mx, my);
-                    if (bid == 1) {
-                        set_relative_mouse(!relative_mouse);
-                        request_render();
-                    } else if (bid == 2) {
-                        bool next_mute = !audio_muted.load();
-                        audio_muted = next_mute;
-                        set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
-                        request_render();
-                    } else if (bid == 3) {
-                        open_send_file_dialog();
-                    } else if (bid == 4) {
-                        PostMessageW(w, WM_CLOSE, 0, 0);
+                if (msg == WM_LBUTTONDOWN && !relative_mouse && held_buttons_mask == 0 && point_in_hud(mx, my)) {
+                    if (GetFocus() != w) SetFocus(w);
+                    hud_pointer_down = true;
+                    hud_dragging = false;
+                    hud_drag_start_x = mx;
+                    hud_drag_start_y = my;
+                    hud_drag_orig_left = hud_rect.left;
+                    hud_drag_orig_top = hud_rect.top;
+                    hud_down_btn = (hud_mode == HudMode::Bubble) ? kHudBtnBubble : hit_test_hud_button(mx, my);
+                    SetCapture(w);
+                    request_render();
+                    return 0;
+                }
+                if (msg == WM_LBUTTONUP && hud_pointer_down) {
+                    bool was_drag = hud_dragging;
+                    int down_btn = hud_down_btn;
+                    hud_pointer_down = false;
+                    hud_dragging = false;
+                    hud_down_btn = kHudBtnNone;
+                    if (held_buttons_mask == 0 && GetCapture() == w) {
+                        ReleaseCapture();
                     }
+                    float cw = static_cast<float>(std::max<uint32_t>(1, client_w));
+                    float ch = static_cast<float>(std::max<uint32_t>(1, client_h));
+                    if (!was_drag) {
+                        if (hud_mode == HudMode::Bubble) {
+                            if (point_in_hud(mx, my)) {
+                                hud_mode = HudMode::Expanded;
+                                compute_hud_layout(cw, ch);
+                                hovered_hud_area = point_in_hud(mx, my);
+                                hovered_hud_btn = hit_test_hud_button(mx, my);
+                            }
+                        } else {
+                            int up_btn = hit_test_hud_button(mx, my);
+                            if (up_btn != kHudBtnNone && up_btn == down_btn) {
+                                if (up_btn == kHudBtnFavicon || up_btn == kHudBtnMinimize) {
+                                    hud_mode = HudMode::Bubble;
+                                    compute_hud_layout(cw, ch);
+                                    hovered_hud_area = point_in_hud(mx, my);
+                                    hovered_hud_btn = hit_test_hud_button(mx, my);
+                                    set_status("HUD minimized to icon (Ctrl+Alt+H)");
+                                } else if (up_btn == kHudBtnFullscreen) {
+                                    toggle_fullscreen();
+                                } else if (up_btn == kHudBtnGameMode) {
+                                    set_relative_mouse(!relative_mouse);
+                                } else if (up_btn == kHudBtnAudio) {
+                                    bool next_mute = !audio_muted.load();
+                                    audio_muted = next_mute;
+                                    set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                                } else if (up_btn == kHudBtnSendFile) {
+                                    open_send_file_dialog();
+                                } else if (up_btn == kHudBtnDisconnect) {
+                                    PostMessageW(w, WM_CLOSE, 0, 0);
+                                }
+                            }
+                        }
+                    }
+                    request_render();
+                    return 0;
+                }
+                if ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
+                     msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) &&
+                    !relative_mouse && held_buttons_mask == 0 && point_in_hud(mx, my)) {
                     return 0;
                 }
                 if (!running.load()) return 0;
@@ -1306,47 +1680,68 @@ struct WinD3D11ClientSession::Impl {
                 bool repeat = down && ((lp & (1LL << 30)) != 0);
                 uint16_t hid = hid_from_win_key(wp, lp);
                 uint16_t mods = query_win_key_modifiers();
-                bool ctrl_alt = ((mods & (MOD_LCTRL | MOD_RCTRL)) != 0) &&
-                                ((mods & (MOD_LALT | MOD_RALT)) != 0);
+                // Require Left Alt so AltGr (LCtrl+RAlt) on Spanish/LatAm layouts never fires shortcuts
+                bool ctrl_lalt = ((mods & (MOD_LCTRL | MOD_RCTRL)) != 0) &&
+                                 ((mods & MOD_LALT) != 0);
 
-                if (down && !repeat) {
-                    if (hid == ND_KEY_F11 || (ctrl_alt && hid == ND_KEY_F)) {
-                        toggle_fullscreen();
+                if (!down) {
+                    if (hid < swallowed_hids.size() && swallowed_hids[hid]) {
+                        swallowed_hids[hid] = false;
                         return 0;
                     }
-                    if (ctrl_alt && hid == ND_KEY_G) {
-                        set_relative_mouse(!relative_mouse);
-                        request_render();
-                        return 0;
-                    }
-                    if (ctrl_alt && hid == ND_KEY_H) {
-                        show_hud = !show_hud;
-                        request_render();
-                        return 0;
-                    }
-                    if (ctrl_alt && hid == ND_KEY_M) {
-                        bool next_mute = !audio_muted.load();
-                        audio_muted = next_mute;
-                        set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
-                        request_render();
-                        return 0;
-                    }
-                    if (ctrl_alt && hid == ND_KEY_D && displays.size() > 1) {
-                        current_display = static_cast<uint16_t>((current_display + 1) % displays.size());
-                        live_cfg.display_index = current_display;
-                        ByteWriter cw;
-                        cw.write_u16(live_cfg.display_index);
-                        cw.write_u16(live_cfg.target_fps);
-                        cw.write_u32(live_cfg.bitrate_kbps);
-                        cw.write_u8(static_cast<uint8_t>(live_cfg.video_codec));
-                        cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
-                        cw.write_u8(live_cfg.audio_enabled);
-                        cw.write_u8(live_cfg.low_latency_mode);
-                        enqueue_tcp_high(TcpMsgType::STREAM_CONFIG, std::move(cw.data()));
-                        return 0;
-                    }
-                    if (ctrl_alt && hid == ND_KEY_Q) {
-                        PostMessageW(w, WM_CLOSE, 0, 0);
+                } else {
+                    bool is_fs_shortcut =
+                        (hid == ND_KEY_F11 || wp == VK_F11 ||
+                         (ctrl_lalt && (hid == ND_KEY_F || wp == 'F' ||
+                                        hid == ND_KEY_RETURN || wp == VK_RETURN)));
+                    bool is_game_shortcut = ctrl_lalt && (hid == ND_KEY_G || wp == 'G');
+                    bool is_hud_shortcut = ctrl_lalt && (hid == ND_KEY_H || wp == 'H');
+                    bool is_mute_shortcut = ctrl_lalt && (hid == ND_KEY_M || wp == 'M');
+                    bool is_disp_shortcut = ctrl_lalt && (hid == ND_KEY_D || wp == 'D') && displays.size() > 1;
+                    bool is_quit_shortcut = ctrl_lalt && (hid == ND_KEY_Q || wp == 'Q');
+
+                    if (is_fs_shortcut || is_game_shortcut || is_hud_shortcut ||
+                        is_mute_shortcut || is_disp_shortcut || is_quit_shortcut) {
+                        if (hid < swallowed_hids.size()) {
+                            swallowed_hids[hid] = true;
+                        }
+                        if (repeat) return 0;
+                        if (is_fs_shortcut) {
+                            toggle_fullscreen();
+                        } else if (is_game_shortcut) {
+                            set_relative_mouse(!relative_mouse);
+                            request_render();
+                        } else if (is_hud_shortcut) {
+                            hud_mode = (hud_mode == HudMode::Expanded) ? HudMode::Bubble : HudMode::Expanded;
+                            float cw = static_cast<float>(std::max<uint32_t>(1, client_w));
+                            float ch = static_cast<float>(std::max<uint32_t>(1, client_h));
+                            compute_hud_layout(cw, ch);
+                            hovered_hud_area = point_in_hud(mouse_client_x, mouse_client_y);
+                            hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(mouse_client_x, mouse_client_y) : kHudBtnNone;
+                            set_status(hud_mode == HudMode::Bubble
+                                           ? "HUD minimized to icon (Ctrl+Alt+H)"
+                                           : "HUD expanded (Ctrl+Alt+H)");
+                            request_render();
+                        } else if (is_mute_shortcut) {
+                            bool next_mute = !audio_muted.load();
+                            audio_muted = next_mute;
+                            set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                            request_render();
+                        } else if (is_disp_shortcut) {
+                            current_display = static_cast<uint16_t>((current_display + 1) % displays.size());
+                            live_cfg.display_index = current_display;
+                            ByteWriter cw;
+                            cw.write_u16(live_cfg.display_index);
+                            cw.write_u16(live_cfg.target_fps);
+                            cw.write_u32(live_cfg.bitrate_kbps);
+                            cw.write_u8(static_cast<uint8_t>(live_cfg.video_codec));
+                            cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
+                            cw.write_u8(live_cfg.audio_enabled);
+                            cw.write_u8(live_cfg.low_latency_mode);
+                            enqueue_tcp_high(TcpMsgType::STREAM_CONFIG, std::move(cw.data()));
+                        } else if (is_quit_shortcut) {
+                            PostMessageW(w, WM_CLOSE, 0, 0);
+                        }
                         return 0;
                     }
                 }
@@ -1385,12 +1780,18 @@ struct WinD3D11ClientSession::Impl {
             case WM_CLOSE:
                 running = false;
                 held_buttons_mask = 0;
+                hud_pointer_down = false;
+                hud_dragging = false;
+                hud_down_btn = kHudBtnNone;
                 if (GetCapture() == w) ReleaseCapture();
                 set_relative_mouse(false);
                 DestroyWindow(w);
                 return 0;
             case WM_DESTROY:
                 held_buttons_mask = 0;
+                hud_pointer_down = false;
+                hud_dragging = false;
+                hud_down_btn = kHudBtnNone;
                 set_relative_mouse(false);
                 running = false;
                 atomic_hwnd.store(nullptr, std::memory_order_release);
@@ -2198,6 +2599,8 @@ struct WinD3D11ClientSession::Impl {
 
         // Release D3D11 / D2D1 COM objects on the thread that created them
         cursor_bitmap.Reset();
+        app_icon_bitmap.Reset();
+        app_icon_tried = false;
         reset_hud_brushes();
         toast_font.Reset();
         hud_btn_font.Reset();
