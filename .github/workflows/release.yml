@@ -64,6 +64,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install ${{ matrix.label }} build, SDL3 & packaging dependencies
+        shell: bash
         run: |
           export DEBIAN_FRONTEND=noninteractive
           bash scripts/install_linux_deps.sh
@@ -71,14 +72,16 @@ jobs:
           apt-get install -y dpkg-dev
 
       - name: Build & verify .deb package
+        shell: bash
         run: |
           export DEBIAN_FRONTEND=noninteractive
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           TAG_VER="${GITHUB_REF_NAME#v}"
-          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG_VER="${{ github.event.inputs.tag }}"
             TAG_VER="${TAG_VER#v}"
           fi
+          echo "Building .deb for TAG_VER=$TAG_VER distro=${{ matrix.distro_tag }}"
           DISTRO_TAG="${{ matrix.distro_tag }}" VERSION="$TAG_VER" bash scripts/package_deb.sh
           dpkg-deb -I dist/RaguDesk-*.deb
           dpkg-deb -c dist/RaguDesk-*.deb
