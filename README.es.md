@@ -30,11 +30,11 @@
 | Plataforma | Paquete | Estado | Notas |
 |---|---|---|---|
 | **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.AppImage` | **Disponible** | Funciona en **cualquier distro moderna** (empaqueta sus propios códecs FFmpeg sin conflictos de `libavcodec`). |
-| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Disponible** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (incluye reglas `udev` + `ragudesk-host` y `ragudesk` GTK4). |
-| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-1.3.0-fc{43,44,45}-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fc44-x86_64.rpm` (compilado nativamente por versión de Fedora para coincidir con su `libavcodec`). |
-| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Disponible** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
-| **Linux — Portable** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Descomprime y ejecuta `./install.sh`. |
+| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.AppImage` | **Disponible** | Funciona en **cualquier distro moderna** (empaqueta FFmpeg + `ragudesk` GTK4 y `ragudesk-host` sin conflictos de `libavcodec`; omite visor `ragudesk-client` al compilarse en Ubuntu 24.04 sin `SDL3`). |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Disponible** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (incluye reglas `udev` + `ragudesk` GTK4 y `ragudesk-host`; sin `ragudesk-client` porque Ubuntu 24.04 no trae `SDL3` en `apt`). |
+| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-1.3.0-fc{43,44,45}-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fc44-x86_64.rpm` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client` SDL3, emparejado al SONAME `libavcodec` de cada Fedora). |
+| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Disponible** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client` SDL3). |
+| **Linux — Portable** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Descomprime y ejecuta `./install.sh` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
 | **Windows 10 / 11** (`x64`) | `RaguDesk-1.3.0-Windows-x64-Setup.exe` | **Beta · Con errores** | Instalador nativo Win32 + Direct2D / DXGI / D3D11 / Media Foundation con `usbip-win2` y `ViGEmBus` incluidos. **Todavía en pruebas y con errores conocidos (ver aviso abajo).** |
 
 > [!WARNING]
@@ -72,7 +72,7 @@
 
 - **60–120 FPS reales con latencia ultrabaja**:
   - **macOS**: Renderizado **Metal** directo desde `CVPixelBuffer` NV12 (shader BT.709 en GPU, **cero copias CPU**) + **VideoToolbox** (`H.264` / `HEVC`).
-  - **Linux**: **VAAPI** (`h264_vaapi` / `hevc_vaapi`) + **X11 MIT-SHM** o **Wayland nativo (PipeWire + `xdg-desktop-portal`)** + **GTK4** y **SDL3**.
+  - **Linux**: Cascada automática GPU/SW — **NVIDIA `NVENC`** (`h264_nvenc` / `hevc_nvenc`, validado en Tesla T4) → **AMD/Intel `VAAPI`** (escanea todos los `/dev/dri/renderD*`) → fallback **`libx264` / `libopenh264`** + diagnóstico `ragudesk-host --probe`, sobre **X11 MIT-SHM** o **Wayland nativo (`PipeWire` + `xdg-desktop-portal`)** con escalado fraccional 125%/150%, multimonitor, **GTK4** y **SDL3**.
   - **Windows x64 (Beta — Con errores)**: Launcher nativo **Win32 + Direct2D** sin WebView, captura **DXGI Desktop Duplication**, cliente **D3D11** NV12, códecs hardware **Media Foundation** H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`) y audio/háptica **WASAPI**.
 - **Passthrough completo de DualSense y mandos (USB y Bluetooth)**:
   - Preserva funciones nativas de **Sony DualSense y DualSense Edge**: **gatillos adaptativos**, **háptica HD de 4 canales a 48 kHz** (`IMA-ADPCM 4ch`), **giroscopio/acelerómetro (IMU)**, **touchpad**, LEDs y barra de luz — además de **DualShock 4** y **Xbox 360** (`ViGEmBus` / `uinput`).
