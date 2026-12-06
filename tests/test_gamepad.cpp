@@ -4,6 +4,9 @@
 #include "../core/host_engine.hpp"
 #include "../core/usbip_tunnel.hpp"
 
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -18,6 +21,8 @@
 using namespace novadesk;
 
 namespace {
+
+constexpr double kPi = 3.14159265358979323846;
 
 // Minimal HID report descriptor parser to verify structural integrity and report byte sizes
 // (matching Linux kernel hid-core / hid-playstation expectations).
@@ -168,7 +173,7 @@ int main() {
             for (int c = 0; c < 4; ++c) {
                 double phase = (c % 2 == 0) ? 0.0 : 0.7;
                 pcm[i * 4 + static_cast<size_t>(c)] =
-                    static_cast<int16_t>(kAmps[c] * std::sin(2.0 * M_PI * kFreqs[c] * t + phase));
+                    static_cast<int16_t>(kAmps[c] * std::sin(2.0 * kPi * kFreqs[c] * t + phase));
             }
         }
 

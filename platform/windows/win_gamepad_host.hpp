@@ -55,6 +55,7 @@ public:
     SlotBackend slot_backend(uint8_t slot) const;
 
 private:
+    friend struct WinGamepadHostNotifyBridge;
     struct SlotState;
     struct VigemRuntime;
 

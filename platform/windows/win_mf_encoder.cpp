@@ -300,7 +300,7 @@ struct WinMfEncoder::Impl {
         out_mt->SetUINT32(
             MF_MT_MPEG2_PROFILE,
             (target_codec == VideoCodec::HEVC)
-                ? static_cast<UINT32>(eAVEncHEVCVProfile_Main)
+                ? static_cast<UINT32>(1) /* eAVEncH265VProfile_Main_420_8 */
                 : static_cast<UINT32>(eAVEncH264VProfile_Main));
 
         if (FAILED(cand->SetOutputType(oid, out_mt.Get(), 0))) {

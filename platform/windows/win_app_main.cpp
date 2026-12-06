@@ -1494,8 +1494,8 @@ void render_ui(AppState* st) {
         st->rt->DrawTextW(L"LOCAL REMOTE ID", 15, st->fmt_kicker.Get(),
                           D2D1::RectF(id_r.left + 16.0f, id_r.top + 10.0f, id_r.right - 130.0f, id_r.top + 26.0f),
                           br_muted.Get());
-        std::wstring wrid = utf8_to_wide(st->local_rid);
-        st->rt->DrawTextW(wrid.c_str(), static_cast<UINT32>(wrid.size()), st->fmt_pin.Get(),
+        std::wstring relay_rid = utf8_to_wide(st->local_rid);
+        st->rt->DrawTextW(relay_rid.c_str(), static_cast<UINT32>(relay_rid.size()), st->fmt_pin.Get(),
                           D2D1::RectF(id_r.left + 16.0f, id_r.top + 32.0f, id_r.left + 210.0f, id_r.top + 68.0f),
                           br_txt.Get());
         draw_button(st, D2D1::RectF(id_r.right - 116.0f, id_r.top + 28.0f, id_r.right - 16.0f, id_r.top + 60.0f),

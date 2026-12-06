@@ -5,10 +5,10 @@
 #include "../core/trust_store.hpp"
 #include "../core/video_transport.hpp"
 
-#include <cassert>
-#ifndef _USE_MATH_DEFINES
-#define _USE_MATH_DEFINES
+#ifdef NDEBUG
+#undef NDEBUG
 #endif
+#include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -75,10 +75,11 @@ int main() {
     ImaAdpcmDecoder adec;
     constexpr size_t kSamples = 480;
     std::vector<int16_t> pcm(kSamples * 2);
+    constexpr double kPi = 3.14159265358979323846;
     for (size_t i = 0; i < kSamples; ++i) {
         double t = static_cast<double>(i) / 48000.0;
-        pcm[i * 2 + 0] = static_cast<int16_t>(16000.0 * std::sin(2.0 * M_PI * 440.0 * t));
-        pcm[i * 2 + 1] = static_cast<int16_t>(12000.0 * std::cos(2.0 * M_PI * 880.0 * t));
+        pcm[i * 2 + 0] = static_cast<int16_t>(16000.0 * std::sin(2.0 * kPi * 440.0 * t));
+        pcm[i * 2 + 1] = static_cast<int16_t>(12000.0 * std::cos(2.0 * kPi * 880.0 * t));
     }
     auto encoded = aenc.encode(pcm.data(), kSamples);
     assert(encoded.size() == 8 + kSamples);

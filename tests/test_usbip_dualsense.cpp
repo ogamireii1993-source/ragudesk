@@ -1,6 +1,9 @@
 #include "../core/dualsense_hid.hpp"
 #include "../core/gamepad_protocol.hpp"
 #include "../core/net_socket.hpp"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../platform/windows/win_usbip_dualsense.hpp"
 
 #include <atomic>
