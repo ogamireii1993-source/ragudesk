@@ -2,6 +2,7 @@
 #include "../../core/net_socket.hpp"
 #include "ffmpeg_encoder.hpp"
 #include "linux_backend.hpp"
+#include "linux_gamepad_host.hpp"
 #include "pulse_audio.hpp"
 
 #include <atomic>
@@ -99,6 +100,11 @@ int main(int argc, char** argv) {
     engine.on_log = [](const std::string& m) {
         std::cout << "[RaguDesk-Host] " << m << std::endl;
     };
+    auto gamepad = std::make_unique<novadesk::LinuxGamepadHost>();
+    gamepad->set_log_callback([](const std::string& m) {
+        std::cout << "[RaguDesk-Gamepad] " << m << std::endl;
+    });
+    engine.set_gamepad_host(std::move(gamepad));
 
     if (!engine.start(opts)) {
         std::cerr << "Failed to start RaguDesk Host\n";

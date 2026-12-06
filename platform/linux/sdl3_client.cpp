@@ -1,11 +1,13 @@
 #include "sdl3_client.hpp"
 
 #include "../../core/audio_codec.hpp"
+#include "../../core/gamepad_protocol.hpp"
 #include "../../core/net_socket.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
 #include "../../core/video_transport.hpp"
 #include "ffmpeg_decoder.hpp"
+#include "linux_gamepad_client.hpp"
 #include "pulse_audio.hpp"
 
 #include <SDL3/SDL.h>
@@ -115,6 +117,46 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     PulseAudioPlayback audio_out;
     bool audio_ok = (!opts.headless && opts.stream.audio_enabled) ? audio_out.init(48000, 2) : false;
     ImaAdpcmDecoder adpcm;
+    ImaAdpcm4chDecoder haptic_adpcm[kMaxGamepads];
+    std::atomic<uint32_t> raw_hid_seq{1};
+
+    LinuxGamepadClient gamepad_client;
+    gamepad_client.on_connect = [&](const GamepadInfo& info) {
+        if (!running.load()) return;
+        tcp_ch.send_msg(TcpMsgType::GAMEPAD_CONNECT, serialize_gamepad_info(info));
+        std::lock_guard<std::mutex> lk(state.stats_mu);
+        state.last_status = "Gamepad: " + info.name +
+                            (info.transport == GamepadTransport::RAW_HID_BT
+                                 ? " (Raw HID BT)"
+                                 : (info.transport == GamepadTransport::RAW_HID_USB
+                                        ? " (Raw HID USB)"
+                                        : " (SDL3)"));
+    };
+    gamepad_client.on_disconnect = [&](uint8_t slot) {
+        if (!running.load()) return;
+        ByteWriter dw(4);
+        dw.write_u8(slot);
+        tcp_ch.send_msg(TcpMsgType::GAMEPAD_DISCONNECT, dw.data());
+    };
+    gamepad_client.on_state = [&](const GamepadState& gs) {
+        if (!running.load()) return;
+        ByteWriter sw(128);
+        sw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_GAMEPAD_STATE));
+        serialize_gamepad_state(gs, sw);
+        send_udp(sw.data());
+    };
+    gamepad_client.on_raw_hid_in = [&](uint8_t slot, const uint8_t* usb64, size_t len) {
+        if (!running.load() || !usb64 || len == 0) return;
+        GamepadState gs{};
+        gs.slot = slot;
+        gs.flags = GP_STATE_HAS_RAW_HID;
+        gs.seq = raw_hid_seq.fetch_add(1, std::memory_order_relaxed);
+        gs.raw_hid_report.assign(usb64, usb64 + len);
+        ByteWriter sw(128 + len);
+        sw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_GAMEPAD_STATE));
+        serialize_gamepad_state(gs, sw);
+        send_udp(sw.data());
+    };
 
     // UDP media receiver thread
     std::thread udp_thread([&]() {
@@ -125,6 +167,9 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         auto last_maint = std::chrono::steady_clock::now();
         auto last_bind = std::chrono::steady_clock::now();
         auto fps_start = std::chrono::steady_clock::now();
+        auto connect_ts = std::chrono::steady_clock::now();
+        auto last_thumb = connect_ts;
+        bool saved_first_thumb = false;
         uint32_t fps_cnt = 0;
         VideoCodec active_codec = opts.stream.video_codec;
 
@@ -149,6 +194,59 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     }
                     DecodedFrame df;
                     if (decoder.decode(rf.data.data(), rf.data.size(), df)) {
+                        auto t_now = std::chrono::steady_clock::now();
+                        bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
+                                          (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
+                        if (want_thumb && !opts.headless && !df.y.empty() && !df.u.empty() &&
+                            df.width > 0 && df.height > 0 && df.y_stride >= df.width) {
+                            saved_first_thumb = true;
+                            last_thumb = t_now;
+                            constexpr uint32_t kTW = 320;
+                            constexpr uint32_t kTH = 180;
+                            std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
+                            uint32_t uv_h = std::max<uint32_t>(1, df.height / 2);
+                            for (uint32_t dy = 0; dy < kTH; ++dy) {
+                                uint32_t sy = (dy * df.height) / kTH;
+                                if (sy >= df.height) sy = df.height - 1;
+                                uint32_t uvy = std::min<uint32_t>(sy / 2, uv_h - 1);
+                                const size_t y_off = static_cast<size_t>(sy) * df.y_stride;
+                                if (y_off + df.width > df.y.size()) break;
+                                uint8_t* dst_row = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
+                                for (uint32_t dx = 0; dx < kTW; ++dx) {
+                                    uint32_t sx = (dx * df.width) / kTW;
+                                    if (sx >= df.width) sx = df.width - 1;
+                                    int c = static_cast<int>(df.y[y_off + sx]) - 16;
+                                    int d = 0, e = 0;
+                                    if (df.is_nv12) {
+                                        size_t uv_off = static_cast<size_t>(uvy) * df.u_stride + (sx & ~1u);
+                                        if (uv_off + 1 < df.u.size()) {
+                                            d = static_cast<int>(df.u[uv_off]) - 128;
+                                            e = static_cast<int>(df.u[uv_off + 1]) - 128;
+                                        }
+                                    } else {
+                                        size_t u_off = static_cast<size_t>(uvy) * df.u_stride + (sx / 2);
+                                        size_t v_off = static_cast<size_t>(uvy) * df.v_stride + (sx / 2);
+                                        if (u_off < df.u.size() && v_off < df.v.size()) {
+                                            d = static_cast<int>(df.u[u_off]) - 128;
+                                            e = static_cast<int>(df.v[v_off]) - 128;
+                                        }
+                                    }
+                                    int r = (298 * c + 459 * e + 128) >> 8;
+                                    int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+                                    int b = (298 * c + 541 * d + 128) >> 8;
+                                    dst_row[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                                    dst_row[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                                    dst_row[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                                    dst_row[dx * 4 + 3] = 255;
+                                }
+                            }
+                            if (!hs.host_id.empty()) {
+                                save_device_thumbnail_bmp(hs.host_id, bgra.data(), kTW, kTH, kTW * 4u);
+                            }
+                            if (!opts.host.empty() && opts.host != hs.host_id) {
+                                save_device_thumbnail_bmp(opts.host, bgra.data(), kTW, kTH, kTW * 4u);
+                            }
+                        }
                         std::lock_guard<std::mutex> lk(state.frame_mu);
                         state.latest_frame = std::move(df);
                         state.has_new_frame = true;
@@ -173,6 +271,32 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         if (!pcm.empty()) audio_out.write_frames(pcm.data(), pcm.size() / 2);
                     } else if (acodec == AudioCodec::PCM16 && ar.remaining() >= samples * 4) {
                         audio_out.write_frames(reinterpret_cast<const int16_t*>(ar.ptr()), samples);
+                    }
+                }
+            } else if (mtype == UdpMsgType::UDP_GAMEPAD_HID_OUT) {
+                ByteReader hr(payload.data() + 1, payload.size() - 1);
+                uint8_t slot = 0;
+                uint32_t seq = 0;
+                std::vector<uint8_t> report;
+                if (parse_gamepad_hid_out(hr, slot, seq, report) && !report.empty()) {
+                    gamepad_client.handle_raw_hid_out(slot, report.data(), report.size());
+                }
+            } else if (mtype == UdpMsgType::UDP_HAPTIC_AUDIO && !opts.headless && !audio_muted) {
+                ByteReader hr(payload.data() + 1, payload.size() - 1);
+                HapticAudioHeader hdr{};
+                const uint8_t* hdata = nullptr;
+                size_t hlen = 0;
+                if (parse_haptic_audio_packet(hr, hdr, hdata, hlen) &&
+                    hdr.channels == 4 && hdr.frames > 0 && hdr.slot < kMaxGamepads) {
+                    if (hdr.codec == AudioCodec::IMA_ADPCM) {
+                        auto pcm = haptic_adpcm[hdr.slot].decode(hdata, hlen, hdr.frames);
+                        if (pcm.size() >= static_cast<size_t>(hdr.frames) * 4u) {
+                            gamepad_client.push_haptic_audio_4ch(hdr.slot, pcm.data(), hdr.frames);
+                        }
+                    } else if (hdr.codec == AudioCodec::PCM16 &&
+                               hlen >= static_cast<size_t>(hdr.frames) * 4u * sizeof(int16_t)) {
+                        gamepad_client.push_haptic_audio_4ch(
+                            hdr.slot, reinterpret_cast<const int16_t*>(hdata), hdr.frames);
                     }
                 }
             }
@@ -370,6 +494,13 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     }
                     break;
                 }
+                case TcpMsgType::GAMEPAD_FEEDBACK: {
+                    GamepadFeedback fb;
+                    if (parse_gamepad_feedback(r, fb)) {
+                        gamepad_client.handle_feedback(fb);
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -423,7 +554,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
 
     // Native SDL3 Window + Hardware Renderer
     SDL_SetAppMetadata("RaguDesk", "1.2", "com.ragudesk.app");
-    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
+    if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         running = false;
         tcp_ch.close();
@@ -451,6 +582,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         return 1;
     }
     SDL_SetRenderVSync(ren, 0); // Lowest possible display latency
+    gamepad_client.start();
 
     SDL_Texture* tex = nullptr;
     uint32_t tex_w = 0, tex_h = 0;
@@ -600,10 +732,23 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     }
                     break;
                 }
+                case SDL_EVENT_GAMEPAD_ADDED:
+                case SDL_EVENT_GAMEPAD_REMOVED:
+                case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+                case SDL_EVENT_GAMEPAD_BUTTON_UP:
+                case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
+                case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
+                case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
+                case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
+                    gamepad_client.handle_sdl_event(ev);
+                    break;
                 default:
                     break;
             }
         }
+
+        gamepad_client.poll_sdl_gamepads();
 
         // Clipboard sync
         {
@@ -764,6 +909,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         }
     }
 
+    gamepad_client.stop();
     tcp_ch.send_msg(TcpMsgType::DISCONNECT);
     running = false;
     tcp_ch.close();

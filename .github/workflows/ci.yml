@@ -15,9 +15,11 @@ jobs:
       - name: Run portability check and core unit tests
         run: |
           make check-core-portable
-          make -j4 build/test_crypto build/test_transport
+          make -j4 build/test_crypto build/test_transport build/test_gamepad build/test_usbip_dualsense
           ./build/test_crypto
           ./build/test_transport
+          ./build/test_gamepad
+          ./build/test_usbip_dualsense
 
   macos-build:
     name: macOS Universal App Build (arm64 + x86_64)
@@ -28,3 +30,26 @@ jobs:
         run: |
           bash scripts/build_macos.sh --universal
           lipo -info "build/RaguDesk.app/Contents/MacOS/RaguDesk"
+
+  windows-build:
+    name: Windows x64 Build & Inno Setup Installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure Inno Setup 6 is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc.exe -ErrorAction SilentlyContinue
+          if (-not $iscc -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y
+          }
+      - name: Build Windows binaries, run CTest & build installer
+        shell: pwsh
+        run: pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-ci
+          path: |
+            dist/RaguDesk-*-Windows-x64-Setup.exe
+            dist/RaguDesk-*-Windows-x64-Setup.exe.sha256

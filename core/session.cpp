@@ -1,10 +1,11 @@
 #include "session.hpp"
 
+#include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <sys/stat.h>
 
 namespace novadesk {
 
@@ -48,11 +49,21 @@ std::string sanitize_filename(const std::string& raw_name) {
 }
 
 std::string default_downloads_dir() {
+    std::error_code ec;
+#ifdef _WIN32
+    const char* userprofile = std::getenv("USERPROFILE");
+    std::filesystem::path dir;
+    if (userprofile && *userprofile) {
+        dir = std::filesystem::path(userprofile) / "Downloads" / "RaguDesk";
+    } else {
+        dir = std::filesystem::temp_directory_path(ec) / "RaguDesk";
+    }
+#else
     const char* home = std::getenv("HOME");
     std::filesystem::path dir = home ? std::filesystem::path(home) : std::filesystem::path("/tmp");
     dir /= "Downloads";
     dir /= "RaguDesk";
-    std::error_code ec;
+#endif
     std::filesystem::create_directories(dir, ec);
     return dir.string();
 }
@@ -660,8 +671,13 @@ bool list_directory_entries(const std::string& req_path,
     std::error_code ec;
     std::filesystem::path target;
     if (req_path.empty()) {
+#ifdef _WIN32
+        const char* userprofile = std::getenv("USERPROFILE");
+        target = (userprofile && *userprofile) ? std::filesystem::path(userprofile) : std::filesystem::path("C:\\");
+#else
         const char* home = std::getenv("HOME");
         target = home ? std::filesystem::path(home) : std::filesystem::path("/");
+#endif
     } else {
         target = std::filesystem::path(req_path);
     }

@@ -136,6 +136,59 @@ bool HostEngine::send_file_to_client(const std::string& local_path) {
     return true;
 }
 
+void HostEngine::set_gamepad_host(std::unique_ptr<IGamepadHost> gamepad) {
+    if (gamepad_) {
+        gamepad_->set_feedback_callback(nullptr);
+        gamepad_->set_raw_hid_out_callback(nullptr);
+        gamepad_->set_haptic_audio_callback(nullptr);
+        gamepad_->release_all();
+    }
+    gamepad_ = std::move(gamepad);
+    if (!gamepad_) return;
+
+    gamepad_->set_feedback_callback([this](const GamepadFeedback& fb) {
+        if (!session_active_.load()) return;
+        ByteWriter w(64);
+        serialize_gamepad_feedback(fb, w);
+        tcp_ch_.send_msg(TcpMsgType::GAMEPAD_FEEDBACK, w.data());
+    });
+
+    gamepad_->set_raw_hid_out_callback([this](uint8_t slot, const uint8_t* report, size_t len) {
+        if (!session_active_.load() || !report || len == 0) return;
+        uint32_t seq = gamepad_hid_out_seq_.fetch_add(1, std::memory_order_relaxed);
+        ByteWriter w(16 + len);
+        serialize_gamepad_hid_out(slot, seq, report, len, w);
+        send_udp_payload(w.data());
+    });
+
+    gamepad_->set_haptic_audio_callback([this](uint8_t slot, const int16_t* pcm_4ch, size_t frames) {
+        if (!session_active_.load() || !pcm_4ch || frames == 0) return;
+        constexpr size_t kMaxChunkFrames = 480;
+        size_t offset = 0;
+        while (offset < frames) {
+            size_t chunk = std::min(kMaxChunkFrames, frames - offset);
+            std::vector<uint8_t> encoded;
+            {
+                std::lock_guard<std::mutex> lk(haptic_enc_mu_);
+                size_t sidx = (slot < kMaxGamepads) ? slot : 0;
+                encoded = haptic_adpcm_[sidx].encode(pcm_4ch + offset * 4, chunk);
+            }
+            HapticAudioHeader hdr{};
+            hdr.slot = slot;
+            hdr.seq = haptic_audio_seq_.fetch_add(1, std::memory_order_relaxed);
+            hdr.codec = AudioCodec::IMA_ADPCM;
+            hdr.channels = 4;
+            hdr.frames = static_cast<uint16_t>(chunk);
+            hdr.timestamp_us = steady_now_us();
+
+            ByteWriter w(24 + encoded.size());
+            serialize_haptic_audio_packet(hdr, encoded.data(), encoded.size(), w);
+            send_udp_payload(w.data());
+            offset += chunk;
+        }
+    });
+}
+
 bool HostEngine::start(const HostOptions& opts) {
     stop();
     opts_ = opts;
@@ -223,7 +276,16 @@ void HostEngine::stop_active_session() {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     cancel_transfers_ = false;
+    usbip_tunnel_.stop_all();
+    usbip_tunnel_.attach_channel(nullptr);
     if (input_) input_->release_all();
+    if (gamepad_) gamepad_->release_all();
+    {
+        std::lock_guard<std::mutex> lk(haptic_enc_mu_);
+        for (uint8_t i = 0; i < kMaxGamepads; ++i) {
+            haptic_adpcm_[i].reset();
+        }
+    }
     privacy_override_solo_ = false;
     if (capture_) {
         capture_->set_privacy_mode(false);
@@ -279,6 +341,15 @@ void HostEngine::run_session(TcpSocket client_sock) {
 
     std::string peer_ip = client_sock.peer_ip();
     tcp_ch_.attach(std::move(client_sock), tcp_cipher, opts_.encrypt);
+    usbip_tunnel_.attach_channel(&tcp_ch_);
+    {
+        std::lock_guard<std::mutex> lk(haptic_enc_mu_);
+        for (uint8_t i = 0; i < kMaxGamepads; ++i) {
+            haptic_adpcm_[i].reset();
+        }
+    }
+    gamepad_hid_out_seq_.store(1, std::memory_order_relaxed);
+    haptic_audio_seq_.store(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lk(stats_mu_);
         stats_.client_connected = true;
@@ -774,6 +845,18 @@ void HostEngine::udp_rx_loop() {
                     }
                     break;
                 }
+                case UdpMsgType::UDP_GAMEPAD_STATE: {
+                    GamepadState gs;
+                    if (parse_gamepad_state(r, gs) && gamepad_) {
+                        if ((gs.flags & GP_STATE_HAS_RAW_HID) != 0 && !gs.raw_hid_report.empty()) {
+                            gamepad_->on_gamepad_raw_hid_in(gs.slot, gs.raw_hid_report.data(),
+                                                            gs.raw_hid_report.size());
+                        } else {
+                            gamepad_->on_gamepad_state(gs);
+                        }
+                    }
+                    break;
+                }
                 default:
                     break;
             }
@@ -822,6 +905,35 @@ void HostEngine::tcp_rx_loop() {
                 float dx = r.read_f32();
                 float dy = r.read_f32();
                 if (r.ok() && input_) input_->inject_mouse_wheel(dx, dy);
+                break;
+            }
+            case TcpMsgType::GAMEPAD_CONNECT: {
+                GamepadInfo info;
+                if (parse_gamepad_info(r, info)) {
+                    log("Gamepad connected (slot=" + std::to_string(info.slot) +
+                        ", name=" + info.name + ")");
+                    if (gamepad_) gamepad_->on_gamepad_connect(info);
+                }
+                break;
+            }
+            case TcpMsgType::GAMEPAD_DISCONNECT: {
+                uint8_t slot = r.read_u8();
+                if (r.ok()) {
+                    log("Gamepad disconnected (slot=" + std::to_string(slot) + ")");
+                    if (gamepad_) gamepad_->on_gamepad_disconnect(slot);
+                }
+                break;
+            }
+            case TcpMsgType::USBIP_TUNNEL_OPEN: {
+                usbip_tunnel_.on_tunnel_open(payload.data(), payload.size());
+                break;
+            }
+            case TcpMsgType::USBIP_TUNNEL_DATA: {
+                usbip_tunnel_.on_tunnel_data(payload.data(), payload.size());
+                break;
+            }
+            case TcpMsgType::USBIP_TUNNEL_CLOSE: {
+                usbip_tunnel_.on_tunnel_close(payload.data(), payload.size());
                 break;
             }
             case TcpMsgType::STREAM_CONFIG: {

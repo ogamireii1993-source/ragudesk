@@ -15,10 +15,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <signal.h>
+#include <string>
 #include <vector>
 
 namespace {
@@ -56,6 +59,10 @@ NSColor* kTextMuted()    { return ndColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255
 NSColor* kTextMono()     { return ndColor(0x8A / 255.0, 0x96 / 255.0, 0xA8 / 255.0); }
 NSColor* kTextFooter()   { return ndColor(0x64 / 255.0, 0x74 / 255.0, 0x8B / 255.0); }
 NSColor* kTrough()       { return ndColor(0x1F / 255.0, 0x29 / 255.0, 0x37 / 255.0); }
+NSColor* kCyan()         { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0); }
+NSColor* kCyanText()     { return ndColor(0x67 / 255.0, 0xE8 / 255.0, 0xF9 / 255.0); }
+NSColor* kCyanBg()       { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0, 0.14); }
+NSColor* kCyanBdr()      { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0, 0.34); }
 
 NSString* safeNSString(const std::string& s) {
     if (s.empty()) return @"";
@@ -136,27 +143,35 @@ struct NDTransferRecord {
 @end
 
 @interface NDPaddedTextFieldCell : NSTextFieldCell
+@property(nonatomic, assign) CGFloat leftPad;
+@property(nonatomic, assign) CGFloat rightPad;
 @end
 
 @implementation NDPaddedTextFieldCell
-- (NSRect)drawingRectForBounds:(NSRect)rect {
-    NSRect inset = NSInsetRect(rect, 9.0, 2.0);
-    return [super drawingRectForBounds:inset];
+
+- (NSRect)adjustedFrameForRect:(NSRect)rect {
+    CGFloat lp = (_leftPad > 0.0) ? _leftPad : 9.0;
+    CGFloat rp = (_rightPad > 0.0) ? _rightPad : 9.0;
+    CGFloat w = std::max<CGFloat>(0.0, rect.size.width - lp - rp);
+    NSFont* f = self.font ?: [NSFont systemFontOfSize:12];
+    CGFloat lineH = std::ceil(f.ascender - f.descender + f.leading);
+    CGFloat dy = std::max<CGFloat>(0.0, std::floor((rect.size.height - lineH) * 0.5));
+    CGFloat h = std::max<CGFloat>(lineH, rect.size.height - dy);
+    return NSMakeRect(rect.origin.x + lp, rect.origin.y + dy, w, h);
 }
 
-- (NSRect)titleRectForBounds:(NSRect)rect {
-    NSRect inset = NSInsetRect(rect, 9.0, 2.0);
-    return [super titleRectForBounds:inset];
+- (void)drawInteriorWithFrame:(NSRect)cellFrame inView:(NSView*)controlView {
+    [super drawInteriorWithFrame:[self adjustedFrameForRect:cellFrame] inView:controlView];
 }
 
 - (void)editWithFrame:(NSRect)rect inView:(NSView*)controlView editor:(NSText*)textObj
              delegate:(id)delegate event:(NSEvent*)event {
-    [super editWithFrame:NSInsetRect(rect, 9.0, 2.0) inView:controlView editor:textObj delegate:delegate event:event];
+    [super editWithFrame:[self adjustedFrameForRect:rect] inView:controlView editor:textObj delegate:delegate event:event];
 }
 
 - (void)selectWithFrame:(NSRect)rect inView:(NSView*)controlView editor:(NSText*)textObj
                delegate:(id)delegate start:(NSInteger)selStart length:(NSInteger)selLength {
-    [super selectWithFrame:NSInsetRect(rect, 9.0, 2.0) inView:controlView editor:textObj delegate:delegate
+    [super selectWithFrame:[self adjustedFrameForRect:rect] inView:controlView editor:textObj delegate:delegate
                      start:selStart length:selLength];
 }
 @end
@@ -165,10 +180,14 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NDButtonStylePrimaryCoral = 0,
     NDButtonStyleSecondaryDark = 1,
     NDButtonStyleDangerSubtle = 2,
+    NDButtonStyleFilterIdle = 3,
+    NDButtonStyleFilterActive = 4,
+    NDButtonStyleWarmSubtle = 5,
 };
 
 @interface NDPillButton : NSButton
 @property(nonatomic, assign) NDButtonStyle pillStyle;
+- (void)setSymbol:(NSString*)sym;
 + (instancetype)buttonWithTitle:(NSString*)title
                          symbol:(NSString*)sym
                           style:(NDButtonStyle)style
@@ -192,12 +211,14 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NDPillButton* b = [[NDPillButton alloc] initWithFrame:NSZeroRect];
     b.pillStyle = style;
     b.bordered = NO;
-    b.bezelStyle = NSBezelStyleRegularSquare;
     b.target = target;
     b.action = action;
     b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     b.wantsLayer = YES;
-    b.layer.cornerRadius = (style == NDButtonStyleDangerSubtle) ? 10.0 : 8.0;
+    b.layer.masksToBounds = YES;
+    b.layer.cornerRadius = (style == NDButtonStyleDangerSubtle)
+        ? 10.0
+        : ((style == NDButtonStyleFilterIdle || style == NDButtonStyleFilterActive) ? 6.5 : 8.0);
 
     b->_labelView = [NSTextField labelWithString:(title ?: @"")];
     b->_labelView.font = b.font;
@@ -226,15 +247,26 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     contentStack.translatesAutoresizingMaskIntoConstraints = NO;
     [b addSubview:contentStack];
 
+    CGFloat hPad = (style == NDButtonStyleFilterIdle || style == NDButtonStyleFilterActive) ? 9.0 : 8.0;
     [NSLayoutConstraint activateConstraints:@[
         [contentStack.centerXAnchor constraintEqualToAnchor:b.centerXAnchor],
         [contentStack.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-        [contentStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:b.leadingAnchor constant:8],
-        [contentStack.trailingAnchor constraintLessThanOrEqualToAnchor:b.trailingAnchor constant:-8]
+        [contentStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:b.leadingAnchor constant:hPad],
+        [contentStack.trailingAnchor constraintLessThanOrEqualToAnchor:b.trailingAnchor constant:-hPad]
     ]];
 
     [b refreshVisuals];
     return b;
+}
+
+- (void)setSymbol:(NSString*)sym {
+    if (!_iconView) return;
+    if (@available(macOS 11.0, *)) {
+        _iconView.image = sym.length > 0
+            ? [NSImage imageWithSystemSymbolName:sym accessibilityDescription:self.title]
+            : nil;
+    }
+    [self refreshVisuals];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -265,7 +297,11 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 - (void)setPillStyle:(NDButtonStyle)pillStyle {
     _pillStyle = pillStyle;
     self.wantsLayer = YES;
-    self.layer.cornerRadius = (pillStyle == NDButtonStyleDangerSubtle) ? 10.0 : 8.0;
+    self.layer.masksToBounds = YES;
+    self.layer.cornerRadius = (pillStyle == NDButtonStyleDangerSubtle)
+        ? 10.0
+        : ((pillStyle == NDButtonStyleFilterIdle || pillStyle == NDButtonStyleFilterActive) ? 6.5 : 8.0);
+    if (_grad) _grad.cornerRadius = self.layer.cornerRadius;
     [self refreshVisuals];
 }
 
@@ -299,7 +335,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 - (void)refreshVisuals {
     self.wantsLayer = YES;
-    self.alphaValue = self.enabled ? 1.0 : 0.45;
+    self.alphaValue = self.enabled ? 1.0 : ((_pillStyle == NDButtonStyleSecondaryDark) ? 0.58 : 0.48);
     if (_pillStyle == NDButtonStylePrimaryCoral) {
         if (!_grad) {
             _grad = [CAGradientLayer layer];
@@ -335,6 +371,45 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         if (@available(macOS 10.14, *)) {
             _iconView.contentTintColor = fg;
         }
+    } else if (_pillStyle == NDButtonStyleWarmSubtle) {
+        if (_grad) {
+            [_grad removeFromSuperlayer];
+            _grad = nil;
+        }
+        BOOL hot = (_hovered && self.enabled);
+        self.layer.backgroundColor = ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, hot ? 0.24 : 0.14).CGColor;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, hot ? 0.56 : 0.34).CGColor;
+        NSColor* fg = hot ? [NSColor whiteColor] : ndColor(0xFC / 255.0, 0xC5 / 255.0, 0xB8 / 255.0);
+        _labelView.textColor = fg;
+        if (@available(macOS 10.14, *)) {
+            _iconView.contentTintColor = fg;
+        }
+    } else if (_pillStyle == NDButtonStyleFilterActive) {
+        if (_grad) {
+            [_grad removeFromSuperlayer];
+            _grad = nil;
+        }
+        self.layer.backgroundColor = ndColor(0x28 / 255.0, 0x33 / 255.0, 0x47 / 255.0).CGColor;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = kBorderHair(0.16).CGColor;
+        _labelView.textColor = [NSColor whiteColor];
+        if (@available(macOS 10.14, *)) {
+            _iconView.contentTintColor = [NSColor whiteColor];
+        }
+    } else if (_pillStyle == NDButtonStyleFilterIdle) {
+        if (_grad) {
+            [_grad removeFromSuperlayer];
+            _grad = nil;
+        }
+        BOOL hot = (_hovered && self.enabled);
+        self.layer.backgroundColor = hot ? ndColor(1.0, 1.0, 1.0, 0.06).CGColor : [NSColor clearColor].CGColor;
+        self.layer.borderWidth = 0.0;
+        NSColor* fg = hot ? kTextPrimary() : kTextSec();
+        _labelView.textColor = fg;
+        if (@available(macOS 10.14, *)) {
+            _iconView.contentTintColor = fg;
+        }
     } else {
         if (_grad) {
             [_grad removeFromSuperlayer];
@@ -356,6 +431,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @interface NDNavButton : NSButton
 @property(nonatomic, assign) BOOL navActive;
 @property(nonatomic, assign) BOOL drawerOpen;
+@property(nonatomic, assign) NSInteger badgeCount;
 + (instancetype)navWithTitle:(NSString*)title
                       symbol:(NSString*)sym
                          tag:(NSInteger)tag
@@ -369,6 +445,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     BOOL _hovered;
     NSImageView* _iconView;
     NSTextField* _labelView;
+    NSView* _badgePill;
+    NSTextField* _badgeView;
 }
 
 + (instancetype)navWithTitle:(NSString*)title
@@ -399,7 +477,26 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     b->_labelView.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     b->_labelView.lineBreakMode = NSLineBreakByTruncatingTail;
     b->_labelView.translatesAutoresizingMaskIntoConstraints = NO;
+    [b->_labelView setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
     [b addSubview:b->_labelView];
+
+    b->_badgePill = [[NSView alloc] init];
+    b->_badgePill.wantsLayer = YES;
+    b->_badgePill.layer.cornerRadius = 9.0;
+    b->_badgePill.layer.backgroundColor = kBgSecondary().CGColor;
+    b->_badgePill.layer.borderWidth = 1.0;
+    b->_badgePill.layer.borderColor = kBorderHair(0.12).CGColor;
+    b->_badgePill.hidden = YES;
+    b->_badgePill.translatesAutoresizingMaskIntoConstraints = NO;
+    [b addSubview:b->_badgePill];
+
+    b->_badgeView = [NSTextField labelWithString:@""];
+    b->_badgeView.font = [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightBold];
+    b->_badgeView.alignment = NSTextAlignmentCenter;
+    b->_badgeView.textColor = kTextBtnSec();
+    b->_badgeView.translatesAutoresizingMaskIntoConstraints = NO;
+    [b->_badgePill addSubview:b->_badgeView];
 
     [NSLayoutConstraint activateConstraints:@[
         [b->_iconView.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:12],
@@ -408,8 +505,18 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [b->_iconView.heightAnchor constraintEqualToConstant:16],
 
         [b->_labelView.leadingAnchor constraintEqualToAnchor:b->_iconView.trailingAnchor constant:10],
-        [b->_labelView.trailingAnchor constraintLessThanOrEqualToAnchor:b.trailingAnchor constant:-10],
-        [b->_labelView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor]
+        [b->_labelView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:-6],
+        [b->_labelView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+
+        [b->_badgePill.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-10],
+        [b->_badgePill.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+        [b->_badgePill.widthAnchor constraintGreaterThanOrEqualToConstant:20],
+        [b->_badgePill.heightAnchor constraintEqualToConstant:18],
+
+        [b->_badgeView.centerXAnchor constraintEqualToAnchor:b->_badgePill.centerXAnchor],
+        [b->_badgeView.centerYAnchor constraintEqualToAnchor:b->_badgePill.centerYAnchor],
+        [b->_badgeView.leadingAnchor constraintGreaterThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:6],
+        [b->_badgeView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.trailingAnchor constant:-6]
     ]];
 
     [b refreshVisuals];
@@ -418,6 +525,21 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    return NSPointInRect(local, self.bounds) ? self : nil;
+}
+
+- (void)setBadgeCount:(NSInteger)badgeCount {
+    _badgeCount = badgeCount;
+    if (badgeCount > 0) {
+        _badgeView.stringValue = [NSString stringWithFormat:@"%ld", (long)badgeCount];
+        _badgePill.hidden = NO;
+    } else {
+        _badgePill.hidden = YES;
+    }
 }
 
 - (void)setNavActive:(BOOL)navActive {
@@ -463,22 +585,26 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     if (_navActive) {
         if (!_grad) {
             _grad = [CAGradientLayer layer];
-            _grad.startPoint = CGPointMake(0.0, 0.5);
-            _grad.endPoint = CGPointMake(1.0, 0.5);
+            _grad.startPoint = CGPointMake(0.5, 1.0);
+            _grad.endPoint = CGPointMake(0.5, 0.0);
             _grad.cornerRadius = 10.0;
             [self.layer insertSublayer:_grad atIndex:0];
         }
-        _grad.colors = @[(id)kCoralStart().CGColor, (id)kCoralEnd().CGColor];
+        _grad.colors = @[
+            (id)ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, 0.10).CGColor,
+            (id)ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.20).CGColor
+        ];
         _grad.frame = self.bounds;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
-        self.layer.borderWidth = 0.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.45).CGColor;
         self.layer.shadowColor = kCoralStart().CGColor;
-        self.layer.shadowOpacity = 0.28f;
-        self.layer.shadowRadius = 8.0;
+        self.layer.shadowOpacity = 0.22f;
+        self.layer.shadowRadius = 10.0;
         self.layer.shadowOffset = CGSizeMake(0.0, -2.0);
         _labelView.textColor = [NSColor whiteColor];
         if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = [NSColor whiteColor];
+            _iconView.contentTintColor = kCoralEnd();
         }
     } else {
         if (_grad) {
@@ -627,6 +753,11 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     (void)dirtyRect;
 }
 
+- (NSView*)hitTest:(NSPoint)point {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    return NSPointInRect(local, self.bounds) ? self : nil;
+}
+
 - (void)setState:(NSControlStateValue)state {
     [super setState:state];
     [self refreshVisuals];
@@ -667,8 +798,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @end
 
 @implementation NDProgressBarView {
-    NSView* _fill;
-    NSLayoutConstraint* _fillW;
+    CALayer* _fillLayer;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -681,37 +811,31 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         self.translatesAutoresizingMaskIntoConstraints = NO;
         [self.heightAnchor constraintEqualToConstant:5].active = YES;
 
-        _fill = [[NSView alloc] init];
-        _fill.wantsLayer = YES;
-        _fill.layer.backgroundColor = kEmeraldBar().CGColor;
-        _fill.layer.cornerRadius = 2.5;
-        _fill.translatesAutoresizingMaskIntoConstraints = NO;
-        [self addSubview:_fill];
-
-        _fillW = [_fill.widthAnchor constraintEqualToConstant:0];
-        [NSLayoutConstraint activateConstraints:@[
-            [_fill.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [_fill.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [_fill.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            _fillW
-        ]];
+        _fillLayer = [CALayer layer];
+        _fillLayer.backgroundColor = kEmeraldBar().CGColor;
+        _fillLayer.cornerRadius = 2.5;
+        [self.layer addSublayer:_fillLayer];
     }
     return self;
 }
 
 - (void)setFraction:(double)fraction {
     _fraction = std::clamp(fraction, 0.0, 1.0);
-    [self updateWidth];
+    [self updateFillFrame];
 }
 
 - (void)layout {
     [super layout];
-    [self updateWidth];
+    [self updateFillFrame];
 }
 
-- (void)updateWidth {
+- (void)updateFillFrame {
     CGFloat w = self.bounds.size.width;
-    _fillW.constant = (w > 0.0) ? (w * _fraction) : 0.0;
+    CGFloat h = self.bounds.size.height;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _fillLayer.frame = CGRectMake(0.0, 0.0, (w > 0.0) ? (w * _fraction) : 0.0, h);
+    [CATransaction commit];
 }
 
 @end
@@ -723,7 +847,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 @implementation NDDropZoneView {
     CAShapeLayer* _dash;
+    NSImageView* _iconView;
     NSTextField* _label;
+    NSTextField* _subLabel;
     NSTrackingArea* _track;
     BOOL _hovered;
     BOOL _dragActive;
@@ -735,26 +861,50 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         self.wantsLayer = YES;
         self.layer.cornerRadius = 10.0;
         self.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.heightAnchor constraintEqualToConstant:46].active = YES;
+        [self.heightAnchor constraintEqualToConstant:92].active = YES;
 
         _dash = [CAShapeLayer layer];
         _dash.fillColor = [NSColor clearColor].CGColor;
-        _dash.lineWidth = 1.0;
+        _dash.lineWidth = 1.25;
         _dash.lineDashPattern = @[@5, @4];
         [self.layer addSublayer:_dash];
 
-        _label = [NSTextField labelWithString:@"Drag & Drop files to send..."];
+        _iconView = [[NSImageView alloc] init];
+        if (@available(macOS 11.0, *)) {
+            _iconView.image = [NSImage imageWithSystemSymbolName:@"square.and.arrow.up"
+                                        accessibilityDescription:@"Upload files"];
+            _iconView.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:16 weight:NSFontWeightMedium];
+        }
+        _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [_iconView.widthAnchor constraintEqualToConstant:18].active = YES;
+        [_iconView.heightAnchor constraintEqualToConstant:18].active = YES;
+
+        _label = [NSTextField labelWithString:@"Drop files here to send"];
         _label.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
-        _label.textColor = kTextMono();
+        _label.textColor = kTextSec();
         _label.alignment = NSTextAlignmentCenter;
+        _label.lineBreakMode = NSLineBreakByTruncatingTail;
         _label.translatesAutoresizingMaskIntoConstraints = NO;
-        [self addSubview:_label];
+
+        _subLabel = [NSTextField labelWithString:@"E2EE · SHA-256 verified"];
+        _subLabel.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
+        _subLabel.textColor = kTextMuted();
+        _subLabel.alignment = NSTextAlignmentCenter;
+        _subLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+        _subLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+        NSStackView* content = [NSStackView stackViewWithViews:@[_iconView, _label, _subLabel]];
+        content.orientation = NSUserInterfaceLayoutOrientationVertical;
+        content.alignment = NSLayoutAttributeCenterX;
+        content.spacing = 4;
+        content.translatesAutoresizingMaskIntoConstraints = NO;
+        [self addSubview:content];
 
         [NSLayoutConstraint activateConstraints:@[
-            [_label.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_label.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-            [_label.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:10],
-            [_label.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-10]
+            [content.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [content.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:12],
+            [content.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-12]
         ]];
 
         [self registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
@@ -786,6 +936,10 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     [self refreshStyle];
 }
 
+- (void)mouseDown:(NSEvent*)event {
+    (void)event;
+}
+
 - (void)mouseUp:(NSEvent*)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     if (NSPointInRect(p, self.bounds) && self.onClicked) {
@@ -796,9 +950,10 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 - (void)layout {
     [super layout];
     _dash.frame = self.bounds;
-    NSRect inset = NSInsetRect(self.bounds, 0.5, 0.5);
-    if (inset.size.width > 2 && inset.size.height > 2) {
-        CGPathRef path = CGPathCreateWithRoundedRect(inset, 10.0, 10.0, nullptr);
+    NSRect inset = NSInsetRect(self.bounds, 0.75, 0.75);
+    if (inset.size.width > 2.0 && inset.size.height > 2.0) {
+        CGFloat r = std::min<CGFloat>(10.0, std::min(inset.size.width, inset.size.height) * 0.5);
+        CGPathRef path = CGPathCreateWithRoundedRect(inset, r, r, nullptr);
         _dash.path = path;
         CGPathRelease(path);
     }
@@ -807,10 +962,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 - (void)refreshStyle {
     BOOL hot = (_hovered || _dragActive);
     self.layer.backgroundColor = hot
-        ? [kCoralEnd() colorWithAlphaComponent:0.10].CGColor
+        ? [kCoralEnd() colorWithAlphaComponent:0.12].CGColor
         : kBgDropZone().CGColor;
-    _dash.strokeColor = hot ? kCoralEnd().CGColor : kBorderHair(0.18).CGColor;
-    _label.textColor = hot ? kTextPrimary() : kTextMono();
+    _dash.strokeColor = hot
+        ? kCoralEnd().CGColor
+        : [kCoralEnd() colorWithAlphaComponent:0.42].CGColor;
+    _label.textColor = hot ? kTextPrimary() : kTextSec();
+    if (@available(macOS 10.14, *)) {
+        _iconView.contentTintColor = hot ? kCoralEnd() : kTextSec();
+    }
 }
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
@@ -847,23 +1007,377 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @end
 
 // ============================================================================
+// RaguDesk 1.3 Sparkline & Desktop Thumbnail Preview Views
+// ============================================================================
+
+@interface NDMiniSparklineView : NSView
+@property(nonatomic, copy) NSArray<NSNumber*>* samples;
+@property(nonatomic, strong) NSColor* strokeColor;
+@end
+
+@implementation NDMiniSparklineView
+
+- (BOOL)isFlipped { return NO; }
+
+- (void)setSamples:(NSArray<NSNumber*>*)samples {
+    _samples = [samples copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setStrokeColor:(NSColor*)strokeColor {
+    _strokeColor = strokeColor;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    if (b.size.width < 4 || b.size.height < 4) return;
+    NSColor* c = _strokeColor ?: ndColor(0x22 / 255.0, 0xC5 / 255.0, 0x5E / 255.0);
+
+    [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.06] setStroke];
+    NSBezierPath* base = [NSBezierPath bezierPath];
+    [base setLineWidth:1.0];
+    [base moveToPoint:NSMakePoint(0, 2.0)];
+    [base lineToPoint:NSMakePoint(b.size.width, 2.0)];
+    [base stroke];
+
+    if (_samples.count == 0) return;
+
+    std::vector<double> pts;
+    pts.reserve(_samples.count + 1);
+    for (NSNumber* n in _samples) {
+        pts.push_back(n.doubleValue);
+    }
+    if (pts.size() == 1) pts.push_back(pts[0]);
+
+    double lo = pts[0], hi = pts[0];
+    for (double v : pts) {
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+    }
+    if (hi - lo < 1.5) {
+        double mid = (lo + hi) * 0.5;
+        lo = mid - 0.75;
+        hi = mid + 0.75;
+    }
+
+    NSBezierPath* line = [NSBezierPath bezierPath];
+    [line setLineWidth:1.5];
+    [line setLineJoinStyle:NSLineJoinStyleRound];
+    [line setLineCapStyle:NSLineCapStyleRound];
+
+    NSBezierPath* fill = [NSBezierPath bezierPath];
+    size_t count = pts.size();
+    CGFloat w = b.size.width - 2.0;
+    CGFloat h = b.size.height - 4.0;
+
+    for (size_t i = 0; i < count; ++i) {
+        double v = pts[i];
+        CGFloat x = 1.0 + w * (static_cast<CGFloat>(i) / static_cast<CGFloat>(count - 1));
+        CGFloat norm = std::clamp<CGFloat>(static_cast<CGFloat>((v - lo) / (hi - lo)), 0.0, 1.0);
+        CGFloat y = 2.0 + h * (0.15 + 0.78 * norm);
+        NSPoint pt = NSMakePoint(x, y);
+        if (i == 0) {
+            [line moveToPoint:pt];
+            [fill moveToPoint:NSMakePoint(x, 1.0)];
+            [fill lineToPoint:pt];
+        } else {
+            [line lineToPoint:pt];
+            [fill lineToPoint:pt];
+        }
+        if (i + 1 == count) {
+            [fill lineToPoint:NSMakePoint(x, 1.0)];
+            [fill closePath];
+        }
+    }
+
+    [[c colorWithAlphaComponent:0.16] setFill];
+    [fill fill];
+    [c setStroke];
+    [line stroke];
+}
+
+@end
+
+@interface NDDevicePreviewView : NSView
+@property(nonatomic, strong) NSImage* thumbnailImage;
+@property(nonatomic, strong) NSImage* fallbackPreviewImage;
+@property(nonatomic, strong) NSImage* osIconImage;
+@property(nonatomic, copy) NSString* osName;
+@property(nonatomic, assign) BOOL online;
+@property(nonatomic, assign) BOOL isRemoteRoute;
+@end
+
+@implementation NDDevicePreviewView
+
+- (instancetype)initWithFrame:(NSRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.wantsLayer = YES;
+        self.layer.cornerRadius = 10.0;
+        self.layer.masksToBounds = YES;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = kBorderHair(0.08).CGColor;
+    }
+    return self;
+}
+
+- (void)setThumbnailImage:(NSImage*)thumbnailImage {
+    _thumbnailImage = thumbnailImage;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setFallbackPreviewImage:(NSImage*)fallbackPreviewImage {
+    _fallbackPreviewImage = fallbackPreviewImage;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setOsIconImage:(NSImage*)osIconImage {
+    _osIconImage = osIconImage;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setOnline:(BOOL)online {
+    _online = online;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setIsRemoteRoute:(BOOL)isRemoteRoute {
+    _isRemoteRoute = isRemoteRoute;
+    [self setNeedsDisplay:YES];
+}
+
+- (void)setOsName:(NSString*)osName {
+    _osName = [osName copy];
+    [self setNeedsDisplay:YES];
+}
+
+- (CGFloat)pillWidthForString:(NSString*)text icon:(NSImage*)icon {
+    NSDictionary* attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightBold]
+    };
+    NSSize sz = [text sizeWithAttributes:attrs];
+    BOOL hasIcon = (icon && icon.size.width > 0 && icon.size.height > 0);
+    CGFloat iconW = hasIcon ? 15.0 : 0.0;
+    CGFloat iconGap = hasIcon ? 5.0 : 0.0;
+    CGFloat padL = hasIcon ? 7.0 : 9.0;
+    CGFloat padR = 9.0;
+    return std::ceil(padL + iconW + iconGap + sz.width + padR);
+}
+
+- (void)drawPillString:(NSString*)text
+                  icon:(NSImage*)icon
+                  atPt:(NSPoint)origin
+                    bg:(NSColor*)bg
+                   bdr:(NSColor*)bdr
+             textColor:(NSColor*)fg {
+    NSDictionary* attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: fg
+    };
+    NSSize sz = [text sizeWithAttributes:attrs];
+    BOOL hasIcon = (icon && icon.size.width > 0 && icon.size.height > 0);
+    CGFloat iconW = hasIcon ? 15.0 : 0.0;
+    CGFloat iconGap = hasIcon ? 5.0 : 0.0;
+    CGFloat padL = hasIcon ? 7.0 : 9.0;
+    CGFloat pillH = 23.0;
+    CGFloat pillW = [self pillWidthForString:text icon:icon];
+    NSRect pill = NSMakeRect(origin.x, origin.y, pillW, pillH);
+
+    NSBezierPath* fillBp = [NSBezierPath bezierPathWithRoundedRect:pill xRadius:7.0 yRadius:7.0];
+    [bg setFill];
+    [fillBp fill];
+
+    NSBezierPath* strokeBp = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(pill, 0.5, 0.5) xRadius:6.5 yRadius:6.5];
+    [bdr setStroke];
+    [strokeBp setLineWidth:1.0];
+    [strokeBp stroke];
+
+    if (hasIcon) {
+        NSSize isz = icon.size;
+        CGFloat scale = std::min(iconW / isz.width, iconW / isz.height);
+        CGFloat dw = isz.width * scale;
+        CGFloat dh = isz.height * scale;
+        NSRect iconRect = NSMakeRect(origin.x + padL + (iconW - dw) * 0.5,
+                                     origin.y + (pillH - dh) * 0.5,
+                                     dw, dh);
+        [icon drawInRect:iconRect
+                fromRect:NSZeroRect
+               operation:NSCompositingOperationSourceOver
+                fraction:1.0
+          respectFlipped:YES
+                   hints:nil];
+    }
+    CGFloat textY = origin.y + std::round((pillH - sz.height) * 0.5);
+    [text drawAtPoint:NSMakePoint(origin.x + padL + iconW + iconGap, textY) withAttributes:attrs];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    if (b.size.width < 10 || b.size.height < 10) return;
+
+    [NSGraphicsContext saveGraphicsState];
+    [NSGraphicsContext currentContext].imageInterpolation = NSImageInterpolationHigh;
+    [[NSBezierPath bezierPathWithRoundedRect:b xRadius:10.0 yRadius:10.0] addClip];
+
+    NSGradient* bg = [[NSGradient alloc]
+        initWithStartingColor:ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0)
+                  endingColor:ndColor(0x16 / 255.0, 0x1E / 255.0, 0x2E / 255.0)];
+    [bg drawInRect:b angle:90.0];
+
+    NSImage* activeImg = (_thumbnailImage && _thumbnailImage.size.width > 0 && _thumbnailImage.size.height > 0)
+        ? _thumbnailImage
+        : ((_fallbackPreviewImage && _fallbackPreviewImage.size.width > 0 && _fallbackPreviewImage.size.height > 0)
+           ? _fallbackPreviewImage
+           : nil);
+
+    if (activeImg) {
+        NSSize imgSz = activeImg.size;
+        CGFloat sx = b.size.width / imgSz.width;
+        CGFloat sy = b.size.height / imgSz.height;
+        CGFloat scale = std::max(sx, sy);
+        CGFloat dw = imgSz.width * scale;
+        CGFloat dh = imgSz.height * scale;
+        NSRect dst = NSMakeRect((b.size.width - dw) * 0.5, (b.size.height - dh) * 0.5, dw, dh);
+        CGFloat alpha = (activeImg == _thumbnailImage && !_online) ? 0.42 : 0.98;
+        [activeImg drawInRect:dst
+                     fromRect:NSZeroRect
+                    operation:NSCompositingOperationSourceOver
+                     fraction:alpha
+               respectFlipped:YES
+                        hints:nil];
+
+        NSGradient* topFade = [[NSGradient alloc]
+            initWithStartingColor:ndColor(0.03, 0.05, 0.08, 0.0)
+                      endingColor:ndColor(0.03, 0.05, 0.08, 0.56)];
+        [topFade drawInRect:NSMakeRect(0, b.size.height - 42, b.size.width, 42) angle:90.0];
+    } else if (_online) {
+        // Minimal abstract desktop wireframe placeholder if asset unavailable
+        NSRect win = NSMakeRect(b.size.width * 0.16, b.size.height * 0.18, b.size.width * 0.68, b.size.height * 0.58);
+        NSBezierPath* wp = [NSBezierPath bezierPathWithRoundedRect:win xRadius:6 yRadius:6];
+        [ndColor(0x18 / 255.0, 0x22 / 255.0, 0x34 / 255.0, 0.85) setFill];
+        [wp fill];
+        [kBorderHair(0.10) setStroke];
+        [wp setLineWidth:1.0];
+        [wp stroke];
+    } else {
+        // Clean crescent fallback if asset unavailable (no opaque smudge artifact)
+        NSRect card = NSMakeRect(b.size.width * 0.24, b.size.height * 0.16, b.size.width * 0.52, b.size.height * 0.60);
+        NSBezierPath* cp = [NSBezierPath bezierPathWithRoundedRect:card xRadius:8 yRadius:8];
+        [ndColor(0x1E / 255.0, 0x25 / 255.0, 0x33 / 255.0, 0.65) setFill];
+        [cp fill];
+        CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+        if (ctx) {
+            CGFloat cx = NSMidX(card);
+            CGFloat cy = NSMidY(card);
+            CGContextBeginTransparencyLayer(ctx, nullptr);
+            NSBezierPath* outer = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 12, cy - 12, 24, 24)];
+            [ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0, 0.55) setFill];
+            [outer fill];
+            CGContextSetBlendMode(ctx, kCGBlendModeClear);
+            NSBezierPath* cut = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 4, cy - 9, 20, 20)];
+            [cut fill];
+            CGContextEndTransparencyLayer(ctx);
+        }
+    }
+
+    // Top-left OS pill (with crisp 15pt OS icon)
+    NSString* osTxt = (_osName.length > 0) ? _osName : @"Desktop";
+    [self drawPillString:osTxt
+                    icon:_osIconImage
+                    atPt:NSMakePoint(8.0, b.size.height - 31.0)
+                      bg:ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0, 0.88)
+                     bdr:kBorderHair(0.16)
+               textColor:kTextPrimary()];
+
+    // Top-right route pill (exact mockup & Linux #24B874 / #28C2EB high-contrast pills + globe icon)
+    NSString* routeTxt = !_online ? @"Offline" : (_isRemoteRoute ? @"Remote P2P" : @"LAN · Direct");
+    NSColor* rBg = !_online ? ndColor(0x1E / 255.0, 0x26 / 255.0, 0x34 / 255.0, 0.90)
+                            : (_isRemoteRoute ? ndColor(0x28 / 255.0, 0xC2 / 255.0, 0xEB / 255.0, 0.96)
+                                              : ndColor(0x24 / 255.0, 0xB8 / 255.0, 0x74 / 255.0, 0.96));
+    NSColor* rBdr = !_online ? kBorderHair(0.14)
+                             : (_isRemoteRoute ? ndColor(0xA5 / 255.0, 0xF3 / 255.0, 0xFC / 255.0, 0.45)
+                                               : ndColor(0x6E / 255.0, 0xE7 / 255.0, 0xB7 / 255.0, 0.45));
+    NSColor* rFg = !_online ? ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0)
+                            : (_isRemoteRoute ? ndColor(0x05 / 255.0, 0x1E / 255.0, 0x2A / 255.0)
+                                              : ndColor(0x05 / 255.0, 0x1F / 255.0, 0x13 / 255.0));
+    NSImage* routeIcon = nil;
+    if (_online && _isRemoteRoute) {
+        if (@available(macOS 12.0, *)) {
+            NSImage* sym = [NSImage imageWithSystemSymbolName:@"globe" accessibilityDescription:@"Remote P2P"];
+            if (sym) {
+                NSImageSymbolConfiguration* cfg = [[NSImageSymbolConfiguration
+                    configurationWithPointSize:11.5 weight:NSFontWeightSemibold]
+                    configurationByApplyingConfiguration:
+                        [NSImageSymbolConfiguration configurationWithPaletteColors:@[rFg]]];
+                routeIcon = [sym imageWithSymbolConfiguration:cfg];
+            }
+        }
+    }
+    CGFloat rw = [self pillWidthForString:routeTxt icon:routeIcon];
+    [self drawPillString:routeTxt
+                    icon:routeIcon
+                    atPt:NSMakePoint(b.size.width - rw - 8.0, b.size.height - 31.0)
+                      bg:rBg
+                     bdr:rBdr
+               textColor:rFg];
+
+    [NSGraphicsContext restoreGraphicsState];
+}
+
+@end
+
+// ============================================================================
 // Main Application Delegate
 // ============================================================================
 
-@interface NDAppDelegate : NSObject <NSApplicationDelegate>
+struct NDDisplayDevice {
+    std::string host_id;
+    std::string remote_id;
+    std::string hostname;
+    std::string os_name;
+    std::string ip;
+    std::string mac_address;
+    std::string encoder;
+    std::string route_mode;
+    std::string token;
+    uint16_t port = 47989;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool online = false;
+    bool paired = false;
+    double rtt_ms = 0.0;
+    std::vector<double> rtt_history;
+};
+
+@interface NDAppDelegate : NSObject <NSApplicationDelegate, NSTextFieldDelegate>
 @end
 
 @implementation NDAppDelegate {
     NSWindow* _mainWindow;
     NSView* _pageDevices;
     NSView* _pageHost;
+    NSView* _pageRelay;
     NSView* _pageSettings;
 
     NDNavButton* _navDevices;
     NDNavButton* _navHost;
+    NDNavButton* _navRelay;
     NDNavButton* _navTransfers;
     NDNavButton* _navSettings;
     NDPillButton* _sidebarQuitBtn;
+
+    // Sidebar Local Node & Bottom Telemetry Bar
+    NSView* _localNodeDot;
+    NSTextField* _localNodeTitle;
+    NSTextField* _localNodeSub;
+    NSTextField* _bottomBarLabel;
+    NSTimer* _uiTickTimer;
+    std::string _localHostId;
+    std::string _remoteIdStr;
+    uint16_t _activeHostPort;
 
     // Right Drawer (File Transfers)
     NSView* _fileDrawer;
@@ -872,10 +1386,20 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSStackView* _transfersStack;
     NSTextField* _drawerHintLabel;
     NDDropZoneView* _dropZone;
+    NSTextField* _drawerRemoteIdLabel;
+    NDPillButton* _drawerCopyIdBtn;
     std::mutex _transfersMu;
     std::vector<NDTransferRecord> _transfers;
 
-    // Devices page
+    // Devices page (v1.3 2-column grid + filters + collapsible Quick Connect)
+    NSInteger _deviceFilter;
+    NSMutableArray<NDPillButton*>* _filterBtns;
+    NSTextField* _searchField;
+    NDPillButton* _quickConnectToggleBtn;
+    BOOL _quickConnectVisible;
+    NSBox* _quickConnectBox;
+    NSLayoutConstraint* _scrollTopToHeaderConstraint;
+    NSLayoutConstraint* _scrollTopToQcConstraint;
     NSTextField* _ipField;
     NSTextField* _portField;
     NSTextField* _pinField;
@@ -883,8 +1407,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NDPillButton* _filesBtn;
     NSProgressIndicator* _spinner;
     NSTextField* _statusLabel;
-    NSStackView* _savedDevicesStack;
     NSStackView* _deviceCardsStack;
+    std::vector<NDDisplayDevice> _displayDevices;
+    NSString* _lastCardsSig;
+    NSMutableDictionary<NSString*, NDMiniSparklineView*>* _sparkMap;
+    NSMutableDictionary<NSString*, NSTextField*>* _rttMap;
+
+    // Remote Relay page (Phase 2 preview)
+    NSTextField* _relayServerField;
+    NSTextField* _relayStatusLabel;
 
     // Host page
     NSBox* _hostStatusPill;
@@ -936,21 +1467,31 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
 
     _drawerVisible = YES;
+    _deviceFilter = 0;
+    _quickConnectVisible = NO;
+    _localHostId = novadesk::load_or_create_host_id();
+    _remoteIdStr = novadesk::format_remote_id(_localHostId);
+    _activeHostPort = novadesk::kControlPort;
     _pinKeycaps = [NSMutableArray arrayWithCapacity:6];
+    _filterBtns = [NSMutableArray arrayWithCapacity:4];
+    _sparkMap = [NSMutableDictionary dictionary];
+    _rttMap = [NSMutableDictionary dictionary];
 
     [self setupMenus];
     [self buildMainWindow];
     [self loadSavedPrefs];
     [self seedRecentDownloads];
     [self refreshHostPermissionsUI];
+    [self refreshTelemetryStrip];
 
-    // Optional --tab CLI flag (devices | host | settings)
+    // Optional --tab CLI flag (devices | host | relay | settings)
     NSArray<NSString*>* args = NSProcessInfo.processInfo.arguments;
     for (NSUInteger i = 0; i + 1 < args.count; ++i) {
         if ([args[i] isEqualToString:@"--tab"]) {
             NSString* val = args[i + 1].lowercaseString;
             if ([val isEqualToString:@"host"]) [self selectPage:1];
-            else if ([val isEqualToString:@"settings"]) [self selectPage:2];
+            else if ([val isEqualToString:@"relay"]) [self selectPage:2];
+            else if ([val isEqualToString:@"settings"]) [self selectPage:3];
             else if ([val isEqualToString:@"devices"]) [self selectPage:0];
             break;
         }
@@ -965,9 +1506,16 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
             s->_hosts = list;
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            [s rebuildDeviceCards];
+            [s rebuildDeviceCardsForce:NO];
+            [s refreshTelemetryStrip];
         });
     });
+
+    _uiTickTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
+                                                    target:self
+                                                  selector:@selector(refreshTelemetryStrip)
+                                                  userInfo:nil
+                                                   repeats:YES];
 
     if (@available(macOS 14.0, *)) {
         [NSApp activate];
@@ -983,6 +1531,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 - (void)applicationWillTerminate:(NSNotification*)notification {
     (void)notification;
+    [_uiTickTimer invalidate];
+    _uiTickTimer = nil;
     [_hostStatusTimer invalidate];
     _hostStatusTimer = nil;
     if (_activeStream) {
@@ -1057,9 +1607,13 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 - (NSTextField*)makeDarkTextFieldWithPlaceholder:(NSString*)placeholder font:(NSFont*)font {
     NSTextField* tf = [[NSTextField alloc] init];
-    tf.cell = [[NDPaddedTextFieldCell alloc] initTextCell:@""];
+    NDPaddedTextFieldCell* cell = [[NDPaddedTextFieldCell alloc] initTextCell:@""];
+    cell.scrollable = YES;
+    cell.usesSingleLineMode = YES;
+    tf.cell = cell;
     tf.editable = YES;
     tf.selectable = YES;
+    tf.usesSingleLineMode = YES;
     tf.bordered = NO;
     tf.drawsBackground = NO;
     tf.focusRingType = NSFocusRingTypeNone;
@@ -1112,7 +1666,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 // Main 3-Pane Window (Left Sidebar + Center Workspace + Right File Transfers)
 // ============================================================================
 - (void)buildMainWindow {
-    NSRect frame = NSMakeRect(120, 120, 1160, 680);
+    NSRect frame = NSMakeRect(120, 120, 1240, 720);
     _mainWindow = [[NSWindow alloc]
         initWithContentRect:frame
                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -1124,11 +1678,11 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _mainWindow.titlebarAppearsTransparent = YES;
     _mainWindow.titleVisibility = NSWindowTitleHidden;
     _mainWindow.backgroundColor = kBgTop();
-    _mainWindow.minSize = NSMakeSize(960, 580);
+    _mainWindow.minSize = NSMakeSize(1120, 640);
 
     NSView* root = _mainWindow.contentView;
 
-    // 1. Left Sidebar (214pt, #111722 + 1px right hairline)
+    // 1. Left Sidebar (220pt, #111722 + 1px right hairline)
     NSView* sidebar = [[NSView alloc] init];
     sidebar.wantsLayer = YES;
     sidebar.layer.backgroundColor = kBgSidebar().CGColor;
@@ -1141,58 +1695,122 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     sideBorder.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebar addSubview:sideBorder];
 
+    NSView* badgeGlow = [[NSView alloc] init];
+    badgeGlow.wantsLayer = YES;
+    badgeGlow.layer.shadowColor = kCoralStart().CGColor;
+    badgeGlow.layer.shadowOpacity = 0.45f;
+    badgeGlow.layer.shadowRadius = 12.0;
+    badgeGlow.layer.shadowOffset = CGSizeZero;
+    badgeGlow.translatesAutoresizingMaskIntoConstraints = NO;
+    [sidebar addSubview:badgeGlow];
+
+    NSView* badgeContainer = [[NSView alloc] init];
+    badgeContainer.wantsLayer = YES;
+    badgeContainer.layer.cornerRadius = 10.0;
+    badgeContainer.layer.masksToBounds = YES;
+    badgeContainer.layer.borderWidth = 1.0;
+    badgeContainer.layer.borderColor = ndColor(1.0, 1.0, 1.0, 0.22).CGColor;
+    badgeContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [badgeGlow addSubview:badgeContainer];
+
+    // Glowing coral RD squircle matching mockup & Linux sidebar (AppIcon.icns handles Dock/Finder)
     NDGradientView* badge = [[NDGradientView alloc] initWithTopColor:kCoralStart()
                                                          bottomColor:kCoralEnd()
                                                           startPoint:CGPointMake(0.0, 1.0)
                                                             endPoint:CGPointMake(1.0, 0.0)];
-    badge.layer.cornerRadius = 8.0;
-    badge.layer.masksToBounds = YES;
     badge.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:badge];
+    [badgeContainer addSubview:badge];
 
     NSTextField* badgeLbl = [NSTextField labelWithString:@"RD"];
-    badgeLbl.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightHeavy];
+    badgeLbl.font = [NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightHeavy];
     badgeLbl.textColor = [NSColor whiteColor];
     badgeLbl.alignment = NSTextAlignmentCenter;
     badgeLbl.translatesAutoresizingMaskIntoConstraints = NO;
     [badge addSubview:badgeLbl];
+    [NSLayoutConstraint activateConstraints:@[
+        [badge.topAnchor constraintEqualToAnchor:badgeContainer.topAnchor],
+        [badge.bottomAnchor constraintEqualToAnchor:badgeContainer.bottomAnchor],
+        [badge.leadingAnchor constraintEqualToAnchor:badgeContainer.leadingAnchor],
+        [badge.trailingAnchor constraintEqualToAnchor:badgeContainer.trailingAnchor],
+        [badgeLbl.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor],
+        [badgeLbl.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor]
+    ]];
 
-    NSTextField* brand = [NSTextField labelWithString:@"ragudesk"];
-    brand.font = [NSFont systemFontOfSize:16 weight:NSFontWeightBold];
+    NSTextField* brand = [NSTextField labelWithString:@"RaguDesk"];
+    brand.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
     brand.textColor = kTextPrimary();
     brand.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebar addSubview:brand];
 
-    NSBox* verPill = [self makeCardBoxWithBg:kBgPillVer() radius:6.0 borderColor:kBorderHair(0.10)];
+    NSBox* verPill = [self makeCardBoxWithBg:kBgPillVer() radius:5.5 borderColor:kBorderHair(0.10)];
     [sidebar addSubview:verPill];
 
-    NSTextField* verPillTxt = [NSTextField labelWithString:@"1.2"];
+    NSTextField* verPillTxt = [NSTextField labelWithString:@"1.3"];
     verPillTxt.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightSemibold];
     verPillTxt.textColor = kTextSec();
     verPillTxt.translatesAutoresizingMaskIntoConstraints = NO;
     [verPill.contentView addSubview:verPillTxt];
 
     NSTextField* tag = [NSTextField labelWithString:@"Native Remote Desktop"];
-    tag.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    tag.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     tag.textColor = kTextMuted();
+    tag.lineBreakMode = NSLineBreakByTruncatingTail;
     tag.translatesAutoresizingMaskIntoConstraints = NO;
+    [tag setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
     [sidebar addSubview:tag];
 
     _navDevices = [NDNavButton navWithTitle:@"Devices" symbol:@"desktopcomputer" tag:0 target:self action:@selector(navClicked:)];
-    _navHost = [NDNavButton navWithTitle:@"Host" symbol:@"display" tag:1 target:self action:@selector(navClicked:)];
-    _navTransfers = [NDNavButton navWithTitle:@"File Transfers" symbol:@"folder.fill" tag:99 target:self action:@selector(toggleDrawerClicked:)];
+    _navHost = [NDNavButton navWithTitle:@"Host" symbol:@"terminal" tag:1 target:self action:@selector(navClicked:)];
+    _navRelay = [NDNavButton navWithTitle:@"Remote Relay" symbol:@"arrow.up.right" tag:2 target:self action:@selector(navClicked:)];
+    _navTransfers = [NDNavButton navWithTitle:@"File Transfers" symbol:@"folder" tag:99 target:self action:@selector(toggleDrawerClicked:)];
     _navTransfers.drawerOpen = _drawerVisible;
-    _navSettings = [NDNavButton navWithTitle:@"Settings" symbol:@"gearshape.fill" tag:2 target:self action:@selector(navClicked:)];
+    _navSettings = [NDNavButton navWithTitle:@"Settings" symbol:@"gearshape" tag:3 target:self action:@selector(navClicked:)];
 
-    NSStackView* navStack = [NSStackView stackViewWithViews:@[_navDevices, _navHost, _navTransfers, _navSettings]];
+    NSStackView* navStack = [NSStackView stackViewWithViews:@[_navDevices, _navHost, _navRelay, _navTransfers, _navSettings]];
     navStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     navStack.alignment = NSLayoutAttributeLeading;
-    navStack.spacing = 6;
+    navStack.spacing = 5;
     navStack.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebar addSubview:navStack];
-    for (NDNavButton* nb in @[_navDevices, _navHost, _navTransfers, _navSettings]) {
+    for (NDNavButton* nb in @[_navDevices, _navHost, _navRelay, _navTransfers, _navSettings]) {
         [nb.widthAnchor constraintEqualToAnchor:navStack.widthAnchor].active = YES;
     }
+
+    // Local Node Status Card
+    NSBox* localCard = [self makeCardBoxWithBg:kBgSurface() radius:10.0 borderColor:kBorderHair(0.08)];
+    [sidebar addSubview:localCard];
+    NSView* lcv = localCard.contentView;
+
+    _localNodeTitle = [NSTextField labelWithString:@"This Mac · Ready"];
+    _localNodeTitle.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+    _localNodeTitle.textColor = kTextBody();
+    _localNodeTitle.lineBreakMode = NSLineBreakByTruncatingTail;
+    _localNodeTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [_localNodeTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                              forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    _localNodeDot = [[NSView alloc] init];
+    _localNodeDot.wantsLayer = YES;
+    _localNodeDot.layer.backgroundColor = kEmerald().CGColor;
+    _localNodeDot.layer.cornerRadius = 4.0;
+    _localNodeDot.layer.shadowColor = kEmerald().CGColor;
+    _localNodeDot.layer.shadowOpacity = 0.65f;
+    _localNodeDot.layer.shadowRadius = 4.0;
+    _localNodeDot.layer.shadowOffset = CGSizeZero;
+    _localNodeDot.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _localNodeSub = [NSTextField labelWithString:@"X25519 · Metal"];
+    _localNodeSub.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
+    _localNodeSub.textColor = kTextMuted();
+    _localNodeSub.lineBreakMode = NSLineBreakByTruncatingTail;
+    _localNodeSub.translatesAutoresizingMaskIntoConstraints = NO;
+    [_localNodeSub setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    [lcv addSubview:_localNodeTitle];
+    [lcv addSubview:_localNodeDot];
+    [lcv addSubview:_localNodeSub];
 
     _sidebarQuitBtn = [NDPillButton buttonWithTitle:@"Quit RaguDesk"
                                              symbol:nil
@@ -1201,18 +1819,6 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                                              action:@selector(sidebarQuitClicked:)];
     _sidebarQuitBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [sidebar addSubview:_sidebarQuitBtn];
-
-    NSMutableAttributedString* footAttr = [[NSMutableAttributedString alloc]
-        initWithString:@"ChaCha20 · VideoToolbox · VAAPI · VKMS"
-            attributes:@{
-                NSFontAttributeName: [NSFont monospacedSystemFontOfSize:8.0 weight:NSFontWeightRegular],
-                NSForegroundColorAttributeName: kTextFooter(),
-                NSKernAttributeName: @(-0.15)
-            }];
-    NSTextField* footer = [NSTextField labelWithAttributedString:footAttr];
-    footer.lineBreakMode = NSLineBreakByTruncatingTail;
-    footer.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:footer];
 
     // 2. Center Workspace (#0E131D -> #0A0E15)
     NDGradientView* center = [[NDGradientView alloc] initWithTopColor:kBgTop()
@@ -1224,8 +1830,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
     _pageDevices = [self buildDevicesPage];
     _pageHost = [self buildHostPage];
+    _pageRelay = [self buildRemoteRelayPage];
     _pageSettings = [self buildSettingsPage];
-    for (NSView* p in @[_pageDevices, _pageHost, _pageSettings]) {
+    for (NSView* p in @[_pageDevices, _pageHost, _pageRelay, _pageSettings]) {
         p.translatesAutoresizingMaskIntoConstraints = NO;
         [center addSubview:p];
         [NSLayoutConstraint activateConstraints:@[
@@ -1236,62 +1843,118 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         ]];
     }
 
-    // 3. Right File Transfers Drawer (288pt, #111722 + 1px left hairline)
+    // 3. Right File Transfers Drawer (292pt, #111722 + 1px left hairline)
     _fileDrawer = [self buildFileTransfersDrawer];
     [root addSubview:_fileDrawer];
-    _drawerWidthConstraint = [_fileDrawer.widthAnchor constraintEqualToConstant:288];
+    _drawerWidthConstraint = [_fileDrawer.widthAnchor constraintEqualToConstant:292];
+
+    // 4. Bottom Telemetry Bar (28pt full-width strip)
+    NSView* bottomBar = [[NSView alloc] init];
+    bottomBar.wantsLayer = YES;
+    bottomBar.layer.backgroundColor = ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0).CGColor;
+    bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:bottomBar];
+
+    NSView* bottomLine = [[NSView alloc] init];
+    bottomLine.wantsLayer = YES;
+    bottomLine.layer.backgroundColor = kBorderHair(0.08).CGColor;
+    bottomLine.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomBar addSubview:bottomLine];
+
+    _bottomBarLabel = [NSTextField labelWithString:@"LAN Direct: 0 hosts · NAT: Direct UDP · ChaCha20-Poly1305 · Port 47989"];
+    _bottomBarLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    _bottomBarLabel.textColor = kTextMuted();
+    _bottomBarLabel.alignment = NSTextAlignmentCenter;
+    _bottomBarLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _bottomBarLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_bottomBarLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                              forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [bottomBar addSubview:_bottomBarLabel];
 
     [NSLayoutConstraint activateConstraints:@[
+        [bottomBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [bottomBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [bottomBar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [bottomBar.heightAnchor constraintEqualToConstant:28],
+
+        [bottomLine.topAnchor constraintEqualToAnchor:bottomBar.topAnchor],
+        [bottomLine.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
+        [bottomLine.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
+        [bottomLine.heightAnchor constraintEqualToConstant:1],
+
+        [_bottomBarLabel.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [_bottomBarLabel.centerXAnchor constraintEqualToAnchor:bottomBar.centerXAnchor],
+        [_bottomBarLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:bottomBar.leadingAnchor constant:16],
+        [_bottomBarLabel.trailingAnchor constraintLessThanOrEqualToAnchor:bottomBar.trailingAnchor constant:-16],
+
         [sidebar.topAnchor constraintEqualToAnchor:root.topAnchor],
-        [sidebar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [sidebar.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-        [sidebar.widthAnchor constraintEqualToConstant:214],
+        [sidebar.widthAnchor constraintEqualToConstant:220],
 
         [sideBorder.topAnchor constraintEqualToAnchor:sidebar.topAnchor],
         [sideBorder.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor],
         [sideBorder.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
         [sideBorder.widthAnchor constraintEqualToConstant:1],
 
-        [badge.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:38],
-        [badge.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:14],
-        [badge.widthAnchor constraintEqualToConstant:30],
-        [badge.heightAnchor constraintEqualToConstant:30],
-        [badgeLbl.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor],
-        [badgeLbl.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor],
+        [badgeGlow.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:36],
+        [badgeGlow.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:14],
+        [badgeGlow.widthAnchor constraintEqualToConstant:38],
+        [badgeGlow.heightAnchor constraintEqualToConstant:38],
 
-        [brand.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor],
-        [brand.leadingAnchor constraintEqualToAnchor:badge.trailingAnchor constant:9],
+        [badgeContainer.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor],
+        [badgeContainer.bottomAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor],
+        [badgeContainer.leadingAnchor constraintEqualToAnchor:badgeGlow.leadingAnchor],
+        [badgeContainer.trailingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor],
+
+        [brand.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor constant:1],
+        [brand.leadingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor constant:10],
 
         [verPill.centerYAnchor constraintEqualToAnchor:brand.centerYAnchor],
-        [verPill.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:8],
-        [verPill.widthAnchor constraintEqualToConstant:30],
-        [verPill.heightAnchor constraintEqualToConstant:20],
+        [verPill.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:6],
+        [verPill.widthAnchor constraintEqualToConstant:28],
+        [verPill.heightAnchor constraintEqualToConstant:18],
         [verPillTxt.centerXAnchor constraintEqualToAnchor:verPill.contentView.centerXAnchor],
         [verPillTxt.centerYAnchor constraintEqualToAnchor:verPill.contentView.centerYAnchor],
 
-        [tag.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:8],
-        [tag.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:14],
+        [tag.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:1],
+        [tag.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
+        [tag.trailingAnchor constraintLessThanOrEqualToAnchor:sidebar.trailingAnchor constant:-12],
 
-        [navStack.topAnchor constraintEqualToAnchor:tag.bottomAnchor constant:18],
+        [navStack.topAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor constant:18],
         [navStack.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
         [navStack.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
 
+        [localCard.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
+        [localCard.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
+        [localCard.bottomAnchor constraintEqualToAnchor:_sidebarQuitBtn.topAnchor constant:-10],
+
+        [_localNodeTitle.topAnchor constraintEqualToAnchor:lcv.topAnchor constant:9],
+        [_localNodeTitle.leadingAnchor constraintEqualToAnchor:lcv.leadingAnchor constant:11],
+        [_localNodeTitle.trailingAnchor constraintLessThanOrEqualToAnchor:_localNodeDot.leadingAnchor constant:-8],
+
+        [_localNodeDot.centerYAnchor constraintEqualToAnchor:_localNodeTitle.centerYAnchor],
+        [_localNodeDot.trailingAnchor constraintEqualToAnchor:lcv.trailingAnchor constant:-11],
+        [_localNodeDot.widthAnchor constraintEqualToConstant:8],
+        [_localNodeDot.heightAnchor constraintEqualToConstant:8],
+
+        [_localNodeSub.topAnchor constraintEqualToAnchor:_localNodeTitle.bottomAnchor constant:3],
+        [_localNodeSub.leadingAnchor constraintEqualToAnchor:lcv.leadingAnchor constant:11],
+        [_localNodeSub.trailingAnchor constraintLessThanOrEqualToAnchor:lcv.trailingAnchor constant:-11],
+        [_localNodeSub.bottomAnchor constraintEqualToAnchor:lcv.bottomAnchor constant:-9],
+
         [_sidebarQuitBtn.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
         [_sidebarQuitBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-        [_sidebarQuitBtn.heightAnchor constraintEqualToConstant:34],
-        [_sidebarQuitBtn.bottomAnchor constraintEqualToAnchor:footer.topAnchor constant:-10],
-
-        [footer.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-14],
-        [footer.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
-        [footer.trailingAnchor constraintLessThanOrEqualToAnchor:sidebar.trailingAnchor constant:-8],
+        [_sidebarQuitBtn.heightAnchor constraintEqualToConstant:32],
+        [_sidebarQuitBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-12],
 
         [center.topAnchor constraintEqualToAnchor:root.topAnchor],
-        [center.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [center.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [center.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
         [center.trailingAnchor constraintEqualToAnchor:_fileDrawer.leadingAnchor],
 
         [_fileDrawer.topAnchor constraintEqualToAnchor:root.topAnchor],
-        [_fileDrawer.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
+        [_fileDrawer.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [_fileDrawer.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
         _drawerWidthConstraint
     ]];
@@ -1302,44 +1965,223 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 }
 
 // ============================================================================
-// Page 0: Devices (Main default screen on Mac)
+// Page 0: Devices (RaguDesk 1.3 Two-Column Card Grid + Filters + Quick Connect)
 // ============================================================================
+- (std::vector<novadesk::DiscoveredHost>)deduplicatedLiveHosts {
+    std::vector<novadesk::DiscoveredHost> raw;
+    {
+        std::lock_guard<std::mutex> lk(_discMu);
+        raw = _hosts;
+    }
+    auto isLoopback = [](const std::string& ip) {
+        return ip == "127.0.0.1" || ip.rfind("127.", 0) == 0 || ip == "::1" || ip == "localhost";
+    };
+    std::vector<novadesk::DiscoveredHost> out;
+    out.reserve(raw.size());
+    for (const auto& h : raw) {
+        bool merged = false;
+        for (auto& ex : out) {
+            bool sameId = (!h.host_id.empty() && h.host_id == ex.host_id);
+            bool sameEp = (h.host_id.empty() && ex.host_id.empty() &&
+                           h.hostname == ex.hostname && h.tcp_port == ex.tcp_port);
+            if (sameId || sameEp) {
+                merged = true;
+                bool curLo = isLoopback(ex.ip);
+                bool newLo = isLoopback(h.ip);
+                bool preferNew = (curLo && !newLo) ||
+                    (curLo == newLo && h.rtt_ms > 0.0 && (ex.rtt_ms <= 0.0 || h.rtt_ms < ex.rtt_ms));
+                if (preferNew) {
+                    novadesk::DiscoveredHost m = h;
+                    if (m.hostname.empty()) m.hostname = ex.hostname;
+                    if (m.os_name.empty()) m.os_name = ex.os_name;
+                    if (m.encoder.empty()) m.encoder = ex.encoder;
+                    if (m.mac_address.empty()) m.mac_address = ex.mac_address;
+                    if (m.width == 0 && ex.width > 0) { m.width = ex.width; m.height = ex.height; }
+                    if (m.rtt_history.size() < ex.rtt_history.size()) m.rtt_history = ex.rtt_history;
+                    ex = std::move(m);
+                } else {
+                    if (ex.hostname.empty()) ex.hostname = h.hostname;
+                    if (ex.os_name.empty()) ex.os_name = h.os_name;
+                    if (ex.encoder.empty()) ex.encoder = h.encoder;
+                    if (ex.mac_address.empty()) ex.mac_address = h.mac_address;
+                    if (ex.width == 0 && h.width > 0) { ex.width = h.width; ex.height = h.height; }
+                    if (ex.rtt_history.size() < h.rtt_history.size()) ex.rtt_history = h.rtt_history;
+                }
+                break;
+            }
+        }
+        if (!merged) out.push_back(h);
+    }
+    return out;
+}
+
+- (BOOL)isSelfHost:(const novadesk::DiscoveredHost&)h localIps:(const std::vector<std::string>&)localIps {
+    if (!_localHostId.empty() && h.host_id == _localHostId) return YES;
+    if (h.ip == "127.0.0.1" || h.ip == "::1") return YES;
+    return (std::find(localIps.begin(), localIps.end(), h.ip) != localIps.end()) ? YES : NO;
+}
+
+- (void)setQuickConnectVisible:(BOOL)visible {
+    _quickConnectVisible = visible;
+    _quickConnectBox.hidden = !visible;
+    if (visible) {
+        _scrollTopToHeaderConstraint.active = NO;
+        _scrollTopToQcConstraint.active = YES;
+    } else {
+        _scrollTopToQcConstraint.active = NO;
+        _scrollTopToHeaderConstraint.active = YES;
+    }
+}
+
+- (void)toggleQuickConnectClicked:(id)sender {
+    (void)sender;
+    [self setQuickConnectVisible:!_quickConnectVisible];
+    if (_quickConnectVisible) {
+        [_mainWindow makeFirstResponder:_ipField];
+    }
+}
+
+- (void)filterPillClicked:(NSButton*)sender {
+    _deviceFilter = sender.tag;
+    for (NSUInteger i = 0; i < _filterBtns.count; ++i) {
+        NDPillButton* b = _filterBtns[i];
+        b.pillStyle = (b.tag == _deviceFilter) ? NDButtonStyleFilterActive : NDButtonStyleFilterIdle;
+    }
+    [self rebuildDeviceCardsForce:YES];
+}
+
+- (void)controlTextDidChange:(NSNotification*)obj {
+    if (obj.object == _searchField) {
+        [self rebuildDeviceCardsForce:NO];
+    } else if (obj.object == _relayServerField) {
+        [[NSUserDefaults standardUserDefaults] setObject:_relayServerField.stringValue
+                                                  forKey:@"pref_relay_endpoint"];
+    }
+}
+
+- (void)copyRemoteIdClicked:(id)sender {
+    NSPasteboard* pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    [pb setString:safeNSString(_remoteIdStr) forType:NSPasteboardTypeString];
+    if ([sender isKindOfClass:[NDPillButton class]]) {
+        NDPillButton* btn = (NDPillButton*)sender;
+        if (![btn.title isEqualToString:@"Copied"]) {
+            NSString* orig = [btn.title copy];
+            [btn setTitle:@"Copied"];
+            __weak NDPillButton* weakBtn = btn;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                               NDPillButton* b = weakBtn;
+                               if (b) [b setTitle:(orig.length > 0 ? orig : @"Copy")];
+                           });
+        }
+    }
+}
+
+- (void)refreshTelemetryStrip {
+    auto live = [self deduplicatedLiveHosts];
+    auto localIps = novadesk::get_local_lan_ips();
+    size_t lanOnline = 0;
+    for (const auto& h : live) {
+        if (![self isSelfHost:h localIps:localIps]) ++lanOnline;
+    }
+    BOOL hosting = (_hostEngine && _hostEngine->is_running());
+    uint16_t port = _activeHostPort ? _activeHostPort : novadesk::kControlPort;
+    if (_bottomBarLabel) {
+        _bottomBarLabel.stringValue = [NSString stringWithFormat:
+            @"LAN Direct: %zu host%@ · NAT: Direct UDP · ChaCha20-Poly1305 · %@ · Port %u",
+            lanOnline, lanOnline == 1 ? @"" : @"s", hosting ? @"Hosting Active" : @"Idle", port];
+    }
+    if (_localNodeTitle) {
+        _localNodeTitle.stringValue = hosting ? @"This Mac · Hosting" : @"This Mac · Ready";
+    }
+    if (_localNodeDot) {
+        BOOL active = (hosting || lanOnline > 0);
+        _localNodeDot.layer.backgroundColor = (active ? kEmerald() : kTextMuted()).CGColor;
+        _localNodeDot.layer.shadowOpacity = active ? 0.65f : 0.0f;
+    }
+}
+
 - (NSView*)buildDevicesPage {
     NSView* page = [[NSView alloc] init];
 
-    NSTextField* hdr = [NSTextField labelWithString:@"Remote Devices"];
+    NSTextField* hdr = [NSTextField labelWithString:@"Devices"];
     hdr.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
     hdr.textColor = kTextPrimary();
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:hdr];
 
-    NSTextField* sub = [NSTextField labelWithString:@"1-click trusted devices & LAN discovery (UDP 47988)"];
-    sub.font = [NSFont systemFontOfSize:11.5];
-    sub.textColor = kTextMuted();
-    sub.translatesAutoresizingMaskIntoConstraints = NO;
-    [page addSubview:sub];
+    // Unified Segmented Filter Track (All | Online | LAN | Remote)
+    NSBox* filterTrack = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+                                          radius:8.5
+                                     borderColor:kBorderHair(0.10)];
+    [page addSubview:filterTrack];
+    NSView* ftv = filterTrack.contentView;
 
-    NDPillButton* scanBtn = [NDPillButton buttonWithTitle:@"Scan LAN"
-                                                   symbol:@"arrow.clockwise"
-                                                    style:NDButtonStyleSecondaryDark
-                                                   target:self
-                                                   action:@selector(scanClicked:)];
-    scanBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [page addSubview:scanBtn];
+    [_filterBtns removeAllObjects];
+    NSArray<NSString*>* filterTitles = @[@"All", @"Online", @"LAN", @"Remote"];
+    NSMutableArray<NSView*>* fViews = [NSMutableArray arrayWithCapacity:4];
+    for (NSUInteger i = 0; i < filterTitles.count; ++i) {
+        NDPillButton* fb = [NDPillButton buttonWithTitle:filterTitles[i]
+                                                  symbol:nil
+                                                   style:(i == 0 ? NDButtonStyleFilterActive : NDButtonStyleFilterIdle)
+                                                  target:self
+                                                  action:@selector(filterPillClicked:)];
+        fb.tag = static_cast<NSInteger>(i);
+        fb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        fb.translatesAutoresizingMaskIntoConstraints = NO;
+        [fb.heightAnchor constraintEqualToConstant:26].active = YES;
+        [fb.widthAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
+        [_filterBtns addObject:fb];
+        [fViews addObject:fb];
+    }
+    NSStackView* filterStack = [NSStackView stackViewWithViews:fViews];
+    filterStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    filterStack.spacing = 2;
+    filterStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [ftv addSubview:filterStack];
 
-    // Quick Connect Card
-    NSBox* qc = [self makeCardBox];
-    [page addSubview:qc];
-    NSView* qcv = qc.contentView;
+    _searchField = [self makeDarkTextFieldWithPlaceholder:@"Search"
+                                                     font:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]];
+    if ([_searchField.cell isKindOfClass:[NDPaddedTextFieldCell class]]) {
+        ((NDPaddedTextFieldCell*)_searchField.cell).leftPad = 28.0;
+    }
+    _searchField.delegate = self;
+    [page addSubview:_searchField];
+
+    NSImageView* searchIcon = [[NSImageView alloc] init];
+    if (@available(macOS 11.0, *)) {
+        searchIcon.image = [NSImage imageWithSystemSymbolName:@"magnifyingglass" accessibilityDescription:@"Search"];
+        searchIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightMedium];
+    }
+    if (@available(macOS 10.14, *)) {
+        searchIcon.contentTintColor = kTextMuted();
+    }
+    searchIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [_searchField addSubview:searchIcon];
+
+    _quickConnectToggleBtn = [NDPillButton buttonWithTitle:@"+ Quick Connect"
+                                                    symbol:nil
+                                                     style:NDButtonStylePrimaryCoral
+                                                    target:self
+                                                    action:@selector(toggleQuickConnectClicked:)];
+    _quickConnectToggleBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [page addSubview:_quickConnectToggleBtn];
+
+    // Collapsible Quick Connect Drawer
+    _quickConnectBox = [self makeCardBox];
+    _quickConnectBox.hidden = YES;
+    [page addSubview:_quickConnectBox];
+    NSView* qcv = _quickConnectBox.contentView;
 
     NSFont* mono12 = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
-    _ipField = [self makeDarkTextFieldWithPlaceholder:@"Host IP (192.168.1.x)" font:mono12];
+    _ipField = [self makeDarkTextFieldWithPlaceholder:@"Host IP or RD-XXXX-XXXX" font:mono12];
     _portField = [self makeDarkTextFieldWithPlaceholder:@"47989" font:mono12];
     _portField.stringValue = @"47989";
     _pinField = [self makeDarkTextFieldWithPlaceholder:@"6-digit PIN"
                                                   font:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold]];
 
-    _connectBtn = [NDPillButton buttonWithTitle:@"Connect Desktop"
+    _connectBtn = [NDPillButton buttonWithTitle:@"Connect"
                                          symbol:nil
                                           style:NDButtonStylePrimaryCoral
                                          target:self
@@ -1348,11 +2190,18 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _connectBtn.translatesAutoresizingMaskIntoConstraints = NO;
 
     _filesBtn = [NDPillButton buttonWithTitle:@"Files"
-                                       symbol:@"folder.fill"
+                                       symbol:@"folder"
                                         style:NDButtonStyleSecondaryDark
                                        target:self
                                        action:@selector(openStandaloneFiles:)];
     _filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NDPillButton* scanBtn = [NDPillButton buttonWithTitle:@"Scan"
+                                                   symbol:@"arrow.clockwise"
+                                                    style:NDButtonStyleSecondaryDark
+                                                   target:self
+                                                   action:@selector(scanClicked:)];
+    scanBtn.translatesAutoresizingMaskIntoConstraints = NO;
 
     _spinner = [[NSProgressIndicator alloc] init];
     _spinner.style = NSProgressIndicatorStyleSpinning;
@@ -1360,327 +2209,728 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _spinner.displayedWhenStopped = NO;
     _spinner.translatesAutoresizingMaskIntoConstraints = NO;
 
-    _statusLabel = [NSTextField labelWithString:@"Select a discovered LAN computer below or enter IP + PIN."];
+    _statusLabel = [NSTextField labelWithString:@"Enter IP + 6-digit PIN once to pair, or click any card below."];
     _statusLabel.font = [NSFont systemFontOfSize:11.5];
     _statusLabel.textColor = kTextSec();
     _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     [qcv addSubview:_ipField];
     [qcv addSubview:_portField];
     [qcv addSubview:_pinField];
     [qcv addSubview:_connectBtn];
     [qcv addSubview:_filesBtn];
+    [qcv addSubview:scanBtn];
     [qcv addSubview:_spinner];
     [qcv addSubview:_statusLabel];
 
     [NSLayoutConstraint activateConstraints:@[
-        [_ipField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:14],
-        [_ipField.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:15],
+        [_ipField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
+        [_ipField.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:14],
         [_ipField.heightAnchor constraintEqualToConstant:30],
 
-        [_portField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:14],
+        [_portField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
         [_portField.leadingAnchor constraintEqualToAnchor:_ipField.trailingAnchor constant:8],
-        [_portField.widthAnchor constraintEqualToConstant:70],
+        [_portField.widthAnchor constraintEqualToConstant:62],
         [_portField.heightAnchor constraintEqualToConstant:30],
 
-        [_pinField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:14],
+        [_pinField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
         [_pinField.leadingAnchor constraintEqualToAnchor:_portField.trailingAnchor constant:8],
-        [_pinField.widthAnchor constraintEqualToConstant:104],
+        [_pinField.widthAnchor constraintEqualToConstant:92],
         [_pinField.heightAnchor constraintEqualToConstant:30],
 
-        [_connectBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:14],
-        [_connectBtn.leadingAnchor constraintEqualToAnchor:_pinField.trailingAnchor constant:10],
-        [_connectBtn.widthAnchor constraintEqualToConstant:134],
+        [_connectBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
+        [_connectBtn.leadingAnchor constraintEqualToAnchor:_pinField.trailingAnchor constant:8],
+        [_connectBtn.widthAnchor constraintEqualToConstant:86],
         [_connectBtn.heightAnchor constraintEqualToConstant:30],
 
-        [_filesBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:14],
+        [_filesBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
         [_filesBtn.leadingAnchor constraintEqualToAnchor:_connectBtn.trailingAnchor constant:6],
-        [_filesBtn.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-15],
-        [_filesBtn.widthAnchor constraintEqualToConstant:78],
+        [_filesBtn.widthAnchor constraintEqualToConstant:72],
         [_filesBtn.heightAnchor constraintEqualToConstant:30],
 
-        [_spinner.topAnchor constraintEqualToAnchor:_ipField.bottomAnchor constant:11],
-        [_spinner.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:15],
+        [scanBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
+        [scanBtn.leadingAnchor constraintEqualToAnchor:_filesBtn.trailingAnchor constant:6],
+        [scanBtn.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-14],
+        [scanBtn.widthAnchor constraintEqualToConstant:70],
+        [scanBtn.heightAnchor constraintEqualToConstant:30],
+
+        [_spinner.topAnchor constraintEqualToAnchor:_ipField.bottomAnchor constant:10],
+        [_spinner.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:14],
 
         [_statusLabel.centerYAnchor constraintEqualToAnchor:_spinner.centerYAnchor],
         [_statusLabel.leadingAnchor constraintEqualToAnchor:_spinner.trailingAnchor constant:8],
-        [_statusLabel.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-15],
-        [_statusLabel.bottomAnchor constraintEqualToAnchor:qcv.bottomAnchor constant:-12]
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-14],
+        [_statusLabel.bottomAnchor constraintEqualToAnchor:qcv.bottomAnchor constant:-11]
     ]];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
     scroll.drawsBackground = NO;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:scroll];
 
-    _savedDevicesStack = [[NSStackView alloc] init];
-    _savedDevicesStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    _savedDevicesStack.alignment = NSLayoutAttributeWidth;
-    _savedDevicesStack.spacing = 10;
-    _savedDevicesStack.translatesAutoresizingMaskIntoConstraints = NO;
-
     _deviceCardsStack = [[NSStackView alloc] init];
     _deviceCardsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     _deviceCardsStack.alignment = NSLayoutAttributeWidth;
-    _deviceCardsStack.spacing = 10;
+    _deviceCardsStack.spacing = 14;
     _deviceCardsStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     NDFlippedView* docView = [[NDFlippedView alloc] init];
     docView.translatesAutoresizingMaskIntoConstraints = NO;
-    [docView addSubview:_savedDevicesStack];
     [docView addSubview:_deviceCardsStack];
     scroll.documentView = docView;
 
+    _scrollTopToHeaderConstraint = [scroll.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:18];
+    _scrollTopToQcConstraint = [scroll.topAnchor constraintEqualToAnchor:_quickConnectBox.bottomAnchor constant:14];
+    _scrollTopToHeaderConstraint.active = YES;
+    _scrollTopToQcConstraint.active = NO;
+
+    NSLayoutConstraint* searchPullLeft = [_searchField.leadingAnchor constraintEqualToAnchor:filterTrack.trailingAnchor constant:10];
+    searchPullLeft.priority = NSLayoutPriorityDefaultLow;
+
     [NSLayoutConstraint activateConstraints:@[
-        [hdr.topAnchor constraintEqualToAnchor:page.topAnchor constant:26],
+        [hdr.topAnchor constraintEqualToAnchor:page.topAnchor constant:24],
         [hdr.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
 
-        [sub.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:3],
-        [sub.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [filterTrack.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [filterTrack.leadingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:14],
+        [filterTrack.heightAnchor constraintEqualToConstant:32],
+        [filterStack.topAnchor constraintEqualToAnchor:ftv.topAnchor constant:3],
+        [filterStack.bottomAnchor constraintEqualToAnchor:ftv.bottomAnchor constant:-3],
+        [filterStack.leadingAnchor constraintEqualToAnchor:ftv.leadingAnchor constant:3],
+        [filterStack.trailingAnchor constraintEqualToAnchor:ftv.trailingAnchor constant:-3],
 
-        [scanBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor constant:4],
-        [scanBtn.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
-        [scanBtn.widthAnchor constraintEqualToConstant:98],
-        [scanBtn.heightAnchor constraintEqualToConstant:30],
+        [_searchField.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [_searchField.leadingAnchor constraintGreaterThanOrEqualToAnchor:filterTrack.trailingAnchor constant:10],
+        searchPullLeft,
+        [_searchField.trailingAnchor constraintEqualToAnchor:_quickConnectToggleBtn.leadingAnchor constant:-10],
+        [_searchField.widthAnchor constraintGreaterThanOrEqualToConstant:96],
+        [_searchField.widthAnchor constraintLessThanOrEqualToConstant:260],
+        [_searchField.heightAnchor constraintEqualToConstant:32],
 
-        [qc.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:14],
-        [qc.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
-        [qc.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+        [searchIcon.leadingAnchor constraintEqualToAnchor:_searchField.leadingAnchor constant:9],
+        [searchIcon.centerYAnchor constraintEqualToAnchor:_searchField.centerYAnchor],
+        [searchIcon.widthAnchor constraintEqualToConstant:13],
+        [searchIcon.heightAnchor constraintEqualToConstant:13],
 
-        [scroll.topAnchor constraintEqualToAnchor:qc.bottomAnchor constant:16],
+        [_quickConnectToggleBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [_quickConnectToggleBtn.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+        [_quickConnectToggleBtn.widthAnchor constraintEqualToConstant:128],
+        [_quickConnectToggleBtn.heightAnchor constraintEqualToConstant:32],
+
+        [_quickConnectBox.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:14],
+        [_quickConnectBox.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [_quickConnectBox.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+
         [scroll.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
         [scroll.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
-        [scroll.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-18],
+        [scroll.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-16],
 
+        [docView.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
+        [docView.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
         [docView.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
-        [_savedDevicesStack.topAnchor constraintEqualToAnchor:docView.topAnchor],
-        [_savedDevicesStack.leadingAnchor constraintEqualToAnchor:docView.leadingAnchor],
-        [_savedDevicesStack.trailingAnchor constraintEqualToAnchor:docView.trailingAnchor],
-
-        [_deviceCardsStack.topAnchor constraintEqualToAnchor:_savedDevicesStack.bottomAnchor constant:14],
+        [_deviceCardsStack.topAnchor constraintEqualToAnchor:docView.topAnchor],
         [_deviceCardsStack.leadingAnchor constraintEqualToAnchor:docView.leadingAnchor],
         [_deviceCardsStack.trailingAnchor constraintEqualToAnchor:docView.trailingAnchor],
         [_deviceCardsStack.bottomAnchor constraintEqualToAnchor:docView.bottomAnchor]
     ]];
 
-    [self rebuildDeviceCards];
+    [self rebuildDeviceCardsForce:YES];
     return page;
 }
 
-- (void)rebuildDeviceCards {
-    for (NSView* v in [_savedDevicesStack.arrangedSubviews copy]) {
-        [_savedDevicesStack removeArrangedSubview:v];
-        [v removeFromSuperview];
+- (NSString*)osAssetKeyForOS:(const std::string&)rawOS {
+    NSString* lo = safeNSString(rawOS).lowercaseString;
+    if ([lo containsString:@"win"]) return @"windows";
+    if ([lo containsString:@"mac"] || [lo containsString:@"darwin"]) return @"macos";
+    if ([lo containsString:@"linux"]) return @"linux";
+    return @"generic";
+}
+
+- (NSString*)formatOSDisplayName:(const std::string&)rawOS {
+    NSString* lo = safeNSString(rawOS).lowercaseString;
+    if ([lo containsString:@"win"]) return @"Windows";
+    if ([lo containsString:@"mac"] || [lo containsString:@"darwin"]) return @"macOS";
+    if ([lo containsString:@"linux"]) return @"Linux";
+    return rawOS.empty() ? @"Desktop" : safeNSString(rawOS);
+}
+
+- (NSImage*)loadDeviceAsset:(NSString*)name {
+    NSString* p = [[NSBundle mainBundle] pathForResource:name ofType:@"png" inDirectory:@"devices"];
+    if (!p) p = [[NSBundle mainBundle] pathForResource:name ofType:@"png"];
+    if (!p) {
+        NSString* cand = [NSString stringWithFormat:@"assets/devices/%@.png", name];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) p = cand;
     }
+    return p ? [[NSImage alloc] initWithContentsOfFile:p] : nil;
+}
+
+- (NSString*)deviceKeyForDisplay:(const NDDisplayDevice&)d {
+    return safeNSString(d.host_id.empty() ? d.ip : d.host_id);
+}
+
+- (void)rebuildDeviceCards {
+    [self rebuildDeviceCardsForce:YES];
+}
+
+- (void)rebuildDeviceCardsForce:(BOOL)force {
+    std::vector<novadesk::DiscoveredHost> live = [self deduplicatedLiveHosts];
+    _savedDevices = novadesk::list_saved_devices();
+
+    std::vector<NDDisplayDevice> merged;
+    std::vector<bool> liveMatched(live.size(), false);
+
+    // 1. Merge SavedDevices first + attach live state (preserving explicit "remote" route_mode)
+    for (size_t i = 0; i < _savedDevices.size(); ++i) {
+        auto d = _savedDevices[i];
+        NDDisplayDevice item;
+        item.host_id = d.host_id;
+        item.remote_id = novadesk::format_remote_id(d.host_id.empty() ? d.ip : d.host_id);
+        item.hostname = d.hostname;
+        item.os_name = d.os_name;
+        item.ip = d.ip;
+        item.mac_address = d.mac_address;
+        item.encoder = d.encoder;
+        item.route_mode = d.route_mode.empty() ? "lan" : d.route_mode;
+        item.token = d.token;
+        item.port = d.port ? d.port : 47989;
+        item.width = d.width;
+        item.height = d.height;
+        item.paired = true;
+        item.online = false;
+
+        for (size_t j = 0; j < live.size(); ++j) {
+            const auto& h = live[j];
+            if ((!h.host_id.empty() && h.host_id == d.host_id) || h.ip == d.ip) {
+                liveMatched[j] = true;
+                item.online = true;
+                item.ip = h.ip;
+                item.port = h.tcp_port;
+                item.hostname = h.hostname.empty() ? item.hostname : h.hostname;
+                item.os_name = h.os_name.empty() ? item.os_name : h.os_name;
+                item.encoder = h.encoder.empty() ? item.encoder : h.encoder;
+                if (!h.mac_address.empty()) item.mac_address = h.mac_address;
+                item.width = h.width ? h.width : item.width;
+                item.height = h.height ? h.height : item.height;
+                item.rtt_ms = h.rtt_ms;
+                item.rtt_history = h.rtt_history;
+                if (h.ip != d.ip || h.tcp_port != d.port ||
+                    (!h.mac_address.empty() && h.mac_address != d.mac_address) ||
+                    (!h.encoder.empty() && h.encoder != d.encoder)) {
+                    d.ip = item.ip;
+                    d.port = item.port;
+                    d.mac_address = item.mac_address;
+                    d.encoder = item.encoder;
+                    d.width = item.width;
+                    d.height = item.height;
+                    novadesk::upsert_saved_device(d);
+                    _savedDevices[i] = d;
+                }
+                break;
+            }
+        }
+        merged.push_back(std::move(item));
+    }
+
+    // 2. Append remaining discovered LAN hosts not yet paired (skipping unmatched self-beacons)
+    auto localIps = novadesk::get_local_lan_ips();
+    for (size_t j = 0; j < live.size(); ++j) {
+        if (liveMatched[j]) continue;
+        const auto& h = live[j];
+        if ([self isSelfHost:h localIps:localIps]) continue;
+        NDDisplayDevice item;
+        item.host_id = h.host_id.empty() ? h.ip : h.host_id;
+        item.remote_id = novadesk::format_remote_id(item.host_id);
+        item.hostname = h.hostname;
+        item.os_name = h.os_name;
+        item.ip = h.ip;
+        item.mac_address = h.mac_address;
+        item.encoder = h.encoder;
+        item.route_mode = "lan";
+        item.port = h.tcp_port;
+        item.width = h.width;
+        item.height = h.height;
+        item.online = true;
+        item.paired = false;
+        item.rtt_ms = h.rtt_ms;
+        item.rtt_history = h.rtt_history;
+        merged.push_back(std::move(item));
+    }
+
+    // 3. Apply Filter + Search
+    std::string q = (_searchField && _searchField.stringValue.length > 0)
+        ? _searchField.stringValue.lowercaseString.UTF8String
+        : "";
+    std::vector<NDDisplayDevice> filtered;
+    for (const auto& it : merged) {
+        if (_deviceFilter == 1 && !it.online) continue;
+        if (_deviceFilter == 2 && (!it.online || it.route_mode == "remote")) continue;
+        if (_deviceFilter == 3 && it.route_mode != "remote") continue;
+        if (!q.empty()) {
+            NSString* hay = [[NSString stringWithFormat:@"%@ %@ %@ %@ %@",
+                              safeNSString(it.hostname), safeNSString(it.remote_id),
+                              safeNSString(it.ip), safeNSString(it.os_name),
+                              safeNSString(it.encoder)] lowercaseString];
+            if ([hay rangeOfString:safeNSString(q)].location == NSNotFound) continue;
+        }
+        filtered.push_back(it);
+    }
+    _displayDevices = filtered;
+
+    // 4. Compute structural signature to update RTT + sparklines in place without flicker
+    NSMutableString* sig = [NSMutableString stringWithFormat:@"%ld|%s|", (long)_deviceFilter, q.c_str()];
+    for (const auto& it : _displayDevices) {
+        std::string tp = novadesk::has_device_thumbnail(it.host_id)
+            ? novadesk::device_thumbnail_path(it.host_id)
+            : ((!it.ip.empty() && novadesk::has_device_thumbnail(it.ip))
+               ? novadesk::device_thumbnail_path(it.ip)
+               : std::string{});
+        long long tm = 0;
+        if (!tp.empty()) {
+            std::error_code ec;
+            auto ft = std::filesystem::last_write_time(tp, ec);
+            if (!ec) tm = static_cast<long long>(ft.time_since_epoch().count());
+        }
+        [sig appendFormat:@"%@;%@;%@;%@;%@;%u;%u;%@;%d;%d;%lld|",
+            safeNSString(it.host_id), safeNSString(it.hostname), safeNSString(it.ip),
+            safeNSString(it.route_mode), safeNSString(it.encoder), it.width, it.height,
+            safeNSString(it.mac_address), it.online ? 1 : 0, it.paired ? 1 : 0, tm];
+    }
+
+    if (!force && _lastCardsSig && [sig isEqualToString:_lastCardsSig]) {
+        for (const auto& it : _displayDevices) {
+            NSString* key = [self deviceKeyForDisplay:it];
+            NDMiniSparklineView* sp = _sparkMap[key];
+            if (sp) {
+                NSMutableArray<NSNumber*>* arr = [NSMutableArray arrayWithCapacity:it.rtt_history.size()];
+                for (double v : it.rtt_history) [arr addObject:@(v)];
+                sp.samples = arr;
+            }
+            NSTextField* rl = _rttMap[key];
+            if (rl && it.online) {
+                rl.stringValue = (it.rtt_ms > 0.05)
+                    ? [NSString stringWithFormat:(it.rtt_ms < 10.0 ? @"%.1f ms" : @"%.0f ms"), it.rtt_ms]
+                    : @"LAN";
+            }
+        }
+        return;
+    }
+    _lastCardsSig = [sig copy];
+
+    [_sparkMap removeAllObjects];
+    [_rttMap removeAllObjects];
     for (NSView* v in [_deviceCardsStack.arrangedSubviews copy]) {
         [_deviceCardsStack removeArrangedSubview:v];
         [v removeFromSuperview];
     }
 
-    std::vector<novadesk::DiscoveredHost> copy;
-    {
-        std::lock_guard<std::mutex> lk(_discMu);
-        copy = _hosts;
-    }
-
-    // 1. Registered / Paired Devices (1-click, no PIN)
-    _savedDevices = novadesk::list_saved_devices();
-    if (!_savedDevices.empty()) {
-        NSTextField* regHdr = [self makeSectionKicker:@"REGISTERED DEVICES · 1-CLICK"];
-        [_savedDevicesStack addArrangedSubview:regHdr];
-        [regHdr.leadingAnchor constraintEqualToAnchor:_savedDevicesStack.leadingAnchor].active = YES;
-
-        for (size_t i = 0; i < _savedDevices.size(); ++i) {
-            auto d = _savedDevices[i];
-            bool online = false;
-            for (const auto& h : copy) {
-                if ((!h.host_id.empty() && h.host_id == d.host_id) || h.ip == d.ip) {
-                    online = true;
-                    if (h.ip != d.ip || h.tcp_port != d.port) {
-                        d.ip = h.ip;
-                        d.port = h.tcp_port;
-                        novadesk::upsert_saved_device(d);
-                        _savedDevices[i] = d;
-                    }
-                    break;
-                }
-            }
-
-            NSBox* card = [self makeCardBox];
-            NSView* cv = card.contentView;
-
-            NSView* dot = [[NSView alloc] init];
-            dot.wantsLayer = YES;
-            dot.layer.backgroundColor = (online ? kEmerald() : kTextFooter()).CGColor;
-            dot.layer.cornerRadius = 4.0;
-            dot.translatesAutoresizingMaskIntoConstraints = NO;
-
-            NSTextField* name = [NSTextField labelWithString:[NSString stringWithFormat:@"%@  (%@)",
-                                                              safeNSString(d.hostname), safeNSString(d.os_name)]];
-            name.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-            name.textColor = kTextBody();
-            name.lineBreakMode = NSLineBreakByTruncatingTail;
-            name.translatesAutoresizingMaskIntoConstraints = NO;
-
-            NSTextField* meta = [NSTextField labelWithString:[NSString stringWithFormat:@"%@:%u  ·  Paired (No PIN)%@",
-                                                              safeNSString(d.ip), d.port,
-                                                              online ? @"  ·  Online" : @""]];
-            meta.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-            meta.textColor = kTextMono();
-            meta.lineBreakMode = NSLineBreakByTruncatingTail;
-            meta.translatesAutoresizingMaskIntoConstraints = NO;
-
-            NDPillButton* connBtn = [NDPillButton buttonWithTitle:@"Connect"
-                                                           symbol:nil
-                                                            style:NDButtonStylePrimaryCoral
-                                                           target:self
-                                                           action:@selector(savedConnectClicked:)];
-            connBtn.tag = static_cast<NSInteger>(i);
-            connBtn.translatesAutoresizingMaskIntoConstraints = NO;
-
-            NDPillButton* filesBtn = [NDPillButton buttonWithTitle:@"Files"
-                                                            symbol:nil
-                                                             style:NDButtonStyleSecondaryDark
-                                                            target:self
-                                                            action:@selector(savedFilesClicked:)];
-            filesBtn.tag = static_cast<NSInteger>(i);
-            filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
-
-            NDPillButton* unpairBtn = [NDPillButton buttonWithTitle:@"×"
-                                                             symbol:nil
-                                                              style:NDButtonStyleSecondaryDark
-                                                             target:self
-                                                             action:@selector(savedUnpairClicked:)];
-            unpairBtn.tag = static_cast<NSInteger>(i);
-            unpairBtn.toolTip = @"Unpair device";
-            unpairBtn.translatesAutoresizingMaskIntoConstraints = NO;
-
-            [cv addSubview:dot];
-            [cv addSubview:name];
-            [cv addSubview:meta];
-            [cv addSubview:connBtn];
-            [cv addSubview:filesBtn];
-            [cv addSubview:unpairBtn];
-
-            [NSLayoutConstraint activateConstraints:@[
-                [dot.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:16],
-                [dot.topAnchor constraintEqualToAnchor:cv.topAnchor constant:18],
-                [dot.widthAnchor constraintEqualToConstant:8],
-                [dot.heightAnchor constraintEqualToConstant:8],
-
-                [name.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:9],
-                [name.trailingAnchor constraintLessThanOrEqualToAnchor:connBtn.leadingAnchor constant:-10],
-                [name.centerYAnchor constraintEqualToAnchor:dot.centerYAnchor],
-
-                [meta.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:4],
-                [meta.leadingAnchor constraintEqualToAnchor:name.leadingAnchor],
-                [meta.trailingAnchor constraintLessThanOrEqualToAnchor:connBtn.leadingAnchor constant:-10],
-                [meta.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-14],
-
-                [unpairBtn.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
-                [unpairBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-14],
-                [unpairBtn.widthAnchor constraintEqualToConstant:30],
-                [unpairBtn.heightAnchor constraintEqualToConstant:28],
-
-                [filesBtn.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
-                [filesBtn.trailingAnchor constraintEqualToAnchor:unpairBtn.leadingAnchor constant:-6],
-                [filesBtn.widthAnchor constraintEqualToConstant:62],
-                [filesBtn.heightAnchor constraintEqualToConstant:28],
-
-                [connBtn.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
-                [connBtn.trailingAnchor constraintEqualToAnchor:filesBtn.leadingAnchor constant:-6],
-                [connBtn.widthAnchor constraintEqualToConstant:86],
-                [connBtn.heightAnchor constraintEqualToConstant:28]
-            ]];
-            [_savedDevicesStack addArrangedSubview:card];
-        }
-    }
-
-    // 2. Discovered LAN Hosts
-    NSTextField* discHdr = [self makeSectionKicker:@"DISCOVERED ON LOCAL NETWORK"];
-    [_deviceCardsStack addArrangedSubview:discHdr];
-    [discHdr.leadingAnchor constraintEqualToAnchor:_deviceCardsStack.leadingAnchor].active = YES;
-
-    if (copy.empty()) {
-        NSTextField* empty = [NSTextField labelWithString:@"Scanning LAN for RaguDesk hosts (UDP 47988)... Make sure Host is running on Linux."];
+    if (_displayDevices.empty()) {
+        NSBox* emptyCard = [self makeCardBox];
+        NSView* ev = emptyCard.contentView;
+        NSTextField* empty = [NSTextField labelWithString:
+            merged.empty()
+                ? @"Scanning LAN for RaguDesk hosts (UDP 47988)... Click '+ Quick Connect' or start Host on another computer."
+                : @"No devices match the current filter or search."];
         empty.textColor = kTextMuted();
-        empty.font = [NSFont systemFontOfSize:12];
+        empty.font = [NSFont systemFontOfSize:12.5];
         empty.lineBreakMode = NSLineBreakByWordWrapping;
         empty.maximumNumberOfLines = 2;
-        [_deviceCardsStack addArrangedSubview:empty];
+        empty.translatesAutoresizingMaskIntoConstraints = NO;
+        [ev addSubview:empty];
+        [NSLayoutConstraint activateConstraints:@[
+            [empty.topAnchor constraintEqualToAnchor:ev.topAnchor constant:24],
+            [empty.leadingAnchor constraintEqualToAnchor:ev.leadingAnchor constant:20],
+            [empty.trailingAnchor constraintEqualToAnchor:ev.trailingAnchor constant:-20],
+            [empty.bottomAnchor constraintEqualToAnchor:ev.bottomAnchor constant:-24]
+        ]];
+        [_deviceCardsStack addArrangedSubview:emptyCard];
         return;
     }
 
-    for (size_t i = 0; i < copy.size(); ++i) {
-        const auto& h = copy[i];
-        novadesk::SavedDevice pairedDev;
-        bool isPaired = novadesk::find_saved_device(h.host_id.empty() ? h.ip : h.host_id, pairedDev) ||
-                        novadesk::find_saved_device(h.ip, pairedDev);
+    for (size_t i = 0; i < _displayDevices.size(); i += 2) {
+        NSStackView* row = [[NSStackView alloc] init];
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.distribution = NSStackViewDistributionFillEqually;
+        row.alignment = NSLayoutAttributeTop;
+        row.spacing = 14;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
 
-        NSBox* card = [self makeCardBoxWithBg:kBgSurface()
-                                       radius:13.0
-                                  borderColor:(isPaired ? [kCoralGlowBdr() colorWithAlphaComponent:0.35] : kBorderHair(0.08))];
-        NSView* cv = card.contentView;
+        for (size_t col = 0; col < 2; ++col) {
+            size_t idx = i + col;
+            if (idx >= _displayDevices.size()) {
+                NSView* spacer = [[NSView alloc] init];
+                spacer.translatesAutoresizingMaskIntoConstraints = NO;
+                [spacer.heightAnchor constraintEqualToConstant:1].active = YES;
+                [row addArrangedSubview:spacer];
+                continue;
+            }
+            const auto& d = _displayDevices[idx];
+            NSString* key = [self deviceKeyForDisplay:d];
+            BOOL isRemote = (d.route_mode == "remote");
 
-        NSView* dot = [[NSView alloc] init];
-        dot.wantsLayer = YES;
-        dot.layer.backgroundColor = kEmerald().CGColor;
-        dot.layer.cornerRadius = 4.0;
-        dot.translatesAutoresizingMaskIntoConstraints = NO;
+            NSBox* card = [self makeCardBoxWithBg:kBgSurface()
+                                           radius:13.0
+                                      borderColor:(d.online && d.paired
+                                                   ? [kCoralGlowBdr() colorWithAlphaComponent:0.32]
+                                                   : kBorderHair(0.08))];
+            if (!d.ip.empty()) {
+                card.toolTip = [NSString stringWithFormat:@"%@ · %@:%u",
+                                safeNSString(d.remote_id), safeNSString(d.ip), d.port];
+            }
+            NSView* cv = card.contentView;
 
-        NSTextField* name = [NSTextField labelWithString:[NSString stringWithFormat:@"%@  (%@)",
-                                                          safeNSString(h.hostname), safeNSString(h.os_name)]];
-        name.font = [NSFont systemFontOfSize:14 weight:NSFontWeightBold];
-        name.textColor = kTextBody();
-        name.lineBreakMode = NSLineBreakByTruncatingTail;
-        name.translatesAutoresizingMaskIntoConstraints = NO;
+            // 1. Thumbnail Preview Banner + Neo-Tactile Fallback & OS Badge Icon
+            NSString* osKey = [self osAssetKeyForOS:d.os_name];
+            NDDevicePreviewView* preview = [[NDDevicePreviewView alloc] initWithFrame:NSZeroRect];
+            preview.osName = [self formatOSDisplayName:d.os_name];
+            preview.osIconImage = [self loadDeviceAsset:[NSString stringWithFormat:@"os-%@", osKey]];
+            preview.online = d.online;
+            preview.isRemoteRoute = isRemote;
+            if (novadesk::has_device_thumbnail(d.host_id)) {
+                preview.thumbnailImage = [[NSImage alloc] initWithContentsOfFile:
+                    safeNSString(novadesk::device_thumbnail_path(d.host_id))];
+            } else if (!d.ip.empty() && novadesk::has_device_thumbnail(d.ip)) {
+                preview.thumbnailImage = [[NSImage alloc] initWithContentsOfFile:
+                    safeNSString(novadesk::device_thumbnail_path(d.ip))];
+            } else {
+                NSString* artName = d.online
+                    ? [NSString stringWithFormat:@"preview-%@", ([osKey isEqualToString:@"generic"] ? @"linux" : osKey)]
+                    : @"preview-offline";
+                preview.fallbackPreviewImage = [self loadDeviceAsset:artName];
+            }
+            preview.translatesAutoresizingMaskIntoConstraints = NO;
 
-        NSTextField* meta = [NSTextField labelWithString:[NSString stringWithFormat:@"%@:%u  ·  %ux%u  ·  %@%@",
-                                                          safeNSString(h.ip), h.tcp_port, h.width, h.height,
-                                                          safeNSString(h.encoder),
-                                                          isPaired ? @"  ·  Paired" : @""]];
-        meta.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-        meta.textColor = kTextMono();
-        meta.lineBreakMode = NSLineBreakByTruncatingTail;
-        meta.translatesAutoresizingMaskIntoConstraints = NO;
+            // 2. Hostname + Live Sparkline + RTT
+            NSTextField* name = [NSTextField labelWithString:safeNSString(d.hostname.empty() ? d.ip : d.hostname)];
+            name.font = [NSFont systemFontOfSize:14.5 weight:NSFontWeightBold];
+            name.textColor = d.online ? kTextPrimary() : kTextSec();
+            name.lineBreakMode = NSLineBreakByTruncatingTail;
+            name.translatesAutoresizingMaskIntoConstraints = NO;
+            [name setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-        NDPillButton* useBtn = [NDPillButton buttonWithTitle:(isPaired ? @"Connect" : @"Select")
-                                                      symbol:nil
-                                                       style:(isPaired ? NDButtonStylePrimaryCoral : NDButtonStyleSecondaryDark)
-                                                      target:self
-                                                      action:@selector(deviceCardClicked:)];
-        useBtn.tag = static_cast<NSInteger>(i);
-        useBtn.translatesAutoresizingMaskIntoConstraints = NO;
+            NDMiniSparklineView* spark = nil;
+            NSTextField* rttLbl = nil;
+            if (d.online) {
+                spark = [[NDMiniSparklineView alloc] initWithFrame:NSZeroRect];
+                spark.strokeColor = isRemote ? kCyan() : kEmerald();
+                NSMutableArray<NSNumber*>* arr = [NSMutableArray arrayWithCapacity:d.rtt_history.size()];
+                for (double v : d.rtt_history) [arr addObject:@(v)];
+                spark.samples = arr;
+                spark.translatesAutoresizingMaskIntoConstraints = NO;
+                _sparkMap[key] = spark;
 
-        [cv addSubview:dot];
-        [cv addSubview:name];
-        [cv addSubview:meta];
-        [cv addSubview:useBtn];
+                NSString* rTxt = (d.rtt_ms > 0.05)
+                    ? [NSString stringWithFormat:(d.rtt_ms < 10.0 ? @"%.1f ms" : @"%.0f ms"), d.rtt_ms]
+                    : @"LAN";
+                rttLbl = [NSTextField labelWithString:rTxt];
+                rttLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+                rttLbl.textColor = isRemote ? kCyanText() : kEmerald();
+                rttLbl.translatesAutoresizingMaskIntoConstraints = NO;
+                [rttLbl setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                                 forOrientation:NSLayoutConstraintOrientationHorizontal];
+                _rttMap[key] = rttLbl;
+            }
 
-        [NSLayoutConstraint activateConstraints:@[
-            [dot.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:16],
-            [dot.topAnchor constraintEqualToAnchor:cv.topAnchor constant:18],
-            [dot.widthAnchor constraintEqualToConstant:8],
-            [dot.heightAnchor constraintEqualToConstant:8],
+            // 3. Concise Capabilities Subtitle (IP shown in card tooltip so metadata never clips mid-octet)
+            NSString* caps = d.online
+                ? [NSString stringWithFormat:@"%@%@%@",
+                    d.encoder.empty() ? @"Hardware" : safeNSString(d.encoder),
+                    (d.width > 0 && d.height > 0) ? [NSString stringWithFormat:@" · %ux%u", d.width, d.height] : @"",
+                    d.paired ? @"" : @" · Unpaired"]
+                : (!d.mac_address.empty() ? @"Offline · Wake-on-LAN Ready" : @"Offline · Last seen via LAN");
+            NSTextField* sub = [NSTextField labelWithString:caps];
+            sub.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+            sub.textColor = kTextSec();
+            sub.lineBreakMode = NSLineBreakByTruncatingTail;
+            sub.translatesAutoresizingMaskIntoConstraints = NO;
+            [sub setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                          forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-            [name.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:9],
-            [name.trailingAnchor constraintLessThanOrEqualToAnchor:useBtn.leadingAnchor constant:-10],
-            [name.centerYAnchor constraintEqualToAnchor:dot.centerYAnchor],
+            // 4. Footer: Remote ID + Actions
+            NSTextField* idLbl = [NSTextField labelWithString:safeNSString(d.remote_id)];
+            idLbl.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+            idLbl.textColor = kTextMuted();
+            idLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+            idLbl.translatesAutoresizingMaskIntoConstraints = NO;
+            [idLbl setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-            [meta.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:4],
-            [meta.leadingAnchor constraintEqualToAnchor:name.leadingAnchor],
-            [meta.trailingAnchor constraintLessThanOrEqualToAnchor:useBtn.leadingAnchor constant:-10],
-            [meta.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-14],
+            [cv addSubview:preview];
+            [cv addSubview:name];
+            if (spark) [cv addSubview:spark];
+            if (rttLbl) [cv addSubview:rttLbl];
+            [cv addSubview:sub];
+            [cv addSubview:idLbl];
 
-            [useBtn.centerYAnchor constraintEqualToAnchor:cv.centerYAnchor],
-            [useBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-15],
-            [useBtn.widthAnchor constraintEqualToConstant:92],
-            [useBtn.heightAnchor constraintEqualToConstant:28]
-        ]];
-        [_deviceCardsStack addArrangedSubview:card];
+            NSMutableArray<NSLayoutConstraint*>* cons = [NSMutableArray arrayWithArray:@[
+                [preview.topAnchor constraintEqualToAnchor:cv.topAnchor constant:10],
+                [preview.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10],
+                [preview.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-10],
+                [preview.heightAnchor constraintEqualToConstant:132],
+
+                [name.topAnchor constraintEqualToAnchor:preview.bottomAnchor constant:10],
+                [name.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
+
+                [sub.topAnchor constraintEqualToAnchor:name.bottomAnchor constant:3],
+                [sub.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
+                [sub.trailingAnchor constraintLessThanOrEqualToAnchor:cv.trailingAnchor constant:-12]
+            ]];
+
+            if (spark && rttLbl) {
+                [cons addObjectsFromArray:@[
+                    [rttLbl.centerYAnchor constraintEqualToAnchor:name.centerYAnchor],
+                    [rttLbl.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-12],
+                    [spark.centerYAnchor constraintEqualToAnchor:name.centerYAnchor],
+                    [spark.trailingAnchor constraintEqualToAnchor:rttLbl.leadingAnchor constant:-6],
+                    [spark.widthAnchor constraintEqualToConstant:44],
+                    [spark.heightAnchor constraintEqualToConstant:15],
+                    [name.trailingAnchor constraintLessThanOrEqualToAnchor:spark.leadingAnchor constant:-8]
+                ]];
+            } else {
+                [cons addObject:[name.trailingAnchor constraintLessThanOrEqualToAnchor:cv.trailingAnchor constant:-12]];
+            }
+
+            if (d.online) {
+                NDPillButton* connBtn = [NDPillButton buttonWithTitle:(d.paired ? @"Connect" : @"Pair")
+                                                               symbol:nil
+                                                                style:NDButtonStylePrimaryCoral
+                                                               target:self
+                                                               action:@selector(gridConnectClicked:)];
+                connBtn.tag = static_cast<NSInteger>(idx);
+                connBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+                connBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+                NDPillButton* filesBtn = [NDPillButton buttonWithTitle:@"Files"
+                                                                symbol:nil
+                                                                 style:NDButtonStyleWarmSubtle
+                                                                target:self
+                                                                action:@selector(gridFilesClicked:)];
+                filesBtn.tag = static_cast<NSInteger>(idx);
+                filesBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+                filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+                [cv addSubview:connBtn];
+                [cv addSubview:filesBtn];
+
+                [cons addObjectsFromArray:@[
+                    [filesBtn.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:10],
+                    [filesBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-12],
+                    [filesBtn.widthAnchor constraintEqualToConstant:58],
+                    [filesBtn.heightAnchor constraintEqualToConstant:26],
+                    [filesBtn.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-11],
+
+                    [connBtn.centerYAnchor constraintEqualToAnchor:filesBtn.centerYAnchor],
+                    [connBtn.trailingAnchor constraintEqualToAnchor:filesBtn.leadingAnchor constant:-6],
+                    [connBtn.widthAnchor constraintEqualToConstant:78],
+                    [connBtn.heightAnchor constraintEqualToConstant:26],
+
+                    [idLbl.centerYAnchor constraintEqualToAnchor:filesBtn.centerYAnchor],
+                    [idLbl.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
+                    [idLbl.trailingAnchor constraintLessThanOrEqualToAnchor:connBtn.leadingAnchor constant:-6]
+                ]];
+            } else {
+                NDPillButton* wakeBtn = [NDPillButton buttonWithTitle:@"Wake PC"
+                                                               symbol:nil
+                                                                style:NDButtonStyleSecondaryDark
+                                                               target:self
+                                                               action:@selector(gridWakeClicked:)];
+                wakeBtn.tag = static_cast<NSInteger>(idx);
+                wakeBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
+                wakeBtn.enabled = !d.mac_address.empty();
+                wakeBtn.toolTip = d.mac_address.empty()
+                    ? @"MAC address unavailable yet — connect once while online"
+                    : [NSString stringWithFormat:@"Send Wake-on-LAN magic packet to %@", safeNSString(d.mac_address)];
+                wakeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+                NDPillButton* rmBtn = [NDPillButton buttonWithTitle:@"×"
+                                                             symbol:nil
+                                                              style:NDButtonStyleSecondaryDark
+                                                             target:self
+                                                             action:@selector(gridUnpairClicked:)];
+                rmBtn.tag = static_cast<NSInteger>(idx);
+                rmBtn.toolTip = @"Remove saved device";
+                rmBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+                [cv addSubview:wakeBtn];
+                [cv addSubview:rmBtn];
+
+                [cons addObjectsFromArray:@[
+                    [rmBtn.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:10],
+                    [rmBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-12],
+                    [rmBtn.widthAnchor constraintEqualToConstant:26],
+                    [rmBtn.heightAnchor constraintEqualToConstant:26],
+                    [rmBtn.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-11],
+
+                    [wakeBtn.centerYAnchor constraintEqualToAnchor:rmBtn.centerYAnchor],
+                    [wakeBtn.trailingAnchor constraintEqualToAnchor:rmBtn.leadingAnchor constant:-6],
+                    [wakeBtn.widthAnchor constraintEqualToConstant:80],
+                    [wakeBtn.heightAnchor constraintEqualToConstant:26],
+
+                    [idLbl.centerYAnchor constraintEqualToAnchor:rmBtn.centerYAnchor],
+                    [idLbl.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
+                    [idLbl.trailingAnchor constraintLessThanOrEqualToAnchor:wakeBtn.leadingAnchor constant:-6]
+                ]];
+            }
+
+            [NSLayoutConstraint activateConstraints:cons];
+            [row addArrangedSubview:card];
+        }
+
+        [_deviceCardsStack addArrangedSubview:row];
     }
+}
+
+// ============================================================================
+// Page 2: Remote Relay (Phase 2 P2P / TURN Preview)
+// ============================================================================
+- (NSView*)buildRemoteRelayPage {
+    NSView* page = [[NSView alloc] init];
+
+    NSTextField* hdr = [NSTextField labelWithString:@"Remote Relay"];
+    hdr.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
+    hdr.textColor = kTextPrimary();
+    hdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [page addSubview:hdr];
+
+    NSBox* pill = [self makeCardBoxWithBg:kCyanBg() radius:12.0 borderColor:kCyanBdr()];
+    [page addSubview:pill];
+    NSTextField* pillLbl = [NSTextField labelWithString:@"Phase 2 Preview"];
+    pillLbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    pillLbl.textColor = kCyanText();
+    pillLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill.contentView addSubview:pillLbl];
+
+    NSTextField* sub = [NSTextField labelWithString:@"P2P UDP hole punching & end-to-end encrypted relay (Direct LAN UDP active now)"];
+    sub.font = [NSFont systemFontOfSize:11.5];
+    sub.textColor = kTextMuted();
+    sub.lineBreakMode = NSLineBreakByTruncatingTail;
+    sub.translatesAutoresizingMaskIntoConstraints = NO;
+    [sub setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [page addSubview:sub];
+
+    // Card 1: Your Remote Identity
+    NSBox* idBox = [self makeCardBox];
+    [page addSubview:idBox];
+    NSView* icv = idBox.contentView;
+
+    NSTextField* idKicker = [self makeSectionKicker:@"YOUR REMOTE ID"];
+    NSTextField* idVal = [NSTextField labelWithString:safeNSString(_remoteIdStr)];
+    idVal.font = [NSFont monospacedSystemFontOfSize:20 weight:NSFontWeightHeavy];
+    idVal.textColor = kTextPrimary();
+    idVal.lineBreakMode = NSLineBreakByTruncatingTail;
+    idVal.translatesAutoresizingMaskIntoConstraints = NO;
+    [idVal setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                    forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    std::string macStr = novadesk::get_local_primary_mac();
+    NSTextField* idDesc = [NSTextField labelWithString:[NSString stringWithFormat:
+        @"X25519 Fingerprint · Wake-on-LAN MAC: %@ · Direct UDP Port 47989",
+        macStr.empty() ? @"Unavailable" : safeNSString(macStr)]];
+    idDesc.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    idDesc.textColor = kTextMono();
+    idDesc.lineBreakMode = NSLineBreakByTruncatingTail;
+    idDesc.translatesAutoresizingMaskIntoConstraints = NO;
+    [idDesc setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NDPillButton* copyBtn = [NDPillButton buttonWithTitle:@"Copy ID"
+                                                   symbol:@"doc.on.doc"
+                                                    style:NDButtonStyleSecondaryDark
+                                                   target:self
+                                                   action:@selector(copyRemoteIdClicked:)];
+    copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [icv addSubview:idKicker];
+    [icv addSubview:idVal];
+    [icv addSubview:idDesc];
+    [icv addSubview:copyBtn];
+
+    // Card 2: Relay Coordinator Endpoint
+    NSBox* relayBox = [self makeCardBox];
+    [page addSubview:relayBox];
+    NSView* rcv = relayBox.contentView;
+
+    NSTextField* rKicker = [self makeSectionKicker:@"SIGNALING & RELAY COORDINATOR"];
+    _relayServerField = [self makeDarkTextFieldWithPlaceholder:@"relay.ragudesk.net:47990 (or self-hosted IP:port)"
+                                                          font:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium]];
+    NSString* savedEndpoint = [[NSUserDefaults standardUserDefaults] stringForKey:@"pref_relay_endpoint"];
+    if (savedEndpoint.length > 0) _relayServerField.stringValue = savedEndpoint;
+    _relayServerField.delegate = self;
+
+    _relayStatusLabel = [NSTextField labelWithString:
+        @"LAN Discovery & Direct UDP streaming are active. WAN NAT traversal & multi-hop QUIC/UDP relay activate in Phase 2."];
+    _relayStatusLabel.font = [NSFont systemFontOfSize:11.5];
+    _relayStatusLabel.textColor = kTextSec();
+    _relayStatusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _relayStatusLabel.maximumNumberOfLines = 2;
+    _relayStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [rcv addSubview:rKicker];
+    [rcv addSubview:_relayServerField];
+    [rcv addSubview:_relayStatusLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [hdr.topAnchor constraintEqualToAnchor:page.topAnchor constant:24],
+        [hdr.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+
+        [pill.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [pill.leadingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:12],
+        [pill.heightAnchor constraintEqualToConstant:24],
+        [pillLbl.topAnchor constraintEqualToAnchor:pill.contentView.topAnchor constant:4],
+        [pillLbl.bottomAnchor constraintEqualToAnchor:pill.contentView.bottomAnchor constant:-4],
+        [pillLbl.leadingAnchor constraintEqualToAnchor:pill.contentView.leadingAnchor constant:10],
+        [pillLbl.trailingAnchor constraintEqualToAnchor:pill.contentView.trailingAnchor constant:-10],
+
+        [sub.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:4],
+        [sub.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [sub.trailingAnchor constraintLessThanOrEqualToAnchor:page.trailingAnchor constant:-24],
+
+        [idBox.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:18],
+        [idBox.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [idBox.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+
+        [idKicker.topAnchor constraintEqualToAnchor:icv.topAnchor constant:16],
+        [idKicker.leadingAnchor constraintEqualToAnchor:icv.leadingAnchor constant:18],
+
+        [idVal.topAnchor constraintEqualToAnchor:idKicker.bottomAnchor constant:8],
+        [idVal.leadingAnchor constraintEqualToAnchor:icv.leadingAnchor constant:18],
+        [idVal.trailingAnchor constraintLessThanOrEqualToAnchor:copyBtn.leadingAnchor constant:-12],
+
+        [copyBtn.centerYAnchor constraintEqualToAnchor:idVal.centerYAnchor],
+        [copyBtn.trailingAnchor constraintEqualToAnchor:icv.trailingAnchor constant:-18],
+        [copyBtn.widthAnchor constraintEqualToConstant:96],
+        [copyBtn.heightAnchor constraintEqualToConstant:30],
+
+        [idDesc.topAnchor constraintEqualToAnchor:idVal.bottomAnchor constant:8],
+        [idDesc.leadingAnchor constraintEqualToAnchor:icv.leadingAnchor constant:18],
+        [idDesc.trailingAnchor constraintLessThanOrEqualToAnchor:icv.trailingAnchor constant:-18],
+        [idDesc.bottomAnchor constraintEqualToAnchor:icv.bottomAnchor constant:-16],
+
+        [relayBox.topAnchor constraintEqualToAnchor:idBox.bottomAnchor constant:14],
+        [relayBox.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [relayBox.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+
+        [rKicker.topAnchor constraintEqualToAnchor:rcv.topAnchor constant:16],
+        [rKicker.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:18],
+
+        [_relayServerField.topAnchor constraintEqualToAnchor:rKicker.bottomAnchor constant:10],
+        [_relayServerField.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:18],
+        [_relayServerField.trailingAnchor constraintEqualToAnchor:rcv.trailingAnchor constant:-18],
+        [_relayServerField.heightAnchor constraintEqualToConstant:32],
+
+        [_relayStatusLabel.topAnchor constraintEqualToAnchor:_relayServerField.bottomAnchor constant:10],
+        [_relayStatusLabel.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:18],
+        [_relayStatusLabel.trailingAnchor constraintEqualToAnchor:rcv.trailingAnchor constant:-18],
+        [_relayStatusLabel.bottomAnchor constraintEqualToAnchor:rcv.bottomAnchor constant:-16]
+    ]];
+
+    return page;
 }
 
 // ============================================================================
@@ -1705,12 +2955,16 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
     auto ips = novadesk::get_local_lan_ips();
     NSString* lanIp = ips.empty() ? @"127.0.0.1" : safeNSString(ips[0]);
-    NSString* subStr = [NSString stringWithFormat:@"%@  ·  ~/Downloads/RaguDesk", lanIp];
+    NSString* subStr = [NSString stringWithFormat:@"%@  ·  %@",
+                        safeNSString(_remoteIdStr), lanIp];
 
     _hostSubLabel = [NSTextField labelWithString:subStr];
     _hostSubLabel.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
     _hostSubLabel.textColor = kTextMono();
+    _hostSubLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _hostSubLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_hostSubLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
     [page addSubview:_hostSubLabel];
 
     _hostToggleBtn = [NDPillButton buttonWithTitle:@"Start Mac Host"
@@ -1782,11 +3036,13 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSView* pinSep = [self makeHairline];
     [phv addSubview:pinSep];
 
-    NSTextField* pinFootIp = [NSTextField labelWithString:subStr];
+    NSTextField* pinFootIp = [NSTextField labelWithString:@"One-time pairing PIN  ·  ~/Downloads/RaguDesk"];
     pinFootIp.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
     pinFootIp.textColor = kTextMono();
     pinFootIp.lineBreakMode = NSLineBreakByTruncatingTail;
     pinFootIp.translatesAutoresizingMaskIntoConstraints = NO;
+    [pinFootIp setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
     [phv addSubview:pinFootIp];
 
     auto pairedCnt = novadesk::list_trusted_clients().size();
@@ -1795,6 +3051,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _hostPairedLabel.font = [NSFont systemFontOfSize:11.5];
     _hostPairedLabel.textColor = kTextMuted();
     _hostPairedLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_hostPairedLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
     [phv addSubview:_hostPairedLabel];
 
     _hostRevokeBtn = [NDPillButton buttonWithTitle:@"Revoke"
@@ -1821,6 +3079,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _hostStatusLabel.textColor = kTextMono();
     _hostStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _hostStatusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_hostStatusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
     [ccv addSubview:_hostStatusLabel];
 
     _hostDisconnectBtn = [NDPillButton buttonWithTitle:@"Disconnect"
@@ -1876,6 +3136,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSView* pcv = permCard.contentView;
 
     NSTextField* permKicker = [self makeSectionKicker:@"MACOS HOST ENGINE · SCREENCAPTUREKIT + VIDEOTOOLBOX"];
+    permKicker.lineBreakMode = NSLineBreakByTruncatingTail;
+    [permKicker setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
     [pcv addSubview:permKicker];
 
     NSTextField* scrKey = [NSTextField labelWithString:@"Screen Recording"];
@@ -1887,7 +3150,6 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _permScreenLabel = [NSTextField labelWithString:@"Checking..."];
     _permScreenLabel.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
     _permScreenLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [pcv addSubview:_permScreenLabel];
 
     _permScreenBtn = [NDPillButton buttonWithTitle:@"Grant"
                                             symbol:nil
@@ -1929,6 +3191,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
         [_hostSubLabel.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:3],
         [_hostSubLabel.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [_hostSubLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_hostToggleBtn.leadingAnchor constant:-12],
 
         [_hostToggleBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor constant:6],
         [_hostToggleBtn.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
@@ -1952,6 +3215,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [_hostNewPinBtn.heightAnchor constraintEqualToConstant:32],
 
         [copyPinBtn.centerYAnchor constraintEqualToAnchor:keycapStack.centerYAnchor],
+        [copyPinBtn.leadingAnchor constraintGreaterThanOrEqualToAnchor:keycapStack.trailingAnchor constant:12],
         [copyPinBtn.trailingAnchor constraintEqualToAnchor:_hostNewPinBtn.leadingAnchor constant:-8],
         [copyPinBtn.widthAnchor constraintEqualToConstant:68],
         [copyPinBtn.heightAnchor constraintEqualToConstant:32],
@@ -2006,11 +3270,13 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
         [permKicker.topAnchor constraintEqualToAnchor:pcv.topAnchor constant:14],
         [permKicker.leadingAnchor constraintEqualToAnchor:pcv.leadingAnchor constant:16],
+        [permKicker.trailingAnchor constraintLessThanOrEqualToAnchor:pcv.trailingAnchor constant:-16],
 
         [scrKey.topAnchor constraintEqualToAnchor:permKicker.bottomAnchor constant:11],
         [scrKey.leadingAnchor constraintEqualToAnchor:pcv.leadingAnchor constant:16],
 
         [scrRight.centerYAnchor constraintEqualToAnchor:scrKey.centerYAnchor],
+        [scrRight.leadingAnchor constraintGreaterThanOrEqualToAnchor:scrKey.trailingAnchor constant:10],
         [scrRight.trailingAnchor constraintEqualToAnchor:pcv.trailingAnchor constant:-16],
 
         [axKey.topAnchor constraintEqualToAnchor:scrKey.bottomAnchor constant:10],
@@ -2018,6 +3284,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [axKey.bottomAnchor constraintEqualToAnchor:pcv.bottomAnchor constant:-14],
 
         [_permAxLabel.centerYAnchor constraintEqualToAnchor:axKey.centerYAnchor],
+        [_permAxLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:axKey.trailingAnchor constant:10],
         [_permAxLabel.trailingAnchor constraintEqualToAnchor:pcv.trailingAnchor constant:-16]
     ]];
 
@@ -2039,11 +3306,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSTextField* sub = [NSTextField labelWithString:@"VideoToolbox hardware encoding, display matching & input"];
     sub.font = [NSFont systemFontOfSize:11.5];
     sub.textColor = kTextMuted();
+    sub.lineBreakMode = NSLineBreakByTruncatingTail;
     sub.translatesAutoresizingMaskIntoConstraints = NO;
+    [sub setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
     [page addSubview:sub];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
     scroll.drawsBackground = NO;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:scroll];
@@ -2125,12 +3396,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSTextField* customLbl = [NSTextField labelWithString:@"Custom Size"];
     customLbl.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     customLbl.textColor = kTextSec();
-    [customLbl.widthAnchor constraintEqualToConstant:156].active = YES;
+    [customLbl.widthAnchor constraintEqualToConstant:152].active = YES;
     NSTextField* xLbl = [NSTextField labelWithString:@"×"];
     xLbl.textColor = kTextSec();
     NSTextField* hintLbl = [NSTextField labelWithString:@"(640–4096 × 480–2160)"];
     hintLbl.font = [NSFont systemFontOfSize:11];
     hintLbl.textColor = kTextMuted();
+    hintLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    [hintLbl setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
     NSStackView* customRowStack = [NSStackView stackViewWithViews:@[customLbl, _customWField, xLbl, _customHField, hintLbl]];
     customRowStack.spacing = 8;
     _customResRow = customRowStack;
@@ -2149,8 +3423,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         NSTextField* tf = [NSTextField labelWithString:l];
         tf.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
         tf.textColor = kTextSec();
-        [tf.widthAnchor constraintEqualToConstant:156].active = YES;
-        [v.widthAnchor constraintEqualToConstant:305].active = YES;
+        [tf.widthAnchor constraintEqualToConstant:152].active = YES;
+        [v.widthAnchor constraintEqualToConstant:280].active = YES;
         NSStackView* r = [NSStackView stackViewWithViews:@[tf, v]];
         r.spacing = 12;
         [parent addArrangedSubview:r];
@@ -2158,8 +3432,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     addPair(vStack, @"Video Codec", _codecPopup);
     addPair(vStack, @"Target Refresh Rate", _fpsPopup);
 
-    [_bitrateSlider.widthAnchor constraintEqualToConstant:305].active = YES;
-    [_bitrateLabel.widthAnchor constraintEqualToConstant:156].active = YES;
+    [_bitrateSlider.widthAnchor constraintEqualToConstant:280].active = YES;
+    [_bitrateLabel.widthAnchor constraintEqualToConstant:152].active = YES;
     NSStackView* brRow = [NSStackView stackViewWithViews:@[_bitrateLabel, _bitrateSlider]];
     brRow.spacing = 12;
     [vStack addArrangedSubview:brRow];
@@ -2185,6 +3459,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         lbl.textColor = kTextBody();
         lbl.lineBreakMode = NSLineBreakByTruncatingTail;
         lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        [lbl setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
         [r addSubview:lbl];
         [r addSubview:sw];
         [NSLayoutConstraint activateConstraints:@[
@@ -2223,10 +3499,13 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSTextField* dirVal = [NSTextField labelWithString:@"~/Downloads/RaguDesk"];
     dirVal.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
     dirVal.textColor = kTextMono();
+    dirVal.lineBreakMode = NSLineBreakByTruncatingMiddle;
     dirVal.translatesAutoresizingMaskIntoConstraints = NO;
+    [dirVal setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     NDPillButton* openDlBtn = [NDPillButton buttonWithTitle:@"Open Folder"
-                                                     symbol:@"folder.fill"
+                                                     symbol:@"folder"
                                                       style:NDButtonStyleSecondaryDark
                                                      target:self
                                                      action:@selector(openDownloadsFolderClicked:)];
@@ -2240,12 +3519,54 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [dirKey.centerYAnchor constraintEqualToAnchor:dirRow.centerYAnchor],
         [openDlBtn.trailingAnchor constraintEqualToAnchor:dirRow.trailingAnchor],
         [openDlBtn.centerYAnchor constraintEqualToAnchor:dirRow.centerYAnchor],
-        [openDlBtn.widthAnchor constraintEqualToConstant:124],
+        [openDlBtn.widthAnchor constraintEqualToConstant:122],
         [openDlBtn.heightAnchor constraintEqualToConstant:28],
+        [dirVal.leadingAnchor constraintGreaterThanOrEqualToAnchor:dirKey.trailingAnchor constant:10],
         [dirVal.trailingAnchor constraintEqualToAnchor:openDlBtn.leadingAnchor constant:-10],
         [dirVal.centerYAnchor constraintEqualToAnchor:dirRow.centerYAnchor]
     ]];
     [aStack addArrangedSubview:dirRow];
+    [aStack addArrangedSubview:[self makeHairline]];
+
+    std::string localMac = novadesk::get_local_primary_mac();
+    NSView* nodeRow = [[NSView alloc] init];
+    nodeRow.translatesAutoresizingMaskIntoConstraints = NO;
+    NSTextField* nodeKey = [NSTextField labelWithString:@"Local Node Identity"];
+    nodeKey.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
+    nodeKey.textColor = kTextSec();
+    nodeKey.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSTextField* nodeVal = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ · %@",
+        safeNSString(_remoteIdStr), localMac.empty() ? @"MAC N/A" : safeNSString(localMac)]];
+    nodeVal.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    nodeVal.textColor = kTextMono();
+    nodeVal.lineBreakMode = NSLineBreakByTruncatingTail;
+    nodeVal.translatesAutoresizingMaskIntoConstraints = NO;
+    [nodeVal setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                      forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    NDPillButton* nodeCopyBtn = [NDPillButton buttonWithTitle:@"Copy ID"
+                                                       symbol:nil
+                                                        style:NDButtonStyleSecondaryDark
+                                                       target:self
+                                                       action:@selector(copyRemoteIdClicked:)];
+    nodeCopyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [nodeRow addSubview:nodeKey];
+    [nodeRow addSubview:nodeVal];
+    [nodeRow addSubview:nodeCopyBtn];
+    [NSLayoutConstraint activateConstraints:@[
+        [nodeRow.heightAnchor constraintEqualToConstant:30],
+        [nodeKey.leadingAnchor constraintEqualToAnchor:nodeRow.leadingAnchor],
+        [nodeKey.centerYAnchor constraintEqualToAnchor:nodeRow.centerYAnchor],
+        [nodeCopyBtn.trailingAnchor constraintEqualToAnchor:nodeRow.trailingAnchor],
+        [nodeCopyBtn.centerYAnchor constraintEqualToAnchor:nodeRow.centerYAnchor],
+        [nodeCopyBtn.widthAnchor constraintEqualToConstant:84],
+        [nodeCopyBtn.heightAnchor constraintEqualToConstant:28],
+        [nodeVal.leadingAnchor constraintGreaterThanOrEqualToAnchor:nodeKey.trailingAnchor constant:10],
+        [nodeVal.trailingAnchor constraintEqualToAnchor:nodeCopyBtn.leadingAnchor constant:-10],
+        [nodeVal.centerYAnchor constraintEqualToAnchor:nodeRow.centerYAnchor]
+    ]];
+    [aStack addArrangedSubview:nodeRow];
 
     [NSLayoutConstraint activateConstraints:@[
         [hdr.topAnchor constraintEqualToAnchor:page.topAnchor constant:26],
@@ -2253,12 +3574,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
         [sub.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:3],
         [sub.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [sub.trailingAnchor constraintLessThanOrEqualToAnchor:page.trailingAnchor constant:-24],
 
         [scroll.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:14],
         [scroll.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
         [scroll.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
         [scroll.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-16],
 
+        [doc.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
+        [doc.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
         [doc.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
 
         [videoBox.topAnchor constraintEqualToAnchor:doc.topAnchor],
@@ -2285,33 +3609,44 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 }
 
 // ============================================================================
-// Right Drawer: File Transfers (Collapsible 288pt panel matching Linux)
+// Right Drawer: File Transfers (Collapsible 292pt panel matching Linux)
 // ============================================================================
 - (NSView*)buildFileTransfersDrawer {
     NSView* drawer = [[NSView alloc] init];
     drawer.wantsLayer = YES;
     drawer.layer.backgroundColor = kBgSidebar().CGColor;
+    drawer.layer.masksToBounds = YES;
     drawer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // Fixed-width inner container prevents AutoLayout conflicts when drawer collapses to 0pt
+    NSView* inner = [[NSView alloc] init];
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [drawer addSubview:inner];
 
     NSView* leftBorder = [[NSView alloc] init];
     leftBorder.wantsLayer = YES;
     leftBorder.layer.backgroundColor = kBorderHair(0.08).CGColor;
     leftBorder.translatesAutoresizingMaskIntoConstraints = NO;
-    [drawer addSubview:leftBorder];
+    [inner addSubview:leftBorder];
+
+    NSImageView* hdrIcon = [[NSImageView alloc] init];
+    if (@available(macOS 11.0, *)) {
+        hdrIcon.image = [NSImage imageWithSystemSymbolName:@"doc.text" accessibilityDescription:@"File Transfers"];
+        hdrIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+    }
+    if (@available(macOS 10.14, *)) {
+        hdrIcon.contentTintColor = kTextSec();
+    }
+    hdrIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [inner addSubview:hdrIcon];
 
     NSTextField* title = [NSTextField labelWithString:@"File Transfers"];
     title.font = [NSFont systemFontOfSize:15 weight:NSFontWeightBold];
     title.textColor = kTextPrimary();
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    [drawer addSubview:title];
+    [inner addSubview:title];
 
-    NSTextField* sub = [NSTextField labelWithString:@"Historial y progreso"];
-    sub.font = [NSFont systemFontOfSize:11.5];
-    sub.textColor = kTextMuted();
-    sub.translatesAutoresizingMaskIntoConstraints = NO;
-    [drawer addSubview:sub];
-
-    NDIconButton* btnFolder = [NDIconButton iconButtonWithSymbol:@"folder.fill"
+    NDIconButton* btnFolder = [NDIconButton iconButtonWithSymbol:@"folder"
                                                          tooltip:@"Open ~/Downloads/RaguDesk"
                                                           target:self
                                                           action:@selector(openDownloadsFolderClicked:)];
@@ -2319,14 +3654,15 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                                                         tooltip:@"Hide File Transfers"
                                                          target:self
                                                          action:@selector(hideDrawerClicked:)];
-    [drawer addSubview:btnFolder];
-    [drawer addSubview:btnClose];
+    [inner addSubview:btnFolder];
+    [inner addSubview:btnClose];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
+    scroll.autohidesScrollers = YES;
     scroll.drawsBackground = NO;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [drawer addSubview:scroll];
+    [inner addSubview:scroll];
 
     NDFlippedView* doc = [[NDFlippedView alloc] init];
     doc.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2339,12 +3675,12 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     _transfersStack.translatesAutoresizingMaskIntoConstraints = NO;
     [doc addSubview:_transfersStack];
 
-    _drawerHintLabel = [NSTextField labelWithString:@"E2EE SHA-256 verified transfers"];
+    _drawerHintLabel = [NSTextField labelWithString:@""];
     _drawerHintLabel.font = [NSFont systemFontOfSize:11];
     _drawerHintLabel.textColor = kTextMuted();
     _drawerHintLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _drawerHintLabel.hidden = YES;
     _drawerHintLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [drawer addSubview:_drawerHintLabel];
 
     __weak NDAppDelegate* weakSelf = self;
     _dropZone = [[NDDropZoneView alloc] initWithFrame:NSZeroRect];
@@ -2359,44 +3695,101 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
             [s sendLocalPathFromDrawer:p];
         }
     };
-    [drawer addSubview:_dropZone];
+
+    // Pinned bottom "Your Remote ID" quick-copy card
+    NSBox* remoteIdBox = [self makeCardBoxWithBg:kBgSurface() radius:10.0 borderColor:kBorderHair(0.08)];
+    NSView* rcv = remoteIdBox.contentView;
+
+    NSTextField* ridHdr = [NSTextField labelWithString:@"Your Remote ID"];
+    ridHdr.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    ridHdr.textColor = kTextMuted();
+    ridHdr.lineBreakMode = NSLineBreakByTruncatingTail;
+    ridHdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [ridHdr setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                     forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    _drawerRemoteIdLabel = [NSTextField labelWithString:safeNSString(_remoteIdStr)];
+    _drawerRemoteIdLabel.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightBold];
+    _drawerRemoteIdLabel.textColor = kTextPrimary();
+    _drawerRemoteIdLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _drawerRemoteIdLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_drawerRemoteIdLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                                   forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    _drawerCopyIdBtn = [NDPillButton buttonWithTitle:@"Copy"
+                                              symbol:nil
+                                               style:NDButtonStyleSecondaryDark
+                                              target:self
+                                              action:@selector(copyRemoteIdClicked:)];
+    _drawerCopyIdBtn.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+    _drawerCopyIdBtn.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [rcv addSubview:ridHdr];
+    [rcv addSubview:_drawerRemoteIdLabel];
+    [rcv addSubview:_drawerCopyIdBtn];
+
+    NSStackView* bottomStack = [NSStackView stackViewWithViews:@[_drawerHintLabel, _dropZone, remoteIdBox]];
+    bottomStack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    bottomStack.alignment = NSLayoutAttributeWidth;
+    bottomStack.spacing = 10;
+    bottomStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [inner addSubview:bottomStack];
 
     [NSLayoutConstraint activateConstraints:@[
-        [leftBorder.topAnchor constraintEqualToAnchor:drawer.topAnchor],
-        [leftBorder.bottomAnchor constraintEqualToAnchor:drawer.bottomAnchor],
-        [leftBorder.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor],
+        [inner.topAnchor constraintEqualToAnchor:drawer.topAnchor],
+        [inner.bottomAnchor constraintEqualToAnchor:drawer.bottomAnchor],
+        [inner.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor],
+        [inner.widthAnchor constraintEqualToConstant:292],
+
+        [leftBorder.topAnchor constraintEqualToAnchor:inner.topAnchor],
+        [leftBorder.bottomAnchor constraintEqualToAnchor:inner.bottomAnchor],
+        [leftBorder.leadingAnchor constraintEqualToAnchor:inner.leadingAnchor],
         [leftBorder.widthAnchor constraintEqualToConstant:1],
 
-        [title.topAnchor constraintEqualToAnchor:drawer.topAnchor constant:26],
-        [title.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor constant:16],
+        [hdrIcon.leadingAnchor constraintEqualToAnchor:inner.leadingAnchor constant:16],
+        [hdrIcon.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [hdrIcon.widthAnchor constraintEqualToConstant:16],
+        [hdrIcon.heightAnchor constraintEqualToConstant:16],
 
-        [sub.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:2],
-        [sub.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor constant:16],
+        [title.topAnchor constraintEqualToAnchor:inner.topAnchor constant:24],
+        [title.leadingAnchor constraintEqualToAnchor:hdrIcon.trailingAnchor constant:7],
 
-        [btnClose.centerYAnchor constraintEqualToAnchor:title.centerYAnchor constant:2],
-        [btnClose.trailingAnchor constraintEqualToAnchor:drawer.trailingAnchor constant:-14],
+        [btnClose.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [btnClose.trailingAnchor constraintEqualToAnchor:inner.trailingAnchor constant:-14],
 
         [btnFolder.centerYAnchor constraintEqualToAnchor:btnClose.centerYAnchor],
         [btnFolder.trailingAnchor constraintEqualToAnchor:btnClose.leadingAnchor constant:-4],
 
-        [scroll.topAnchor constraintEqualToAnchor:sub.bottomAnchor constant:12],
-        [scroll.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor constant:14],
-        [scroll.trailingAnchor constraintEqualToAnchor:drawer.trailingAnchor constant:-14],
-        [scroll.bottomAnchor constraintEqualToAnchor:_drawerHintLabel.topAnchor constant:-10],
+        [scroll.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:14],
+        [scroll.leadingAnchor constraintEqualToAnchor:inner.leadingAnchor constant:14],
+        [scroll.trailingAnchor constraintEqualToAnchor:inner.trailingAnchor constant:-14],
+        [scroll.bottomAnchor constraintEqualToAnchor:bottomStack.topAnchor constant:-10],
 
+        [doc.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
+        [doc.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
         [doc.widthAnchor constraintEqualToAnchor:scroll.contentView.widthAnchor],
         [_transfersStack.topAnchor constraintEqualToAnchor:doc.topAnchor],
         [_transfersStack.leadingAnchor constraintEqualToAnchor:doc.leadingAnchor],
         [_transfersStack.trailingAnchor constraintEqualToAnchor:doc.trailingAnchor],
         [_transfersStack.bottomAnchor constraintEqualToAnchor:doc.bottomAnchor],
 
-        [_drawerHintLabel.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor constant:14],
-        [_drawerHintLabel.trailingAnchor constraintEqualToAnchor:drawer.trailingAnchor constant:-14],
-        [_drawerHintLabel.bottomAnchor constraintEqualToAnchor:_dropZone.topAnchor constant:-7],
+        [bottomStack.leadingAnchor constraintEqualToAnchor:inner.leadingAnchor constant:14],
+        [bottomStack.trailingAnchor constraintEqualToAnchor:inner.trailingAnchor constant:-14],
+        [bottomStack.bottomAnchor constraintEqualToAnchor:inner.bottomAnchor constant:-14],
 
-        [_dropZone.leadingAnchor constraintEqualToAnchor:drawer.leadingAnchor constant:14],
-        [_dropZone.trailingAnchor constraintEqualToAnchor:drawer.trailingAnchor constant:-14],
-        [_dropZone.bottomAnchor constraintEqualToAnchor:drawer.bottomAnchor constant:-14]
+        [ridHdr.topAnchor constraintEqualToAnchor:rcv.topAnchor constant:9],
+        [ridHdr.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:12],
+        [ridHdr.trailingAnchor constraintLessThanOrEqualToAnchor:_drawerCopyIdBtn.leadingAnchor constant:-8],
+
+        [_drawerRemoteIdLabel.topAnchor constraintEqualToAnchor:ridHdr.bottomAnchor constant:2],
+        [_drawerRemoteIdLabel.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:12],
+        [_drawerRemoteIdLabel.trailingAnchor constraintLessThanOrEqualToAnchor:_drawerCopyIdBtn.leadingAnchor constant:-8],
+        [_drawerRemoteIdLabel.bottomAnchor constraintEqualToAnchor:rcv.bottomAnchor constant:-9],
+
+        [_drawerCopyIdBtn.centerYAnchor constraintEqualToAnchor:rcv.centerYAnchor],
+        [_drawerCopyIdBtn.trailingAnchor constraintEqualToAnchor:rcv.trailingAnchor constant:-10],
+        [_drawerCopyIdBtn.widthAnchor constraintEqualToConstant:58],
+        [_drawerCopyIdBtn.heightAnchor constraintEqualToConstant:26]
     ]];
 
     return drawer;
@@ -2510,6 +3903,12 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         copy = _transfers;
     }
 
+    NSInteger activeCount = 0;
+    for (const auto& t : copy) {
+        if (!t.completed && !t.failed) activeCount++;
+    }
+    _navTransfers.badgeCount = (activeCount > 0) ? activeCount : static_cast<NSInteger>(std::min<size_t>(copy.size(), 99));
+
     if (copy.empty()) {
         NSTextField* empty = [NSTextField labelWithString:@"No recent transfers yet.\nReceived files appear here automatically."];
         empty.font = [NSFont systemFontOfSize:11.5];
@@ -2529,45 +3928,66 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         NSView* cv = card.contentView;
 
         NSTextField* arrow = [NSTextField labelWithString:(t.incoming ? @"↓" : @"↑")];
-        arrow.font = [NSFont systemFontOfSize:13 weight:NSFontWeightHeavy];
-        arrow.textColor = t.incoming ? kCoralEnd() : kEmerald();
+        arrow.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
+        arrow.textColor = t.incoming ? kTextSec() : kEmerald();
         arrow.translatesAutoresizingMaskIntoConstraints = NO;
+        [arrow setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
 
         NSTextField* fname = [NSTextField labelWithString:safeNSString(t.filename)];
         fname.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
         fname.textColor = kTextBody();
         fname.lineBreakMode = NSLineBreakByTruncatingMiddle;
         fname.translatesAutoresizingMaskIntoConstraints = NO;
+        [fname setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
 
         NSString* speedStr = (!t.completed && !t.failed && t.speedMBps > 0.05)
             ? [NSString stringWithFormat:@"%.1f MB/s", t.speedMBps]
             : formatByteCount(t.totalBytes);
         NSTextField* speed = [NSTextField labelWithString:speedStr];
-        speed.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+        speed.font = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightRegular];
         speed.textColor = kTextSec();
         speed.translatesAutoresizingMaskIntoConstraints = NO;
+        [speed setContentCompressionResistancePriority:NSLayoutPriorityRequired
+                                        forOrientation:NSLayoutConstraintOrientationHorizontal];
 
         double frac = t.completed ? 1.0 : ((t.totalBytes > 0) ? static_cast<double>(t.bytesDone) / static_cast<double>(t.totalBytes) : 0.0);
         frac = std::clamp(frac, 0.0, 1.0);
         NDProgressBarView* pb = [[NDProgressBarView alloc] initWithFrame:NSZeroRect];
         pb.fraction = frac;
 
+        NSImageView* checkIcon = nil;
         NSTextField* status = nil;
         if (t.failed) {
             status = [NSTextField labelWithString:@"Transfer failed"];
             status.textColor = kFailRed();
             status.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
         } else if (t.completed) {
-            status = [NSTextField labelWithString:@"✓ 100% Completed"];
-            status.textColor = kEmerald();
-            status.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
+            checkIcon = [[NSImageView alloc] init];
+            if (@available(macOS 11.0, *)) {
+                checkIcon.image = [NSImage imageWithSystemSymbolName:@"checkmark.circle.fill"
+                                            accessibilityDescription:@"Verified"];
+                checkIcon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12 weight:NSFontWeightMedium];
+            }
+            if (@available(macOS 10.14, *)) {
+                checkIcon.contentTintColor = kEmerald();
+            }
+            checkIcon.translatesAutoresizingMaskIntoConstraints = NO;
+            [cv addSubview:checkIcon];
+
+            status = [NSTextField labelWithString:@"100% Verified"];
+            status.textColor = kTextSec();
+            status.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
         } else {
-            status = [NSTextField labelWithString:[NSString stringWithFormat:@"%.0f%% transferring", frac * 100.0]];
+            status = [NSTextField labelWithString:[NSString stringWithFormat:@"%.0f%% · SHA-256", frac * 100.0]];
             status.textColor = kTextMuted();
             status.font = [NSFont systemFontOfSize:11];
         }
         status.lineBreakMode = NSLineBreakByTruncatingTail;
         status.translatesAutoresizingMaskIntoConstraints = NO;
+        [status setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                         forOrientation:NSLayoutConstraintOrientationHorizontal];
 
         [cv addSubview:arrow];
         [cv addSubview:fname];
@@ -2577,18 +3997,19 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
         NDPillButton* openBtn = nil;
         if (t.completed) {
-            openBtn = [NDPillButton buttonWithTitle:@"Open Folder"
+            openBtn = [NDPillButton buttonWithTitle:@"Open"
                                              symbol:nil
                                               style:NDButtonStyleSecondaryDark
                                              target:self
                                              action:@selector(openTransferFolderClicked:)];
             openBtn.tag = static_cast<NSInteger>(i);
             openBtn.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+            openBtn.toolTip = @"Reveal file in Finder";
             openBtn.translatesAutoresizingMaskIntoConstraints = NO;
             [cv addSubview:openBtn];
         }
 
-        [NSLayoutConstraint activateConstraints:@[
+        NSMutableArray<NSLayoutConstraint*>* tcons = [NSMutableArray arrayWithArray:@[
             [arrow.topAnchor constraintEqualToAnchor:cv.topAnchor constant:9],
             [arrow.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10],
 
@@ -2604,21 +4025,33 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
             [pb.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-10],
 
             [status.topAnchor constraintEqualToAnchor:pb.bottomAnchor constant:7],
-            [status.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10],
             [status.bottomAnchor constraintEqualToAnchor:cv.bottomAnchor constant:-9]
         ]];
 
+        if (checkIcon) {
+            [tcons addObjectsFromArray:@[
+                [checkIcon.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10],
+                [checkIcon.centerYAnchor constraintEqualToAnchor:status.centerYAnchor],
+                [checkIcon.widthAnchor constraintEqualToConstant:13],
+                [checkIcon.heightAnchor constraintEqualToConstant:13],
+                [status.leadingAnchor constraintEqualToAnchor:checkIcon.trailingAnchor constant:5]
+            ]];
+        } else {
+            [tcons addObject:[status.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10]];
+        }
+
         if (openBtn) {
-            [NSLayoutConstraint activateConstraints:@[
+            [tcons addObjectsFromArray:@[
                 [openBtn.centerYAnchor constraintEqualToAnchor:status.centerYAnchor],
                 [openBtn.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-10],
-                [openBtn.widthAnchor constraintEqualToConstant:82],
+                [openBtn.widthAnchor constraintEqualToConstant:52],
                 [openBtn.heightAnchor constraintEqualToConstant:22],
                 [status.trailingAnchor constraintLessThanOrEqualToAnchor:openBtn.leadingAnchor constant:-6]
             ]];
         } else {
-            [status.trailingAnchor constraintLessThanOrEqualToAnchor:cv.trailingAnchor constant:-10].active = YES;
+            [tcons addObject:[status.trailingAnchor constraintLessThanOrEqualToAnchor:cv.trailingAnchor constant:-10]];
         }
+        [NSLayoutConstraint activateConstraints:tcons];
 
         [_transfersStack addArrangedSubview:card];
         [card.widthAnchor constraintEqualToAnchor:_transfersStack.widthAnchor].active = YES;
@@ -2631,10 +4064,12 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 - (void)selectPage:(NSInteger)idx {
     _pageDevices.hidden = (idx != 0);
     _pageHost.hidden = (idx != 1);
-    _pageSettings.hidden = (idx != 2);
+    _pageRelay.hidden = (idx != 2);
+    _pageSettings.hidden = (idx != 3);
     _navDevices.navActive = (idx == 0);
     _navHost.navActive = (idx == 1);
-    _navSettings.navActive = (idx == 2);
+    _navRelay.navActive = (idx == 2);
+    _navSettings.navActive = (idx == 3);
     if (idx == 1) [self refreshHostPermissionsUI];
 }
 
@@ -2647,7 +4082,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     (void)sender;
     _drawerVisible = !_drawerVisible;
     _fileDrawer.hidden = !_drawerVisible;
-    _drawerWidthConstraint.constant = _drawerVisible ? 288.0 : 0.0;
+    _drawerWidthConstraint.constant = _drawerVisible ? 292.0 : 0.0;
     _navTransfers.drawerOpen = _drawerVisible;
 }
 
@@ -2702,6 +4137,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 
 - (void)sendLocalPathFromDrawer:(NSString*)path {
     if (path.length == 0) return;
+    _drawerHintLabel.hidden = NO;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path.UTF8String, ec)) {
         _drawerHintLabel.stringValue = @"Select a regular file to send.";
@@ -2823,70 +4259,91 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 // ============================================================================
 // Devices Actions
 // ============================================================================
-- (void)deviceCardClicked:(NSButton*)sender {
-    novadesk::DiscoveredHost chosen;
-    bool found = false;
-    {
-        std::lock_guard<std::mutex> lk(_discMu);
-        NSInteger idx = sender.tag;
-        if (idx >= 0 && static_cast<size_t>(idx) < _hosts.size()) {
-            chosen = _hosts[static_cast<size_t>(idx)];
-            found = true;
-        }
-    }
-    if (!found) return;
-
-    NSString* ip = safeNSString(chosen.ip);
+- (void)gridConnectClicked:(NSButton*)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
+    const auto d = _displayDevices[static_cast<size_t>(idx)];
+    NSString* ip = safeNSString(d.ip);
     _ipField.stringValue = ip;
-    _portField.stringValue = [NSString stringWithFormat:@"%u", chosen.tcp_port];
+    _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
 
-    novadesk::SavedDevice paired;
-    if (novadesk::find_saved_device(chosen.host_id.empty() ? chosen.ip : chosen.host_id, paired) ||
-        novadesk::find_saved_device(chosen.ip, paired)) {
+    if (d.paired && !d.token.empty()) {
         [self connectToHostIP:ip
-                         port:chosen.tcp_port
+                         port:d.port
                           pin:@""
-                 trustedToken:safeNSString(paired.token)];
+                 trustedToken:safeNSString(d.token)];
     } else {
+        [self setQuickConnectVisible:YES];
         [_mainWindow makeFirstResponder:_pinField];
-        _statusLabel.stringValue = [NSString stringWithFormat:@"Selected %@ — enter 6-digit PIN once to pair.",
-                                    safeNSString(chosen.hostname)];
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Enter 6-digit PIN once to pair %@.",
+                                    safeNSString(d.hostname)];
     }
+}
+
+- (void)gridFilesClicked:(NSButton*)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
+    const auto d = _displayDevices[static_cast<size_t>(idx)];
+    NSString* ip = safeNSString(d.ip);
+    _ipField.stringValue = ip;
+    _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
+
+    if (d.paired && !d.token.empty()) {
+        [self openFilesForHostIP:ip
+                            port:d.port
+                             pin:@""
+                    trustedToken:safeNSString(d.token)];
+    } else {
+        [self setQuickConnectVisible:YES];
+        [_mainWindow makeFirstResponder:_pinField];
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Enter 6-digit PIN to open encrypted files on %@.",
+                                    safeNSString(d.hostname)];
+    }
+}
+
+- (void)gridWakeClicked:(NSButton*)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
+    const auto d = _displayDevices[static_cast<size_t>(idx)];
+    if (d.mac_address.empty()) {
+        _statusLabel.stringValue = @"No MAC address saved for Wake-on-LAN.";
+        return;
+    }
+    BOOL ok = novadesk::send_wake_on_lan(d.mac_address);
+    NSString* msg = ok
+        ? [NSString stringWithFormat:@"Wake-on-LAN magic packet sent to %@ (%@)",
+           safeNSString(d.hostname), safeNSString(d.mac_address)]
+        : @"Failed to send Wake-on-LAN packet.";
+    if (_statusLabel) _statusLabel.stringValue = msg;
+    if (_bottomBarLabel) _bottomBarLabel.stringValue = msg;
+}
+
+- (void)gridUnpairClicked:(NSButton*)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
+    const auto d = _displayDevices[static_cast<size_t>(idx)];
+    if (!d.host_id.empty()) {
+        novadesk::remove_saved_device(d.host_id);
+    }
+    [self rebuildDeviceCardsForce:YES];
+    [self updatePairedCountLabel];
+    _statusLabel.stringValue = @"Device unpaired. PIN will be requested on next connection.";
+}
+
+- (void)deviceCardClicked:(NSButton*)sender {
+    [self gridConnectClicked:sender];
 }
 
 - (void)savedConnectClicked:(NSButton*)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || static_cast<size_t>(idx) >= _savedDevices.size()) return;
-    const auto& d = _savedDevices[static_cast<size_t>(idx)];
-    NSString* ip = safeNSString(d.ip);
-    _ipField.stringValue = ip;
-    _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
-    [self connectToHostIP:ip
-                     port:d.port
-                      pin:@""
-             trustedToken:safeNSString(d.token)];
+    [self gridConnectClicked:sender];
 }
 
 - (void)savedFilesClicked:(NSButton*)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || static_cast<size_t>(idx) >= _savedDevices.size()) return;
-    const auto& d = _savedDevices[static_cast<size_t>(idx)];
-    NSString* ip = safeNSString(d.ip);
-    _ipField.stringValue = ip;
-    _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
-    [self openFilesForHostIP:ip
-                        port:d.port
-                         pin:@""
-                trustedToken:safeNSString(d.token)];
+    [self gridFilesClicked:sender];
 }
 
 - (void)savedUnpairClicked:(NSButton*)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || static_cast<size_t>(idx) >= _savedDevices.size()) return;
-    novadesk::remove_saved_device(_savedDevices[static_cast<size_t>(idx)].host_id);
-    [self rebuildDeviceCards];
-    [self updatePairedCountLabel];
-    _statusLabel.stringValue = @"Device unpaired. PIN will be requested on next connection.";
+    [self gridUnpairClicked:sender];
 }
 
 - (void)scanClicked:(id)sender {
@@ -3029,7 +4486,11 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                }];
     ctrl.onDevicePaired = ^{
         __strong NDAppDelegate* s = weakSelf;
-        if (s) [s rebuildDeviceCards];
+        if (s) [s rebuildDeviceCardsForce:YES];
+    };
+    ctrl.onThumbnailSaved = ^{
+        __strong NDAppDelegate* s = weakSelf;
+        if (s) [s rebuildDeviceCardsForce:YES];
     };
     ctrl.onTransferProgress = ^(uint32_t tid, NSString* fn, NSString* fp, BOOL inc,
                                 uint64_t done, uint64_t tot, BOOL comp, BOOL fail) {
@@ -3145,7 +4606,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         _hostStatusPill.fillColor = kEmeraldBg();
         _hostStatusPill.borderColor = kEmeraldBdr();
         _hostStatusPillLabel.textColor = kEmerald();
-        _hostStatusPillLabel.stringValue = [NSString stringWithFormat:@"● Online : %u", port];
+        _hostStatusPillLabel.stringValue = [NSString stringWithFormat:@"● Online · %u", port];
     } else {
         _hostStatusPill.fillColor = kBgPillVer();
         _hostStatusPill.borderColor = kBorderHair(0.10);
@@ -3247,8 +4708,10 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         _hostStatusTimer = nil;
         _hostEngine->stop();
         _hostEngine.reset();
+        _activeHostPort = novadesk::kControlPort;
         _hostToggleBtn.pillStyle = NDButtonStylePrimaryCoral;
         _hostToggleBtn.title = @"Start Mac Host";
+        [_hostToggleBtn setSymbol:@"play.fill"];
         _sidebarQuitBtn.title = @"Quit RaguDesk";
         [self setHostStatusPillOnline:NO port:0];
         _hostDisconnectBtn.enabled = NO;
@@ -3257,6 +4720,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         _hostMetricFps.stringValue = @"—";
         _hostMetricEnc.stringValue = @"—";
         _hostMetricBw.stringValue = @"—";
+        [self refreshTelemetryStrip];
         return;
     }
 
@@ -3274,18 +4738,24 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
     __weak NDAppDelegate* weakSelf = self;
     _hostEngine->on_file_transfer = [weakSelf](const novadesk::FileTransferEvent& ev) {
-        NSString* fn = safeNSString(ev.filename);
-        NSString* fp = safeNSString(ev.full_path);
-        dispatch_async(dispatch_get_main_queue(), ^{
-            NDAppDelegate* s = weakSelf;
-            if (s) {
-                [s upsertTransferId:ev.transfer_id filename:fn fullPath:fp
-                           incoming:ev.incoming ? YES : NO
-                          bytesDone:ev.bytes_done totalBytes:ev.total_bytes
-                          completed:ev.completed ? YES : NO
-                             failed:ev.failed ? YES : NO];
-            }
-        });
+        @autoreleasepool {
+            uint32_t tid = ev.transfer_id;
+            NSString* fn = safeNSString(ev.filename);
+            NSString* fp = safeNSString(ev.full_path);
+            BOOL inc = ev.incoming ? YES : NO;
+            uint64_t done = ev.bytes_done;
+            uint64_t tot = ev.total_bytes;
+            BOOL comp = ev.completed ? YES : NO;
+            BOOL fail = ev.failed ? YES : NO;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NDAppDelegate* s = weakSelf;
+                if (s) {
+                    [s upsertTransferId:tid filename:fn fullPath:fp
+                               incoming:inc bytesDone:done totalBytes:tot
+                              completed:comp failed:fail];
+                }
+            });
+        }
     };
 
     novadesk::HostOptions opts;
@@ -3293,12 +4763,23 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     opts.pin = _currentHostPin ? _currentHostPin.UTF8String : "";
     opts.enable_audio = false;
     opts.virtual_display_mode = 0;
-    if (_hostEngine->start(opts)) {
+    opts.tcp_port = novadesk::kControlPort;
+    opts.udp_port = novadesk::kMediaPort;
+    BOOL started = _hostEngine->start(opts) ? YES : NO;
+    if (!started) {
+        opts.tcp_port = 47995;
+        opts.udp_port = 47996;
+        started = _hostEngine->start(opts) ? YES : NO;
+    }
+    if (started) {
+        _activeHostPort = opts.tcp_port;
         _hostToggleBtn.pillStyle = NDButtonStyleDangerSubtle;
         _hostToggleBtn.title = @"Stop Mac Host";
+        [_hostToggleBtn setSymbol:@"stop.fill"];
         _sidebarQuitBtn.title = @"Stop Host & Exit";
         [self setHostStatusPillOnline:YES port:opts.tcp_port];
         [self updateHostStatusTimer];
+        [self refreshTelemetryStrip];
         _hostStatusTimer = [NSTimer scheduledTimerWithTimeInterval:1.0
                                                             target:self
                                                           selector:@selector(updateHostStatusTimer)
@@ -3306,7 +4787,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                                                            repeats:YES];
     } else {
         _hostEngine.reset();
-        _hostStatusLabel.stringValue = @"Failed to start host (port 47989 may be in use).";
+        _activeHostPort = novadesk::kControlPort;
+        _hostStatusLabel.stringValue = @"Failed to start host (ports 47989 and 47995 may be in use).";
+        [self refreshTelemetryStrip];
     }
 }
 

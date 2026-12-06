@@ -1,10 +1,13 @@
 #import "mac_client_window.hpp"
 #import "mac_audio.hpp"
 #import "mac_file_manager.hpp"
+#import "mac_gamepad_client.hpp"
 #import "mac_metal_view.hpp"
 #import "mac_videotoolbox.hpp"
+#import <CoreVideo/CoreVideo.h>
 
 #include "../../core/audio_codec.hpp"
+#include "../../core/gamepad_protocol.hpp"
 #include "../../core/net_socket.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
@@ -15,6 +18,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <mutex>
@@ -109,6 +113,8 @@ NSString* safeNSString(const std::string& s) {
     uint32_t _mouseSeq;
     std::atomic<uint32_t> _fileTid;
     std::vector<novadesk::RemoteDisplayInfo> _displays;
+    std::mutex _peerIdMu;
+    std::string _peerHostId;
 
     // Non-blocking outbound TCP priority queue
     std::mutex _txMu;
@@ -126,6 +132,8 @@ NSString* safeNSString(const std::string& s) {
     novadesk::MacVTDecoder _decoder;
     novadesk::MacAudioPlayer _audioPlayer;
     bool _audioOk;
+    novadesk::MacGamepadClient _gamepadClient;
+    std::atomic<uint32_t> _gamepadStateSeq;
 
     std::atomic<bool> _running;
     std::atomic<bool> _closed;
@@ -146,7 +154,6 @@ NSString* safeNSString(const std::string& s) {
     uint32_t _hostBitrateKbps;
     uint16_t _streamWidth;
     uint16_t _streamHeight;
-    std::string _statusNote;
 }
 
 - (instancetype)initWithOptions:(const novadesk::MacConnectOptions&)opts
@@ -160,7 +167,7 @@ NSString* safeNSString(const std::string& s) {
                       defer:NO];
     win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
     win.backgroundColor = [NSColor blackColor];
-    win.title = [NSString stringWithFormat:@"RaguDesk 1.2 — %s:%u", opts.host.c_str(), opts.port];
+    win.title = [NSString stringWithFormat:@"RaguDesk 1.3 — %s:%u", opts.host.c_str(), opts.port];
 
     self = [super initWithWindow:win];
     if (self) {
@@ -176,6 +183,7 @@ NSString* safeNSString(const std::string& s) {
         _udpTxSeq = 1;
         _mouseSeq = 1;
         _fileTid = 1;
+        _gamepadStateSeq = 1;
         _running = false;
         _closed = false;
         _remoteClosed = false;
@@ -419,6 +427,7 @@ NSString* safeNSString(const std::string& s) {
     ]];
     _resPopup.target = self;
     _resPopup.action = @selector(resPopupChanged:);
+    [_resPopup.widthAnchor constraintEqualToConstant:298].active = YES;
     addRow(@"Screen", _resPopup);
 
     _customWField = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 68, 22)];
@@ -501,6 +510,7 @@ NSString* safeNSString(const std::string& s) {
     _displayPopup.target = self;
     _displayPopup.action = @selector(streamSettingsChanged:);
     [_displayPopup addItemWithTitle:@"Monitor 1"];
+    [_displayPopup.widthAnchor constraintEqualToConstant:298].active = YES;
     addRow(@"Display", _displayPopup);
 
     // 2x3 Action Grid
@@ -666,6 +676,10 @@ NSString* safeNSString(const std::string& s) {
 
             self->_sessionId = hs.session_id;
             self->_displays = hs.displays;
+            {
+                std::lock_guard<std::mutex> lk(self->_peerIdMu);
+                self->_peerHostId = hs.host_id;
+            }
             self->_tcpCh.attach(std::move(sock), cipher, true);
             self->_udpTxCipher = cipher;
             self->_udpRxCipher = cipher;
@@ -690,7 +704,7 @@ NSString* safeNSString(const std::string& s) {
                     return;
                 }
 
-                self.window.title = [NSString stringWithFormat:@"RaguDesk 1.2 — %@ (%@)", peerName, hostStr];
+                self.window.title = [NSString stringWithFormat:@"RaguDesk 1.3 — %@ (%@)", peerName, hostStr];
                 uint16_t initialDispIdx = self->_displays.empty() ? 0 : self->_displays[0].index;
                 [self reloadDisplayPopupSelectingIndex:initialDispIdx];
 
@@ -703,6 +717,55 @@ NSString* safeNSString(const std::string& s) {
                 self->_decodeThread = std::thread([self]() { [self decodeLoop]; });
                 self->_udpThread = std::thread([self]() { [self udpLoop]; });
                 self->_tcpThread = std::thread([self]() { [self tcpLoop]; });
+
+                __weak NDStreamWindowController* weakSelf = self;
+                novadesk::MacGamepadCallbacks gpCbs;
+                gpCbs.onGamepadConnect = [weakSelf](const novadesk::GamepadInfo& info) {
+                    @autoreleasepool {
+                        __strong NDStreamWindowController* s = weakSelf;
+                        if (!s || !s->_running.load()) return;
+                        [s enqueueTcpHigh:novadesk::TcpMsgType::GAMEPAD_CONNECT
+                                  payload:novadesk::serialize_gamepad_info(info)];
+                    }
+                };
+                gpCbs.onGamepadDisconnect = [weakSelf](uint8_t slot) {
+                    @autoreleasepool {
+                        __strong NDStreamWindowController* s = weakSelf;
+                        if (!s || !s->_running.load()) return;
+                        novadesk::ByteWriter w(4);
+                        w.write_u8(slot);
+                        [s enqueueTcpHigh:novadesk::TcpMsgType::GAMEPAD_DISCONNECT
+                                  payload:w.data()];
+                    }
+                };
+                gpCbs.onGamepadState = [weakSelf](const novadesk::GamepadState& state) {
+                    @autoreleasepool {
+                        __strong NDStreamWindowController* s = weakSelf;
+                        if (!s || !s->_running.load()) return;
+                        novadesk::GamepadState st = state;
+                        st.seq = s->_gamepadStateSeq.fetch_add(1, std::memory_order_relaxed);
+                        novadesk::ByteWriter w(96);
+                        w.write_u8(static_cast<uint8_t>(novadesk::UdpMsgType::UDP_GAMEPAD_STATE));
+                        novadesk::serialize_gamepad_state(st, w);
+                        [s sendUdpPayload:w.data()];
+                    }
+                };
+                gpCbs.onGamepadRawHidIn = [weakSelf](uint8_t slot, const uint8_t* usb64, size_t len) {
+                    @autoreleasepool {
+                        __strong NDStreamWindowController* s = weakSelf;
+                        if (!s || !s->_running.load() || !usb64 || len == 0) return;
+                        novadesk::GamepadState st{};
+                        st.slot = slot;
+                        st.flags = novadesk::GP_STATE_HAS_RAW_HID;
+                        st.seq = s->_gamepadStateSeq.fetch_add(1, std::memory_order_relaxed);
+                        st.raw_hid_report.assign(usb64, usb64 + len);
+                        novadesk::ByteWriter w(32 + len);
+                        w.write_u8(static_cast<uint8_t>(novadesk::UdpMsgType::UDP_GAMEPAD_STATE));
+                        novadesk::serialize_gamepad_state(st, w);
+                        [s sendUdpPayload:w.data()];
+                    }
+                };
+                self->_gamepadClient.start(std::move(gpCbs));
 
                 self->_lastClipCount = [NSPasteboard generalPasteboard].changeCount;
                 self->_hudTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
@@ -749,8 +812,10 @@ NSString* safeNSString(const std::string& s) {
 - (void)udpLoop {
     novadesk::VideoReassembler reassembler;
     novadesk::ImaAdpcmDecoder adpcm;
+    novadesk::ImaAdpcm4chDecoder hapticAdpcm;
     uint8_t buf[2048];
     std::vector<uint8_t> payload;
+    std::vector<uint8_t> hidOutReport;
     std::vector<novadesk::ReassembledFrame> completed;
     auto lastMaint = std::chrono::steady_clock::now();
     auto lastBind = std::chrono::steady_clock::now();
@@ -793,6 +858,35 @@ NSString* safeNSString(const std::string& s) {
                     if (!pcm.empty()) _audioPlayer.write_frames(pcm.data(), pcm.size() / 2);
                 } else if (acodec == novadesk::AudioCodec::PCM16 && ar.remaining() >= samples * 4) {
                     _audioPlayer.write_frames(reinterpret_cast<const int16_t*>(ar.ptr()), samples);
+                }
+            }
+        } else if (mtype == novadesk::UdpMsgType::UDP_GAMEPAD_HID_OUT) {
+            novadesk::ByteReader hr(payload);
+            (void)hr.read_u8();
+            uint8_t slot = 0;
+            uint32_t seq = 0;
+            if (novadesk::parse_gamepad_hid_out(hr, slot, seq, hidOutReport) && !hidOutReport.empty()) {
+                (void)seq;
+                _gamepadClient.handleRawHidOut(slot, hidOutReport.data(), hidOutReport.size());
+            }
+        } else if (mtype == novadesk::UdpMsgType::UDP_HAPTIC_AUDIO) {
+            novadesk::ByteReader hr(payload);
+            (void)hr.read_u8();
+            novadesk::HapticAudioHeader hdr{};
+            const uint8_t* hdata = nullptr;
+            size_t hlen = 0;
+            if (novadesk::parse_haptic_audio_packet(hr, hdr, hdata, hlen) &&
+                hdr.channels == 4 && hdr.frames > 0 && hdata && hlen > 0) {
+                if (hdr.codec == novadesk::AudioCodec::IMA_ADPCM) {
+                    auto pcm4ch = hapticAdpcm.decode(hdata, hlen, hdr.frames);
+                    if (!pcm4ch.empty()) {
+                        _gamepadClient.pushHapticAudio4ch(hdr.slot, pcm4ch.data(), pcm4ch.size() / 4u);
+                    }
+                } else if (hdr.codec == novadesk::AudioCodec::PCM16 &&
+                           hlen >= static_cast<size_t>(hdr.frames) * 4u * sizeof(int16_t)) {
+                    std::vector<int16_t> pcm4ch(static_cast<size_t>(hdr.frames) * 4u);
+                    std::memcpy(pcm4ch.data(), hdata, pcm4ch.size() * sizeof(int16_t));
+                    _gamepadClient.pushHapticAudio4ch(hdr.slot, pcm4ch.data(), hdr.frames);
                 }
             }
         }
@@ -840,6 +934,9 @@ NSString* safeNSString(const std::string& s) {
 - (void)decodeLoop {
     auto activeCodec = _opts.stream.video_codec;
     auto fpsStart = std::chrono::steady_clock::now();
+    auto connectTs = fpsStart;
+    auto lastThumb = fpsStart;
+    BOOL savedFirstThumb = NO;
     auto lastPli = fpsStart - std::chrono::milliseconds(200);
     uint32_t fpsCnt = 0;
 
@@ -871,6 +968,69 @@ NSString* safeNSString(const std::string& s) {
                 ++fpsCnt;
                 uint16_t fw = static_cast<uint16_t>(CVPixelBufferGetWidth(pb));
                 uint16_t fh = static_cast<uint16_t>(CVPixelBufferGetHeight(pb));
+                BOOL wantThumb = (!savedFirstThumb && now - connectTs >= std::chrono::milliseconds(1500)) ||
+                                 (savedFirstThumb && now - lastThumb >= std::chrono::seconds(15));
+                if (wantThumb && fw > 0 && fh > 0 && CVPixelBufferGetPlaneCount(pb) >= 2) {
+                    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
+                        const uint8_t* yPlane = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
+                        const uint8_t* uvPlane = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 1));
+                        size_t yStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+                        size_t uvStride = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+                        size_t yH = CVPixelBufferGetHeightOfPlane(pb, 0);
+                        size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
+                        if (yPlane && uvPlane && yStride >= fw && yH >= fh && uvH > 0) {
+                            constexpr uint32_t kTW = 320;
+                            constexpr uint32_t kTH = 180;
+                            std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
+                            bool fullRange = (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+                            for (uint32_t dy = 0; dy < kTH; ++dy) {
+                                uint32_t sy = (dy * fh) / kTH;
+                                if (sy >= fh) sy = fh - 1;
+                                uint32_t uvy = std::min<uint32_t>(sy / 2, static_cast<uint32_t>(uvH - 1));
+                                const uint8_t* yRow = yPlane + static_cast<size_t>(sy) * yStride;
+                                const uint8_t* uvRow = uvPlane + static_cast<size_t>(uvy) * uvStride;
+                                uint8_t* dstRow = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
+                                for (uint32_t dx = 0; dx < kTW; ++dx) {
+                                    uint32_t sx = (dx * fw) / kTW;
+                                    if (sx >= fw) sx = fw - 1;
+                                    uint32_t uvx = (sx & ~1u);
+                                    if (uvx + 1 >= uvStride) uvx = (uvStride >= 2) ? static_cast<uint32_t>(uvStride - 2) : 0;
+                                    int c = fullRange ? static_cast<int>(yRow[sx]) : (static_cast<int>(yRow[sx]) - 16);
+                                    int d = static_cast<int>(uvRow[uvx]) - 128;
+                                    int e = static_cast<int>(uvRow[uvx + 1]) - 128;
+                                    int r = (fullRange ? (256 * c + 403 * e + 128) : (298 * c + 459 * e + 128)) >> 8;
+                                    int g = (fullRange ? (256 * c - 48 * d - 120 * e + 128) : (298 * c - 55 * d - 136 * e + 128)) >> 8;
+                                    int b = (fullRange ? (256 * c + 475 * d + 128) : (298 * c + 541 * d + 128)) >> 8;
+                                    dstRow[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                                    dstRow[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                                    dstRow[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                                    dstRow[dx * 4 + 3] = 255;
+                                }
+                            }
+                            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                            savedFirstThumb = YES;
+                            lastThumb = now;
+                            std::string hid;
+                            {
+                                std::lock_guard<std::mutex> lk(_peerIdMu);
+                                hid = _peerHostId;
+                            }
+                            if (!hid.empty()) {
+                                novadesk::save_device_thumbnail_bmp(hid, bgra.data(), kTW, kTH, kTW * 4u);
+                            }
+                            if (!_opts.host.empty() && _opts.host != hid) {
+                                novadesk::save_device_thumbnail_bmp(_opts.host, bgra.data(), kTW, kTH, kTW * 4u);
+                            }
+                            __weak NDStreamWindowController* weakSelf = self;
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                NDStreamWindowController* s = weakSelf;
+                                if (s && s.onThumbnailSaved) s.onThumbnailSaved();
+                            });
+                        } else {
+                            CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                        }
+                    }
+                }
                 [_metalView submitPixelBuffer:pb];
                 CVPixelBufferRelease(pb);
                 std::lock_guard<std::mutex> lk(_statsMu);
@@ -1171,6 +1331,10 @@ NSString* safeNSString(const std::string& s) {
                     std::string hos = r.read_str16();
                     std::string tok = r.read_str16();
                     if (r.ok() && !hid.empty() && !tok.empty()) {
+                        {
+                            std::lock_guard<std::mutex> lk(_peerIdMu);
+                            _peerHostId = hid;
+                        }
                         novadesk::SavedDevice dev;
                         dev.host_id = hid;
                         dev.hostname = hname;
@@ -1178,11 +1342,19 @@ NSString* safeNSString(const std::string& s) {
                         dev.ip = _opts.host;
                         dev.port = _opts.port;
                         dev.token = tok;
+                        dev.route_mode = "lan";
                         novadesk::upsert_saved_device(dev);
                         dispatch_async(dispatch_get_main_queue(), ^{
                             auto cb = self.onDevicePaired;
                             if (cb) cb();
                         });
+                    }
+                    break;
+                }
+                case novadesk::TcpMsgType::GAMEPAD_FEEDBACK: {
+                    novadesk::GamepadFeedback fb;
+                    if (novadesk::parse_gamepad_feedback(r, fb)) {
+                        _gamepadClient.handleFeedback(fb);
                     }
                     break;
                 }
@@ -1411,34 +1583,38 @@ NSString* safeNSString(const std::string& s) {
         }
     });
     std::thread([self, weakSelf, tid, lp, rd, fname, sz]() {
-        bool ok = novadesk::send_file_over_channel(
-            self->_tcpCh, tid, lp, rd,
-            [weakSelf, fname, lp](uint32_t cbTid, uint64_t done, uint64_t tot) {
+        @autoreleasepool {
+            bool ok = novadesk::send_file_over_channel(
+                self->_tcpCh, tid, lp, rd,
+                [weakSelf, fname, lp](uint32_t cbTid, uint64_t done, uint64_t tot) {
+                    @autoreleasepool {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NDStreamWindowController* s = weakSelf;
+                            if (!s) return;
+                            [s->_fileManager updateTransferProgressBytes:done total:tot label:@"Uploading..."];
+                            if (s.onTransferProgress) {
+                                s.onTransferProgress(cbTid, safeNSString(fname), safeNSString(lp),
+                                                     NO, done, tot, NO, NO);
+                            }
+                        });
+                    }
+                },
+                &self->_cancelTransfers);
+            if (!ok && self->_running) {
+                {
+                    std::lock_guard<std::mutex> lk(self->_txFileMu);
+                    self->_txFiles.erase(tid);
+                }
                 dispatch_async(dispatch_get_main_queue(), ^{
                     NDStreamWindowController* s = weakSelf;
                     if (!s) return;
-                    [s->_fileManager updateTransferProgressBytes:done total:tot label:@"Uploading..."];
+                    [s->_fileManager handleTransferFinishedOk:NO message:@"Upload failed"];
                     if (s.onTransferProgress) {
-                        s.onTransferProgress(cbTid, safeNSString(fname), safeNSString(lp),
-                                             NO, done, tot, NO, NO);
+                        s.onTransferProgress(tid, safeNSString(fname), safeNSString(lp),
+                                             NO, 0, sz, NO, YES);
                     }
                 });
-            },
-            &self->_cancelTransfers);
-        if (!ok && self->_running) {
-            {
-                std::lock_guard<std::mutex> lk(self->_txFileMu);
-                self->_txFiles.erase(tid);
             }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                NDStreamWindowController* s = weakSelf;
-                if (!s) return;
-                [s->_fileManager handleTransferFinishedOk:NO message:@"Upload failed"];
-                if (s.onTransferProgress) {
-                    s.onTransferProgress(tid, safeNSString(fname), safeNSString(lp),
-                                         NO, 0, sz, NO, YES);
-                }
-            });
         }
     }).detach();
 }
@@ -1632,11 +1808,16 @@ NSString* safeNSString(const std::string& s) {
         if (_tcpThread.joinable()) _tcpThread.join();
         _audioPlayer.close();
     }
+    _gamepadClient.stop();
     if (_onClosed) {
         auto cb = _onClosed;
         _onClosed = nil;
         cb(nil);
     }
+}
+
+- (void)dealloc {
+    _gamepadClient.stop();
 }
 
 @end

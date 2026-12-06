@@ -127,4 +127,63 @@ std::vector<int16_t> ImaAdpcmDecoder::decode(const uint8_t* data, size_t len, si
     return pcm;
 }
 
+void ImaAdpcm4chEncoder::reset() {
+    for (int c = 0; c < 4; ++c) {
+        pred_[c] = 0;
+        idx_[c] = 0;
+    }
+}
+
+std::vector<uint8_t> ImaAdpcm4chEncoder::encode(const int16_t* pcm_interleaved_4ch, size_t frames) {
+    std::vector<uint8_t> out(16 + frames * 2);
+    if (frames > 0 && pcm_interleaved_4ch) {
+        for (int c = 0; c < 4; ++c) {
+            pred_[c] = pcm_interleaved_4ch[c];
+        }
+    }
+    for (int c = 0; c < 4; ++c) {
+        out[c * 4 + 0] = static_cast<uint8_t>(pred_[c] & 0xFF);
+        out[c * 4 + 1] = static_cast<uint8_t>((pred_[c] >> 8) & 0xFF);
+        out[c * 4 + 2] = static_cast<uint8_t>(std::clamp<int32_t>(idx_[c], 0, 88));
+        out[c * 4 + 3] = 0;
+    }
+    if (!pcm_interleaved_4ch) return out;
+
+    for (size_t i = 0; i < frames; ++i) {
+        uint8_t n0 = encode_nibble(pcm_interleaved_4ch[i * 4 + 0], pred_[0], idx_[0]);
+        uint8_t n1 = encode_nibble(pcm_interleaved_4ch[i * 4 + 1], pred_[1], idx_[1]);
+        uint8_t n2 = encode_nibble(pcm_interleaved_4ch[i * 4 + 2], pred_[2], idx_[2]);
+        uint8_t n3 = encode_nibble(pcm_interleaved_4ch[i * 4 + 3], pred_[3], idx_[3]);
+        out[16 + i * 2 + 0] = static_cast<uint8_t>((n0 & 0x0F) | ((n1 & 0x0F) << 4));
+        out[16 + i * 2 + 1] = static_cast<uint8_t>((n2 & 0x0F) | ((n3 & 0x0F) << 4));
+    }
+    return out;
+}
+
+void ImaAdpcm4chDecoder::reset() {}
+
+std::vector<int16_t> ImaAdpcm4chDecoder::decode(const uint8_t* data, size_t len, size_t expected_frames) {
+    if (!data || len < 16) return {};
+    int32_t pred[4]{};
+    int32_t idx[4]{};
+    for (int c = 0; c < 4; ++c) {
+        pred[c] = static_cast<int16_t>(static_cast<uint16_t>(data[c * 4 + 0]) |
+                                       (static_cast<uint16_t>(data[c * 4 + 1]) << 8));
+        idx[c] = std::clamp<int32_t>(data[c * 4 + 2], 0, 88);
+    }
+
+    size_t avail = (len - 16) / 2;
+    size_t frames = (expected_frames > 0) ? std::min(expected_frames, avail) : avail;
+    std::vector<int16_t> pcm(frames * 4);
+    for (size_t i = 0; i < frames; ++i) {
+        uint8_t b0 = data[16 + i * 2 + 0];
+        uint8_t b1 = data[16 + i * 2 + 1];
+        pcm[i * 4 + 0] = decode_nibble(b0 & 0x0F, pred[0], idx[0]);
+        pcm[i * 4 + 1] = decode_nibble((b0 >> 4) & 0x0F, pred[1], idx[1]);
+        pcm[i * 4 + 2] = decode_nibble(b1 & 0x0F, pred[2], idx[2]);
+        pcm[i * 4 + 3] = decode_nibble((b1 >> 4) & 0x0F, pred[3], idx[3]);
+    }
+    return pcm;
+}
+
 } // namespace novadesk

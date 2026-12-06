@@ -1,0 +1,1972 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "win_d3d11_client.hpp"
+
+#include "../../core/audio_codec.hpp"
+#include "../../core/gamepad_protocol.hpp"
+#include "../../core/keycodes.hpp"
+#include "../../core/net_socket.hpp"
+#include "../../core/session.hpp"
+#include "../../core/trust_store.hpp"
+#include "../../core/video_transport.hpp"
+#include "resource.h"
+#include "win_clipboard.hpp"
+#include "win_gamepad_client.hpp"
+#include "win_mf_decoder.hpp"
+#include "win_wasapi_audio.hpp"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commdlg.h>
+#include <d2d1_1.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <dxgi1_2.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace novadesk {
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr UINT kMsgStreamWakeup = WM_APP + 101;
+constexpr UINT_PTR kHudTimerId = 1;
+constexpr DWORD kDwmUseImmersiveDarkMode = 20;
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+static const char* kVideoVsHlsl = R"HLSL(
+struct VSOut {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1 || vid == 3) ? 1.0 : -1.0,
+                      (vid == 0 || vid == 1) ? 1.0 : -1.0);
+    float2 t = float2((vid == 1 || vid == 3) ? 1.0 : 0.0,
+                      (vid == 0 || vid == 1) ? 0.0 : 1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv  = t;
+    return o;
+}
+)HLSL";
+
+static const char* kVideoPsHlsl = R"HLSL(
+Texture2D texY  : register(t0);
+Texture2D texUV : register(t1);
+Texture2D texU  : register(t2);
+Texture2D texV  : register(t3);
+SamplerState sampLinear : register(s0);
+
+cbuffer ModeCB : register(b0) {
+    uint is_nv12;
+    float3 pad;
+};
+
+struct PSIn {
+    float4 pos : SV_POSITION;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 main(PSIn input) : SV_TARGET {
+    float y = texY.Sample(sampLinear, input.uv).r;
+    float2 uv;
+    if (is_nv12 != 0) {
+        uv = texUV.Sample(sampLinear, input.uv).rg;
+    } else {
+        uv = float2(texU.Sample(sampLinear, input.uv).r,
+                    texV.Sample(sampLinear, input.uv).r);
+    }
+    float c = (y - (16.0 / 255.0)) * 1.16438356;
+    float u = uv.x - 0.5;
+    float v = uv.y - 0.5;
+    float r = saturate(c + 1.59602678 * v);
+    float g = saturate(c - 0.39176229 * u - 0.81296765 * v);
+    float b = saturate(c + 2.01723214 * u);
+    return float4(r, g, b, 1.0);
+}
+)HLSL";
+
+struct ModeCBData {
+    uint32_t is_nv12 = 1;
+    float pad[3]{};
+};
+
+struct HudButton {
+    D2D1_RECT_F rect{};
+    std::wstring label;
+    int id = 0; // 1=GameMode, 2=Mute, 3=SendFile, 4=Disconnect
+    bool active = false;
+    bool danger = false;
+};
+
+void save_thumbnail_from_frame(const DecodedFrame& df, const std::string& host_id, const std::string& host_ip) {
+    if (df.y.empty() || df.u.empty() || df.width == 0 || df.height == 0 || df.y_stride < df.width) {
+        return;
+    }
+    constexpr uint32_t kTW = 320;
+    constexpr uint32_t kTH = 180;
+    std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
+    uint32_t uv_h = std::max<uint32_t>(1, df.height / 2);
+    for (uint32_t dy = 0; dy < kTH; ++dy) {
+        uint32_t sy = (dy * df.height) / kTH;
+        if (sy >= df.height) sy = df.height - 1;
+        uint32_t uvy = std::min<uint32_t>(sy / 2, uv_h - 1);
+        const size_t y_off = static_cast<size_t>(sy) * df.y_stride;
+        if (y_off + df.width > df.y.size()) break;
+        uint8_t* dst_row = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
+        for (uint32_t dx = 0; dx < kTW; ++dx) {
+            uint32_t sx = (dx * df.width) / kTW;
+            if (sx >= df.width) sx = df.width - 1;
+            int c = static_cast<int>(df.y[y_off + sx]) - 16;
+            int d = 0, e = 0;
+            if (df.is_nv12) {
+                size_t uv_off = static_cast<size_t>(uvy) * df.u_stride + (sx & ~1u);
+                if (uv_off + 1 < df.u.size()) {
+                    d = static_cast<int>(df.u[uv_off]) - 128;
+                    e = static_cast<int>(df.u[uv_off + 1]) - 128;
+                }
+            } else {
+                size_t u_off = static_cast<size_t>(uvy) * df.u_stride + (sx / 2);
+                size_t v_off = static_cast<size_t>(uvy) * df.v_stride + (sx / 2);
+                if (u_off < df.u.size() && v_off < df.v.size()) {
+                    d = static_cast<int>(df.u[u_off]) - 128;
+                    e = static_cast<int>(df.v[v_off]) - 128;
+                }
+            }
+            int r = (298 * c + 459 * e + 128) >> 8;
+            int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+            int b = (298 * c + 541 * d + 128) >> 8;
+            dst_row[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+            dst_row[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+            dst_row[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+            dst_row[dx * 4 + 3] = 255;
+        }
+    }
+    if (!host_id.empty()) {
+        save_device_thumbnail_bmp(host_id, bgra.data(), kTW, kTH, kTW * 4u);
+    }
+    if (!host_ip.empty() && host_ip != host_id) {
+        save_device_thumbnail_bmp(host_ip, bgra.data(), kTW, kTH, kTW * 4u);
+    }
+}
+
+uint16_t query_win_key_modifiers() {
+    uint16_t mods = MOD_NONE;
+    if ((GetKeyState(VK_LSHIFT) & 0x8000) != 0) mods |= MOD_LSHIFT;
+    if ((GetKeyState(VK_RSHIFT) & 0x8000) != 0) mods |= MOD_RSHIFT;
+    if ((GetKeyState(VK_LCONTROL) & 0x8000) != 0) mods |= MOD_LCTRL;
+    if ((GetKeyState(VK_RCONTROL) & 0x8000) != 0) mods |= MOD_RCTRL;
+    if ((GetKeyState(VK_LMENU) & 0x8000) != 0) mods |= MOD_LALT;
+    if ((GetKeyState(VK_RMENU) & 0x8000) != 0) mods |= MOD_RALT;
+    if ((GetKeyState(VK_LWIN) & 0x8000) != 0) mods |= MOD_LGUI;
+    if ((GetKeyState(VK_RWIN) & 0x8000) != 0) mods |= MOD_RGUI;
+    if ((GetKeyState(VK_CAPITAL) & 0x0001) != 0) mods |= MOD_CAPS;
+    return mods;
+}
+
+uint16_t hid_from_win_key(WPARAM wParam, LPARAM lParam) {
+    uint16_t scan = static_cast<uint16_t>((lParam >> 16) & 0xFF);
+    bool extended = (lParam & (1LL << 24)) != 0;
+    if (wParam == VK_PAUSE) {
+        return ND_KEY_PAUSE;
+    }
+    if (scan == 0) {
+        UINT mapped = MapVirtualKeyW(static_cast<UINT>(wParam), MAPVK_VK_TO_VSC_EX);
+        scan = static_cast<uint16_t>(mapped & 0xFF);
+        extended = ((mapped >> 8) & 0xFF) == 0xE0;
+    }
+    return windows_scancode_to_hid(scan, extended);
+}
+
+} // namespace
+
+struct WinD3D11ClientSession::Impl {
+    explicit Impl(WinClientConnectOptions o) : opts(std::move(o)) {}
+
+    WinClientConnectOptions opts;
+    std::atomic<bool> running{false};
+    std::atomic<bool> stop_requested{false};
+    std::atomic<bool> cancel_transfers{false};
+    std::atomic<bool> audio_muted{false};
+
+    mutable std::mutex id_mu;
+    std::string peer_host_id;
+    std::string peer_host_name;
+
+    // Network & protocol state
+    SecureTcpChannel tcp_ch;
+    UdpSocket udp_sock;
+    Endpoint host_udp_ep{};
+    SessionCipher udp_tx_cipher;
+    SessionCipher udp_rx_cipher;
+    std::mutex udp_tx_mu;
+    uint64_t udp_tx_seq = 1;
+    uint32_t session_id = 0;
+    std::vector<RemoteDisplayInfo> displays;
+    uint16_t current_display = 0;
+    StreamConfig live_cfg{};
+    std::atomic<uint32_t> file_tid{100};
+    uint32_t mouse_seq = 1;
+
+    std::mutex upload_mu;
+    std::vector<std::thread> upload_threads;
+
+    // Decoded video frame handoff
+    std::mutex frame_mu;
+    DecodedFrame latest_frame;
+    bool has_new_frame = false;
+    uint64_t decoded_frames = 0;
+
+    // Cursor handoff
+    std::mutex cursor_mu;
+    CursorImage pending_cursor;
+    bool has_new_cursor = false;
+
+    // Telemetry
+    std::mutex stats_mu;
+    uint32_t rtt_us = 0;
+    uint32_t host_fps = 0;
+    uint32_t host_encode_us = 0;
+    uint32_t host_bitrate_kbps = 0;
+    uint32_t client_fps = 0;
+    uint16_t stream_w = 0;
+    uint16_t stream_h = 0;
+    std::string last_status;
+    std::chrono::steady_clock::time_point last_status_ts{};
+
+    // Win32 window & DirectX state (owned by GUI thread)
+    HWND hwnd = nullptr;
+    bool raw_input_registered = false;
+    bool relative_mouse = false;
+    bool show_hud = true;
+    bool is_fullscreen = false;
+    bool os_cursor_hidden = false;
+    WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
+    DWORD saved_style = 0;
+
+    float mouse_client_x = 0.0f;
+    float mouse_client_y = 0.0f;
+    bool mouse_in_client = false;
+    int hovered_hud_btn = 0;
+    D2D1_RECT_F hud_pill_rect{};
+    std::array<HudButton, 4> hud_buttons{};
+    D2D1_RECT_F video_dst_rect{0.0f, 0.0f, 1280.0f, 720.0f};
+
+    // D3D11 + D2D1
+    ComPtr<ID3D11Device> d3d_dev;
+    ComPtr<ID3D11DeviceContext> d3d_ctx;
+    ComPtr<IDXGISwapChain1> swap_chain;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11Buffer> mode_cb;
+    ComPtr<ID3D11SamplerState> sampler;
+    ComPtr<ID3D11RasterizerState> rast_state;
+
+    ComPtr<ID3D11Texture2D> tex_y;
+    ComPtr<ID3D11ShaderResourceView> srv_y;
+    ComPtr<ID3D11Texture2D> tex_uv;
+    ComPtr<ID3D11ShaderResourceView> srv_uv;
+    ComPtr<ID3D11Texture2D> tex_u;
+    ComPtr<ID3D11ShaderResourceView> srv_u;
+    ComPtr<ID3D11Texture2D> tex_v;
+    ComPtr<ID3D11ShaderResourceView> srv_v;
+    uint32_t video_tex_w = 0;
+    uint32_t video_tex_h = 0;
+    bool video_tex_nv12 = true;
+
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1Device> d2d_device;
+    ComPtr<ID2D1DeviceContext> d2d_ctx;
+    ComPtr<ID2D1Bitmap1> d2d_target_bitmap;
+    ComPtr<IDWriteFactory> dwrite_factory;
+    ComPtr<IDWriteTextFormat> hud_font;
+    ComPtr<IDWriteTextFormat> hud_btn_font;
+    ComPtr<IDWriteTextFormat> toast_font;
+
+    ComPtr<ID2D1Bitmap> cursor_bitmap;
+    CursorImage active_cursor;
+
+    uint32_t client_w = 1280;
+    uint32_t client_h = 720;
+
+    void send_udp(const std::vector<uint8_t>& payload) {
+        std::lock_guard<std::mutex> lk(udp_tx_mu);
+        auto pkt = build_udp_packet(session_id, udp_tx_seq++, udp_tx_cipher, opts.encrypt,
+                                    payload.data(), payload.size());
+        udp_sock.send_to(pkt.data(), pkt.size(), host_udp_ep);
+    }
+
+    void set_status(const std::string& msg) {
+        {
+            std::lock_guard<std::mutex> lk(stats_mu);
+            last_status = msg;
+            last_status_ts = std::chrono::steady_clock::now();
+        }
+        if (opts.on_status) {
+            opts.on_status(msg);
+        }
+    }
+
+    void queue_send_file(const std::string& path) {
+        if (path.empty() || !running.load() || !tcp_ch.valid()) return;
+        uint32_t tid = file_tid.fetch_add(1, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(upload_mu);
+        upload_threads.emplace_back([this, tid, path]() {
+            std::string fname = std::filesystem::path(path).filename().string();
+            uint64_t total_sz = 0;
+            {
+                std::error_code ec;
+                auto sz = std::filesystem::file_size(path, ec);
+                if (!ec) total_sz = static_cast<uint64_t>(sz);
+            }
+            if (opts.on_file_transfer) {
+                FileTransferEvent ev{};
+                ev.transfer_id = tid;
+                ev.filename = fname;
+                ev.full_path = path;
+                ev.incoming = false;
+                ev.total_bytes = total_sz;
+                opts.on_file_transfer(ev);
+            }
+            bool ok = send_file_over_channel(
+                tcp_ch, tid, path, "",
+                [this, fname, path](uint32_t id, uint64_t done, uint64_t total) {
+                    if (opts.on_file_transfer) {
+                        FileTransferEvent ev{};
+                        ev.transfer_id = id;
+                        ev.filename = fname;
+                        ev.full_path = path;
+                        ev.incoming = false;
+                        ev.bytes_done = done;
+                        ev.total_bytes = total;
+                        opts.on_file_transfer(ev);
+                    }
+                },
+                &cancel_transfers);
+            if (opts.on_file_transfer) {
+                FileTransferEvent ev{};
+                ev.transfer_id = tid;
+                ev.filename = fname;
+                ev.full_path = path;
+                ev.incoming = false;
+                ev.bytes_done = ok ? total_sz : 0;
+                ev.total_bytes = total_sz;
+                ev.completed = ok;
+                ev.failed = !ok;
+                opts.on_file_transfer(ev);
+            }
+            set_status(ok ? ("Sent: " + fname) : ("Failed to send: " + fname));
+        });
+    }
+
+    void join_uploads() {
+        cancel_transfers = true;
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lk(upload_mu);
+            to_join.swap(upload_threads);
+        }
+        for (auto& t : to_join) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void set_os_cursor_hidden(bool hide) {
+        if (hide && !os_cursor_hidden) {
+            while (ShowCursor(FALSE) >= 0) {}
+            os_cursor_hidden = true;
+        } else if (!hide && os_cursor_hidden) {
+            while (ShowCursor(TRUE) < 0) {}
+            os_cursor_hidden = false;
+        }
+    }
+
+    void set_relative_mouse(bool enable) {
+        relative_mouse = enable;
+        if (enable && hwnd && GetForegroundWindow() == hwnd) {
+            RECT rc{};
+            GetClientRect(hwnd, &rc);
+            POINT tl{rc.left, rc.top};
+            POINT br{rc.right, rc.bottom};
+            ClientToScreen(hwnd, &tl);
+            ClientToScreen(hwnd, &br);
+            RECT clip{tl.x, tl.y, br.x, br.y};
+            ClipCursor(&clip);
+            set_os_cursor_hidden(true);
+            set_status("Game Mode ON (Ctrl+Alt+G to release)");
+        } else {
+            ClipCursor(nullptr);
+            set_os_cursor_hidden(false);
+            if (!enable) {
+                set_status("Game Mode OFF");
+            }
+        }
+    }
+
+    void toggle_fullscreen() {
+        if (!hwnd) return;
+        if (!is_fullscreen) {
+            saved_style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+            GetWindowPlacement(hwnd, &saved_placement);
+            MONITORINFO mi{sizeof(MONITORINFO)};
+            if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(saved_style & ~WS_OVERLAPPEDWINDOW));
+                SetWindowPos(hwnd, HWND_TOP,
+                             mi.rcMonitor.left, mi.rcMonitor.top,
+                             mi.rcMonitor.right - mi.rcMonitor.left,
+                             mi.rcMonitor.bottom - mi.rcMonitor.top,
+                             SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+                is_fullscreen = true;
+            }
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, static_cast<LONG_PTR>(saved_style));
+            SetWindowPlacement(hwnd, &saved_placement);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            is_fullscreen = false;
+        }
+    }
+
+    void open_send_file_dialog() {
+        if (!hwnd) return;
+        bool was_rel = relative_mouse;
+        if (was_rel) set_relative_mouse(false);
+
+        wchar_t file_buf[4096]{};
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = L"All Files\0*.*\0";
+        ofn.lpstrFile = file_buf;
+        ofn.nMaxFile = static_cast<DWORD>(std::size(file_buf));
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        ofn.lpstrTitle = L"Send File to Remote Host";
+        if (GetOpenFileNameW(&ofn)) {
+            queue_send_file(wide_to_utf8(file_buf));
+        }
+    }
+
+    bool init_d3d_and_d2d(HWND w) {
+        RECT rc{};
+        GetClientRect(w, &rc);
+        client_w = std::max<uint32_t>(1, static_cast<uint32_t>(rc.right - rc.left));
+        client_h = std::max<uint32_t>(1, static_cast<uint32_t>(rc.bottom - rc.top));
+
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+            D3D_FEATURE_LEVEL_10_0,
+        };
+        D3D_FEATURE_LEVEL chosen{};
+        HRESULT hr = D3D11CreateDevice(
+            nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+            levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+            &d3d_dev, &chosen, &d3d_ctx);
+        if (FAILED(hr)) {
+            hr = D3D11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flags,
+                levels, static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                &d3d_dev, &chosen, &d3d_ctx);
+            if (FAILED(hr)) return false;
+        }
+
+        ComPtr<IDXGIDevice> dxgi_dev;
+        if (FAILED(d3d_dev.As(&dxgi_dev))) return false;
+        ComPtr<IDXGIAdapter> dxgi_adapter;
+        if (FAILED(dxgi_dev->GetAdapter(&dxgi_adapter))) return false;
+        ComPtr<IDXGIFactory2> dxgi_factory;
+        if (FAILED(dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory)))) return false;
+
+        DXGI_SWAP_CHAIN_DESC1 scd{};
+        scd.Width = client_w;
+        scd.Height = client_h;
+        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        scd.SampleDesc.Count = 1;
+        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount = 2;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+
+        hr = dxgi_factory->CreateSwapChainForHwnd(d3d_dev.Get(), w, &scd, nullptr, nullptr, &swap_chain);
+        if (FAILED(hr)) return false;
+        dxgi_factory->MakeWindowAssociation(w, DXGI_MWA_NO_ALT_ENTER);
+
+        // Compile HLSL shaders
+        ComPtr<ID3DBlob> vs_blob, ps_blob, err_blob;
+        hr = D3DCompile(kVideoVsHlsl, std::strlen(kVideoVsHlsl), "vs", nullptr, nullptr,
+                        "main", "vs_4_0", 0, 0, &vs_blob, &err_blob);
+        if (FAILED(hr)) return false;
+        err_blob.Reset();
+        hr = D3DCompile(kVideoPsHlsl, std::strlen(kVideoPsHlsl), "ps", nullptr, nullptr,
+                        "main", "ps_4_0", 0, 0, &ps_blob, &err_blob);
+        if (FAILED(hr)) return false;
+
+        if (FAILED(d3d_dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &vs))) {
+            return false;
+        }
+        if (FAILED(d3d_dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &ps))) {
+            return false;
+        }
+
+        D3D11_BUFFER_DESC cbd{};
+        cbd.ByteWidth = sizeof(ModeCBData);
+        cbd.Usage = D3D11_USAGE_DEFAULT;
+        cbd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(d3d_dev->CreateBuffer(&cbd, nullptr, &mode_cb))) return false;
+
+        D3D11_SAMPLER_DESC sampd{};
+        sampd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampd.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampd.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        if (FAILED(d3d_dev->CreateSamplerState(&sampd, &sampler))) return false;
+
+        D3D11_RASTERIZER_DESC rastd{};
+        rastd.FillMode = D3D11_FILL_SOLID;
+        rastd.CullMode = D3D11_CULL_NONE;
+        if (FAILED(d3d_dev->CreateRasterizerState(&rastd, &rast_state))) return false;
+
+        // Direct2D 1.1 + DirectWrite sharing DXGI device
+        D2D1_FACTORY_OPTIONS fopt{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                                     &fopt, reinterpret_cast<void**>(d2d_factory.GetAddressOf())))) {
+            return false;
+        }
+        if (FAILED(d2d_factory->CreateDevice(dxgi_dev.Get(), &d2d_device))) return false;
+        if (FAILED(d2d_device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &d2d_ctx))) return false;
+        d2d_ctx->SetDpi(96.0f, 96.0f);
+
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(dwrite_factory.GetAddressOf())))) {
+            return false;
+        }
+        dwrite_factory->CreateTextFormat(
+            L"Consolas", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 12.0f, L"en-US", &hud_font);
+        dwrite_factory->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", &hud_btn_font);
+        dwrite_factory->CreateTextFormat(
+            L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL, 11.5f, L"en-US", &toast_font);
+        if (hud_font) {
+            hud_font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (hud_btn_font) {
+            hud_btn_font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            hud_btn_font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        if (toast_font) {
+            toast_font->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            toast_font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+
+        return create_swapchain_targets();
+    }
+
+    bool create_swapchain_targets() {
+        ComPtr<ID3D11Texture2D> backbuf;
+        if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuf)))) return false;
+        if (FAILED(d3d_dev->CreateRenderTargetView(backbuf.Get(), nullptr, &rtv))) return false;
+
+        ComPtr<IDXGISurface> surface;
+        if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&surface)))) return false;
+        D2D1_BITMAP_PROPERTIES1 bp = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        if (FAILED(d2d_ctx->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &d2d_target_bitmap))) {
+            return false;
+        }
+        return true;
+    }
+
+    void resize_swapchain(uint32_t w, uint32_t h) {
+        if (!swap_chain || w == 0 || h == 0) return;
+        client_w = w;
+        client_h = h;
+        d2d_ctx->SetTarget(nullptr);
+        d2d_target_bitmap.Reset();
+        d3d_ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        rtv.Reset();
+        d3d_ctx->Flush();
+        if (SUCCEEDED(swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0))) {
+            create_swapchain_targets();
+        }
+    }
+
+    bool ensure_video_textures(uint32_t w, uint32_t h, bool is_nv12) {
+        if (tex_y && video_tex_w == w && video_tex_h == h && video_tex_nv12 == is_nv12) {
+            return true;
+        }
+        tex_y.Reset(); srv_y.Reset();
+        tex_uv.Reset(); srv_uv.Reset();
+        tex_u.Reset(); srv_u.Reset();
+        tex_v.Reset(); srv_v.Reset();
+
+        auto create_plane = [&](uint32_t pw, uint32_t ph, DXGI_FORMAT fmt,
+                                ComPtr<ID3D11Texture2D>& out_tex,
+                                ComPtr<ID3D11ShaderResourceView>& out_srv) -> bool {
+            D3D11_TEXTURE2D_DESC td{};
+            td.Width = pw;
+            td.Height = ph;
+            td.MipLevels = 1;
+            td.ArraySize = 1;
+            td.Format = fmt;
+            td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DYNAMIC;
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(d3d_dev->CreateTexture2D(&td, nullptr, &out_tex))) return false;
+            if (FAILED(d3d_dev->CreateShaderResourceView(out_tex.Get(), nullptr, &out_srv))) return false;
+            return true;
+        };
+
+        uint32_t cw = std::max<uint32_t>(1, w / 2);
+        uint32_t ch = std::max<uint32_t>(1, h / 2);
+        if (!create_plane(w, h, DXGI_FORMAT_R8_UNORM, tex_y, srv_y)) return false;
+        if (is_nv12) {
+            if (!create_plane(cw, ch, DXGI_FORMAT_R8G8_UNORM, tex_uv, srv_uv)) return false;
+        } else {
+            if (!create_plane(cw, ch, DXGI_FORMAT_R8_UNORM, tex_u, srv_u)) return false;
+            if (!create_plane(cw, ch, DXGI_FORMAT_R8_UNORM, tex_v, srv_v)) return false;
+        }
+
+        video_tex_w = w;
+        video_tex_h = h;
+        video_tex_nv12 = is_nv12;
+        return true;
+    }
+
+    void upload_plane(ID3D11Texture2D* tex, const uint8_t* src, uint32_t row_bytes,
+                      uint32_t src_stride, uint32_t rows, size_t src_buf_size) {
+        if (!tex || !src || src_stride < row_bytes) return;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(d3d_ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        auto* dst = static_cast<uint8_t*>(mapped.pData);
+        for (uint32_t r = 0; r < rows; ++r) {
+            size_t soff = static_cast<size_t>(r) * src_stride;
+            if (soff + row_bytes > src_buf_size) break;
+            std::memcpy(dst + static_cast<size_t>(r) * mapped.RowPitch, src + soff, row_bytes);
+        }
+        d3d_ctx->Unmap(tex, 0);
+    }
+
+    void upload_video_frame(const DecodedFrame& df) {
+        if (df.width == 0 || df.height == 0 || df.y.empty() || df.u.empty()) return;
+        if (!ensure_video_textures(df.width, df.height, df.is_nv12)) return;
+
+        upload_plane(tex_y.Get(), df.y.data(), df.width, df.y_stride, df.height, df.y.size());
+        uint32_t ch = std::max<uint32_t>(1, df.height / 2);
+        if (df.is_nv12) {
+            uint32_t uv_row_bytes = (df.width / 2) * 2;
+            upload_plane(tex_uv.Get(), df.u.data(), uv_row_bytes, df.u_stride, ch, df.u.size());
+        } else if (!df.v.empty()) {
+            uint32_t cw = std::max<uint32_t>(1, df.width / 2);
+            upload_plane(tex_u.Get(), df.u.data(), cw, df.u_stride, ch, df.u.size());
+            upload_plane(tex_v.Get(), df.v.data(), cw, df.v_stride, ch, df.v.size());
+        }
+    }
+
+    void update_cursor_bitmap(const CursorImage& ci) {
+        active_cursor = ci;
+        cursor_bitmap.Reset();
+        if (!d2d_ctx || !ci.visible || ci.width == 0 || ci.height == 0 ||
+            ci.rgba.size() < static_cast<size_t>(ci.width) * ci.height * 4u) {
+            return;
+        }
+        // Convert RGBA -> premultiplied BGRA for Direct2D
+        std::vector<uint8_t> bgra(static_cast<size_t>(ci.width) * ci.height * 4u);
+        for (size_t i = 0; i < static_cast<size_t>(ci.width) * ci.height; ++i) {
+            uint8_t r = ci.rgba[i * 4 + 0];
+            uint8_t g = ci.rgba[i * 4 + 1];
+            uint8_t b = ci.rgba[i * 4 + 2];
+            uint8_t a = ci.rgba[i * 4 + 3];
+            bgra[i * 4 + 0] = static_cast<uint8_t>((static_cast<uint32_t>(b) * a + 127u) / 255u);
+            bgra[i * 4 + 1] = static_cast<uint8_t>((static_cast<uint32_t>(g) * a + 127u) / 255u);
+            bgra[i * 4 + 2] = static_cast<uint8_t>((static_cast<uint32_t>(r) * a + 127u) / 255u);
+            bgra[i * 4 + 3] = a;
+        }
+        D2D1_BITMAP_PROPERTIES props = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            96.0f, 96.0f);
+        d2d_ctx->CreateBitmap(D2D1::SizeU(ci.width, ci.height), bgra.data(),
+                              ci.width * 4u, &props, &cursor_bitmap);
+    }
+
+    bool point_in_hud(float x, float y) const {
+        if (!show_hud) return false;
+        return x >= hud_pill_rect.left && x <= hud_pill_rect.right &&
+               y >= hud_pill_rect.top && y <= hud_pill_rect.bottom;
+    }
+
+    int hit_test_hud_button(float x, float y) const {
+        if (!show_hud) return 0;
+        for (const auto& b : hud_buttons) {
+            if (x >= b.rect.left && x <= b.rect.right &&
+                y >= b.rect.top && y <= b.rect.bottom) {
+                return b.id;
+            }
+        }
+        return 0;
+    }
+
+    void map_client_to_norm(float x, float y, float& nx, float& ny) const {
+        float w = std::max(1.0f, video_dst_rect.right - video_dst_rect.left);
+        float h = std::max(1.0f, video_dst_rect.bottom - video_dst_rect.top);
+        nx = std::clamp((x - video_dst_rect.left) / w, 0.0f, 1.0f);
+        ny = std::clamp((y - video_dst_rect.top) / h, 0.0f, 1.0f);
+    }
+
+    void render_frame() {
+        if (!d3d_ctx || !swap_chain || !rtv) return;
+
+        // 1. Check pending video frame & cursor
+        DecodedFrame df;
+        bool got_frame = false;
+        {
+            std::lock_guard<std::mutex> lk(frame_mu);
+            if (has_new_frame) {
+                df = std::move(latest_frame);
+                has_new_frame = false;
+                got_frame = true;
+            }
+        }
+        if (got_frame) {
+            upload_video_frame(df);
+        }
+
+        CursorImage ci;
+        bool got_cursor = false;
+        {
+            std::lock_guard<std::mutex> lk(cursor_mu);
+            if (has_new_cursor) {
+                ci = std::move(pending_cursor);
+                has_new_cursor = false;
+                got_cursor = true;
+            }
+        }
+        if (got_cursor) {
+            update_cursor_bitmap(ci);
+        }
+
+        // 2. Clear backbuffer to Obsidian #0A0C12
+        const float clear_col[4] = {10.0f / 255.0f, 12.0f / 255.0f, 18.0f / 255.0f, 1.0f};
+        ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
+        d3d_ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        d3d_ctx->ClearRenderTargetView(rtv.Get(), clear_col);
+
+        // 3. Draw letterboxed YUV video quad
+        float cw = static_cast<float>(std::max<uint32_t>(1, client_w));
+        float ch = static_cast<float>(std::max<uint32_t>(1, client_h));
+        if (tex_y && video_tex_w > 0 && video_tex_h > 0) {
+            float src_ar = static_cast<float>(video_tex_w) / static_cast<float>(video_tex_h);
+            float dst_ar = cw / ch;
+            float vw = cw, vh = ch, vx = 0.0f, vy = 0.0f;
+            if (dst_ar > src_ar) {
+                vh = ch;
+                vw = vh * src_ar;
+                vx = (cw - vw) * 0.5f;
+            } else {
+                vw = cw;
+                vh = vw / src_ar;
+                vy = (ch - vh) * 0.5f;
+            }
+            video_dst_rect = D2D1::RectF(vx, vy, vx + vw, vy + vh);
+
+            D3D11_VIEWPORT vp{vx, vy, vw, vh, 0.0f, 1.0f};
+            d3d_ctx->RSSetViewports(1, &vp);
+            d3d_ctx->RSSetState(rast_state.Get());
+            d3d_ctx->IASetInputLayout(nullptr);
+            d3d_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+
+            ModeCBData cbd{};
+            cbd.is_nv12 = video_tex_nv12 ? 1u : 0u;
+            d3d_ctx->UpdateSubresource(mode_cb.Get(), 0, nullptr, &cbd, 0, 0);
+
+            ID3D11Buffer* cbs[1] = {mode_cb.Get()};
+            ID3D11ShaderResourceView* srvs[4] = {
+                srv_y.Get(),
+                video_tex_nv12 ? srv_uv.Get() : nullptr,
+                video_tex_nv12 ? nullptr : srv_u.Get(),
+                video_tex_nv12 ? nullptr : srv_v.Get(),
+            };
+            ID3D11SamplerState* samps[1] = {sampler.Get()};
+            d3d_ctx->VSSetShader(vs.Get(), nullptr, 0);
+            d3d_ctx->PSSetShader(ps.Get(), nullptr, 0);
+            d3d_ctx->PSSetConstantBuffers(0, 1, cbs);
+            d3d_ctx->PSSetShaderResources(0, 4, srvs);
+            d3d_ctx->PSSetSamplers(0, 1, samps);
+            d3d_ctx->Draw(4, 0);
+
+            ID3D11ShaderResourceView* null_srvs[4] = {nullptr, nullptr, nullptr, nullptr};
+            d3d_ctx->PSSetShaderResources(0, 4, null_srvs);
+        } else {
+            video_dst_rect = D2D1::RectF(0.0f, 0.0f, cw, ch);
+        }
+
+        // 4. Direct2D overlay (Cursor + Floating Obsidian-Coral HUD Pill)
+        if (d2d_ctx && d2d_target_bitmap) {
+            d2d_ctx->SetTarget(d2d_target_bitmap.Get());
+            d2d_ctx->BeginDraw();
+            d2d_ctx->SetTransform(D2D1::Matrix3x2F::Identity());
+
+            // Software remote cursor overlay when not over HUD
+            if (!relative_mouse && mouse_in_client && !point_in_hud(mouse_client_x, mouse_client_y) &&
+                cursor_bitmap && active_cursor.visible) {
+                float cx = mouse_client_x - static_cast<float>(active_cursor.hot_x);
+                float cy = mouse_client_y - static_cast<float>(active_cursor.hot_y);
+                D2D1_RECT_F cr = D2D1::RectF(
+                    cx, cy, cx + static_cast<float>(active_cursor.width),
+                    cy + static_cast<float>(active_cursor.height));
+                d2d_ctx->DrawBitmap(cursor_bitmap.Get(), &cr, 1.0f,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            }
+
+            if (show_hud) {
+                uint32_t cfps = 0, rtt = 0, sw = 0, sh = 0;
+                std::string st_txt;
+                std::chrono::steady_clock::time_point st_ts{};
+                {
+                    std::lock_guard<std::mutex> lk(stats_mu);
+                    cfps = client_fps;
+                    rtt = rtt_us;
+                    sw = stream_w ? stream_w : static_cast<uint16_t>(video_tex_w);
+                    sh = stream_h ? stream_h : static_cast<uint16_t>(video_tex_h);
+                    st_txt = last_status;
+                    st_ts = last_status_ts;
+                }
+
+                wchar_t telem_buf[128]{};
+                std::swprintf(telem_buf, std::size(telem_buf),
+                              L"%u FPS  \u00B7  %.1fms  \u00B7  %ux%u",
+                              cfps, static_cast<double>(rtt) / 1000.0, sw, sh);
+
+                const float pill_w = std::min(760.0f, std::max(560.0f, cw - 24.0f));
+                const float pill_h = 34.0f;
+                const float px = (cw - pill_w) * 0.5f;
+                const float py = 10.0f;
+                hud_pill_rect = D2D1::RectF(px, py, px + pill_w, py + pill_h);
+
+                ComPtr<ID2D1SolidColorBrush> br_bg, br_border, br_emerald, br_coral,
+                    br_btn, br_btn_hover, br_danger, br_txt, br_muted;
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x111722, 0.92f), &br_bg);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &br_border);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x34D399, 1.0f), &br_emerald);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xE9534F, 0.95f), &br_coral);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x1F2736, 0.95f), &br_btn);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2B3549, 0.98f), &br_btn_hover);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x521C22, 0.95f), &br_danger);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &br_txt);
+                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &br_muted);
+
+                D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_pill_rect, 17.0f, 17.0f);
+                d2d_ctx->FillRoundedRectangle(pill_rr, br_bg.Get());
+                d2d_ctx->DrawRoundedRectangle(pill_rr, br_border.Get(), 1.0f);
+
+                // Emerald indicator dot
+                d2d_ctx->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px + 15.0f, py + pill_h * 0.5f), 3.5f, 3.5f),
+                                     br_emerald.Get());
+
+                // Buttons laid out right-to-left inside the pill
+                hud_buttons[3] = {D2D1_RECT_F{}, L"Disconnect", 4, false, true};
+                hud_buttons[2] = {D2D1_RECT_F{}, L"Send File", 3, false, false};
+                hud_buttons[1] = {D2D1_RECT_F{}, audio_muted.load() ? L"Muted" : L"Audio", 2, audio_muted.load(), false};
+                hud_buttons[0] = {D2D1_RECT_F{}, L"Game Mode [Ctrl+Alt+G]", 1, relative_mouse, false};
+
+                const float widths[4] = {152.0f, 64.0f, 76.0f, 84.0f};
+                float rx = px + pill_w - 8.0f;
+                for (int idx = 3; idx >= 0; --idx) {
+                    float bw = widths[idx];
+                    float bx0 = rx - bw;
+                    hud_buttons[idx].rect = D2D1::RectF(bx0, py + 5.0f, rx, py + pill_h - 5.0f);
+                    rx = bx0 - 6.0f;
+                }
+
+                D2D1_RECT_F telem_rect = D2D1::RectF(px + 25.0f, py, rx - 6.0f, py + pill_h);
+                if (hud_font) {
+                    d2d_ctx->DrawTextW(telem_buf, static_cast<UINT32>(std::wcslen(telem_buf)),
+                                       hud_font.Get(), telem_rect, br_txt.Get(),
+                                       D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+
+                for (const auto& b : hud_buttons) {
+                    ID2D1SolidColorBrush* fill = br_btn.Get();
+                    if (b.active) fill = br_coral.Get();
+                    else if (b.danger) fill = (hovered_hud_btn == b.id) ? br_coral.Get() : br_danger.Get();
+                    else if (hovered_hud_btn == b.id) fill = br_btn_hover.Get();
+
+                    D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 11.0f, 11.0f);
+                    d2d_ctx->FillRoundedRectangle(brr, fill);
+                    d2d_ctx->DrawRoundedRectangle(brr, br_border.Get(), 0.75f);
+                    if (hud_btn_font) {
+                        d2d_ctx->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()),
+                                           hud_btn_font.Get(), b.rect, br_txt.Get());
+                    }
+                }
+
+                // Brief toast pill below main HUD for 4s after status changes
+                if (!st_txt.empty() &&
+                    std::chrono::steady_clock::now() - st_ts < std::chrono::seconds(4)) {
+                    std::wstring wst = utf8_to_wide(st_txt);
+                    float tw = std::min(520.0f, std::max(220.0f, static_cast<float>(wst.size()) * 7.2f + 28.0f));
+                    D2D1_RECT_F tr = D2D1::RectF((cw - tw) * 0.5f, py + pill_h + 6.0f,
+                                                 (cw + tw) * 0.5f, py + pill_h + 28.0f);
+                    D2D1_ROUNDED_RECT trr = D2D1::RoundedRect(tr, 11.0f, 11.0f);
+                    d2d_ctx->FillRoundedRectangle(trr, br_bg.Get());
+                    d2d_ctx->DrawRoundedRectangle(trr, br_border.Get(), 0.75f);
+                    if (toast_font) {
+                        d2d_ctx->DrawTextW(wst.c_str(), static_cast<UINT32>(wst.size()),
+                                           toast_font.Get(), tr, br_emerald.Get());
+                    }
+                }
+            }
+
+            HRESULT hr = d2d_ctx->EndDraw();
+            if (hr == D2DERR_RECREATE_TARGET) {
+                d2d_ctx->SetTarget(nullptr);
+                d2d_target_bitmap.Reset();
+                create_swapchain_targets();
+            }
+        }
+
+        swap_chain->Present(0, 0);
+    }
+
+    LRESULT handle_msg(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_CREATE: {
+                hwnd = w;
+                BOOL dark = TRUE;
+                DwmSetWindowAttribute(w, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+                DragAcceptFiles(w, TRUE);
+                RAWINPUTDEVICE rid{};
+                rid.usUsagePage = 0x01;
+                rid.usUsage = 0x02;
+                rid.dwFlags = RIDEV_INPUTSINK;
+                rid.hwndTarget = w;
+                raw_input_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
+                SetTimer(w, kHudTimerId, 16, nullptr);
+                return 0;
+            }
+            case WM_SIZE: {
+                uint32_t nw = LOWORD(lp);
+                uint32_t nh = HIWORD(lp);
+                if (nw > 0 && nh > 0 && wp != SIZE_MINIMIZED) {
+                    resize_swapchain(nw, nh);
+                }
+                return 0;
+            }
+            case WM_ACTIVATE: {
+                if (LOWORD(wp) == WA_INACTIVE && relative_mouse) {
+                    set_relative_mouse(false);
+                }
+                return 0;
+            }
+            case WM_KILLFOCUS: {
+                if (relative_mouse) {
+                    set_relative_mouse(false);
+                }
+                return 0;
+            }
+            case WM_SETCURSOR: {
+                if (LOWORD(lp) == HTCLIENT) {
+                    if (relative_mouse ||
+                        (!point_in_hud(mouse_client_x, mouse_client_y) && cursor_bitmap && active_cursor.visible)) {
+                        SetCursor(nullptr);
+                        return TRUE;
+                    }
+                    if (hovered_hud_btn != 0) {
+                        SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                        return TRUE;
+                    }
+                }
+                return DefWindowProcW(w, msg, wp, lp);
+            }
+            case WM_INPUT: {
+                if (!relative_mouse || GetForegroundWindow() != w || !running.load()) {
+                    return DefWindowProcW(w, msg, wp, lp);
+                }
+                UINT sz = 0;
+                GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+                if (sz > 0 && sz <= 256) {
+                    uint8_t raw_buf[256]{};
+                    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lp), RID_INPUT,
+                                        raw_buf, &sz, sizeof(RAWINPUTHEADER)) == sz) {
+                        const auto* raw = reinterpret_cast<const RAWINPUT*>(raw_buf);
+                        if (raw->header.dwType == RIM_TYPEMOUSE &&
+                            (raw->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                            LONG dx = raw->data.mouse.lLastX;
+                            LONG dy = raw->data.mouse.lLastY;
+                            if (dx != 0 || dy != 0) {
+                                ByteWriter mw;
+                                mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
+                                mw.write_u32(mouse_seq++);
+                                mw.write_u8(kMouseFlagRelative);
+                                mw.write_f32(static_cast<float>(dx));
+                                mw.write_f32(static_cast<float>(dy));
+                                send_udp(mw.data());
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            case WM_MOUSEMOVE: {
+                mouse_client_x = static_cast<float>(GET_X_LPARAM(lp));
+                mouse_client_y = static_cast<float>(GET_Y_LPARAM(lp));
+                mouse_in_client = true;
+                hovered_hud_btn = hit_test_hud_button(mouse_client_x, mouse_client_y);
+                if (!relative_mouse && running.load() && !point_in_hud(mouse_client_x, mouse_client_y)) {
+                    float nx = 0.0f, ny = 0.0f;
+                    map_client_to_norm(mouse_client_x, mouse_client_y, nx, ny);
+                    ByteWriter mw;
+                    mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
+                    mw.write_u32(mouse_seq++);
+                    mw.write_u8(0);
+                    mw.write_f32(nx);
+                    mw.write_f32(ny);
+                    send_udp(mw.data());
+                }
+                return 0;
+            }
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONUP:
+            case WM_RBUTTONDOWN:
+            case WM_RBUTTONUP:
+            case WM_MBUTTONDOWN:
+            case WM_MBUTTONUP:
+            case WM_XBUTTONDOWN:
+            case WM_XBUTTONUP: {
+                float mx = static_cast<float>(GET_X_LPARAM(lp));
+                float my = static_cast<float>(GET_Y_LPARAM(lp));
+                if (msg == WM_LBUTTONDOWN && point_in_hud(mx, my)) {
+                    int bid = hit_test_hud_button(mx, my);
+                    if (bid == 1) {
+                        set_relative_mouse(!relative_mouse);
+                    } else if (bid == 2) {
+                        bool next_mute = !audio_muted.load();
+                        audio_muted = next_mute;
+                        set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                    } else if (bid == 3) {
+                        open_send_file_dialog();
+                    } else if (bid == 4) {
+                        PostMessageW(w, WM_CLOSE, 0, 0);
+                    }
+                    return 0;
+                }
+                if (!running.load()) return 0;
+                uint8_t btn = 1;
+                bool down = false;
+                switch (msg) {
+                    case WM_LBUTTONDOWN: btn = 1; down = true; break;
+                    case WM_LBUTTONUP: btn = 1; down = false; break;
+                    case WM_MBUTTONDOWN: btn = 2; down = true; break;
+                    case WM_MBUTTONUP: btn = 2; down = false; break;
+                    case WM_RBUTTONDOWN: btn = 3; down = true; break;
+                    case WM_RBUTTONUP: btn = 3; down = false; break;
+                    case WM_XBUTTONDOWN:
+                        btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 4 : 5;
+                        down = true;
+                        break;
+                    case WM_XBUTTONUP:
+                        btn = (GET_XBUTTON_WPARAM(wp) == XBUTTON1) ? 4 : 5;
+                        down = false;
+                        break;
+                    default: break;
+                }
+                float nx = -1.0f, ny = -1.0f;
+                if (!relative_mouse) {
+                    map_client_to_norm(mx, my, nx, ny);
+                }
+                ByteWriter bw;
+                bw.write_u8(btn);
+                bw.write_u8(down ? 1 : 0);
+                bw.write_f32(nx);
+                bw.write_f32(ny);
+                tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_BUTTON, bw.data());
+                return 0;
+            }
+            case WM_MOUSEWHEEL:
+            case WM_MOUSEHWHEEL: {
+                if (!running.load()) return 0;
+                float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
+                ByteWriter ww;
+                if (msg == WM_MOUSEHWHEEL) {
+                    ww.write_f32(delta);
+                    ww.write_f32(0.0f);
+                } else {
+                    ww.write_f32(0.0f);
+                    ww.write_f32(delta);
+                }
+                tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_WHEEL, ww.data());
+                return 0;
+            }
+            case WM_KEYDOWN:
+            case WM_KEYUP:
+            case WM_SYSKEYDOWN:
+            case WM_SYSKEYUP: {
+                if (!running.load()) return 0;
+                bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                bool repeat = down && ((lp & (1LL << 30)) != 0);
+                uint16_t hid = hid_from_win_key(wp, lp);
+                uint16_t mods = query_win_key_modifiers();
+                bool ctrl_alt = ((mods & (MOD_LCTRL | MOD_RCTRL)) != 0) &&
+                                ((mods & (MOD_LALT | MOD_RALT)) != 0);
+
+                if (down && !repeat) {
+                    if (hid == ND_KEY_F11 || (ctrl_alt && hid == ND_KEY_F)) {
+                        toggle_fullscreen();
+                        return 0;
+                    }
+                    if (ctrl_alt && hid == ND_KEY_G) {
+                        set_relative_mouse(!relative_mouse);
+                        return 0;
+                    }
+                    if (ctrl_alt && hid == ND_KEY_H) {
+                        show_hud = !show_hud;
+                        return 0;
+                    }
+                    if (ctrl_alt && hid == ND_KEY_M) {
+                        bool next_mute = !audio_muted.load();
+                        audio_muted = next_mute;
+                        set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                        return 0;
+                    }
+                    if (ctrl_alt && hid == ND_KEY_D && displays.size() > 1) {
+                        current_display = static_cast<uint16_t>((current_display + 1) % displays.size());
+                        live_cfg.display_index = current_display;
+                        ByteWriter cw;
+                        cw.write_u16(live_cfg.display_index);
+                        cw.write_u16(live_cfg.target_fps);
+                        cw.write_u32(live_cfg.bitrate_kbps);
+                        cw.write_u8(static_cast<uint8_t>(live_cfg.video_codec));
+                        cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
+                        cw.write_u8(live_cfg.audio_enabled);
+                        cw.write_u8(live_cfg.low_latency_mode);
+                        tcp_ch.send_msg(TcpMsgType::STREAM_CONFIG, cw.data());
+                        return 0;
+                    }
+                    if (ctrl_alt && hid == ND_KEY_Q) {
+                        PostMessageW(w, WM_CLOSE, 0, 0);
+                        return 0;
+                    }
+                }
+
+                if (hid != ND_KEY_UNKNOWN) {
+                    ByteWriter kw;
+                    kw.write_u16(hid);
+                    kw.write_u8(down ? 1 : 0);
+                    kw.write_u16(mods);
+                    tcp_ch.send_msg(TcpMsgType::INPUT_KEY, kw.data());
+                }
+                return 0;
+            }
+            case WM_DROPFILES: {
+                HDROP drop = reinterpret_cast<HDROP>(wp);
+                UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+                for (UINT i = 0; i < count; ++i) {
+                    UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (len > 0) {
+                        std::wstring path_w(static_cast<size_t>(len) + 1, L'\0');
+                        DragQueryFileW(drop, i, path_w.data(), len + 1);
+                        path_w.resize(len);
+                        queue_send_file(wide_to_utf8(path_w));
+                    }
+                }
+                DragFinish(drop);
+                return 0;
+            }
+            case kMsgStreamWakeup:
+                render_frame();
+                if (!running.load()) {
+                    DestroyWindow(w);
+                }
+                return 0;
+            case WM_TIMER:
+                if (wp == kHudTimerId) {
+                    render_frame();
+                    if (!running.load()) {
+                        DestroyWindow(w);
+                    }
+                }
+                return 0;
+            case WM_PAINT: {
+                PAINTSTRUCT ps_paint{};
+                BeginPaint(w, &ps_paint);
+                render_frame();
+                EndPaint(w, &ps_paint);
+                return 0;
+            }
+            case WM_CLOSE:
+                running = false;
+                set_relative_mouse(false);
+                DestroyWindow(w);
+                return 0;
+            case WM_DESTROY:
+                KillTimer(w, kHudTimerId);
+                set_relative_mouse(false);
+                if (raw_input_registered) {
+                    RAWINPUTDEVICE rid{};
+                    rid.usUsagePage = 0x01;
+                    rid.usUsage = 0x02;
+                    rid.dwFlags = RIDEV_REMOVE;
+                    rid.hwndTarget = nullptr;
+                    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+                    raw_input_registered = false;
+                }
+                running = false;
+                hwnd = nullptr;
+                PostQuitMessage(0);
+                return 0;
+            default:
+                return DefWindowProcW(w, msg, wp, lp);
+        }
+    }
+
+    static LRESULT CALLBACK wnd_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+        if (msg == WM_NCCREATE) {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            auto* self = static_cast<Impl*>(cs->lpCreateParams);
+            SetWindowLongPtrW(w, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+            return DefWindowProcW(w, msg, wp, lp);
+        }
+        auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(w, GWLP_USERDATA));
+        if (self) {
+            return self->handle_msg(w, msg, wp, lp);
+        }
+        return DefWindowProcW(w, msg, wp, lp);
+    }
+
+    int run() {
+        std::string closed_error;
+        auto notify_closed = [&]() {
+            if (opts.on_closed) {
+                opts.on_closed(closed_error);
+            }
+        };
+
+        HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        bool com_init = SUCCEEDED(com_hr);
+
+        TcpSocket sock = TcpSocket::connect_to(opts.host, opts.port, 5000);
+        if (!sock.valid()) {
+            closed_error = "Failed to connect to " + opts.host + ":" + std::to_string(opts.port);
+            std::cerr << closed_error << "\n";
+            if (com_init) CoUninitialize();
+            notify_closed();
+            return 1;
+        }
+
+        SessionCipher cipher;
+        std::string cid = load_or_create_client_id();
+        HandshakeResult hs = perform_client_handshake(
+            sock, opts.pin, opts.stream, get_local_hostname(), cipher, opts.encrypt,
+            cid, opts.trusted_token, opts.request_pair);
+        if (!hs.ok) {
+            closed_error = "Handshake failed: " + hs.error;
+            std::cerr << closed_error << "\n";
+            if (com_init) CoUninitialize();
+            notify_closed();
+            return 1;
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(id_mu);
+            peer_host_id = hs.host_id;
+            peer_host_name = hs.peer_name;
+        }
+        session_id = hs.session_id;
+        displays = hs.displays;
+        current_display = opts.stream.display_index;
+        live_cfg = opts.stream;
+        audio_muted = (opts.stream.audio_enabled == 0);
+
+        tcp_ch.attach(std::move(sock), cipher, opts.encrypt);
+
+        if (!udp_sock.bind_any(0)) {
+            closed_error = "Failed to bind client UDP socket";
+            std::cerr << closed_error << "\n";
+            tcp_ch.close();
+            if (com_init) CoUninitialize();
+            notify_closed();
+            return 1;
+        }
+        udp_sock.configure_buffers(4 * 1024 * 1024, 4 * 1024 * 1024);
+        host_udp_ep = UdpSocket::resolve(opts.host, hs.udp_port);
+        udp_tx_cipher = cipher;
+        udp_rx_cipher = cipher;
+
+        for (int i = 0; i < 3; ++i) {
+            std::vector<uint8_t> bind_payload = {static_cast<uint8_t>(UdpMsgType::UDP_BIND)};
+            send_udp(bind_payload);
+        }
+
+        WinMfDecoder decoder;
+        if (!decoder.init(opts.stream.video_codec)) {
+            closed_error = "Failed to initialize Media Foundation video decoder";
+            std::cerr << closed_error << "\n";
+            tcp_ch.close();
+            udp_sock.close();
+            if (com_init) CoUninitialize();
+            notify_closed();
+            return 1;
+        }
+
+        WinWasapiPlayback audio_out;
+        bool audio_ok = (!opts.headless && opts.stream.audio_enabled) ? audio_out.init(48000, 2) : false;
+
+        running = true;
+        if (!opts.send_file_path.empty()) {
+            queue_send_file(opts.send_file_path);
+        }
+
+        // Gamepad client
+        WinGamepadClient gamepad_client;
+        std::atomic<uint32_t> raw_hid_seq{1};
+        gamepad_client.on_connect = [this](const GamepadInfo& info) {
+            if (!running.load()) return;
+            tcp_ch.send_msg(TcpMsgType::GAMEPAD_CONNECT, serialize_gamepad_info(info));
+            set_status("Gamepad: " + info.name);
+        };
+        gamepad_client.on_disconnect = [this](uint8_t slot) {
+            if (!running.load()) return;
+            ByteWriter dw(4);
+            dw.write_u8(slot);
+            tcp_ch.send_msg(TcpMsgType::GAMEPAD_DISCONNECT, dw.data());
+        };
+        gamepad_client.on_state = [this](const GamepadState& gs) {
+            if (!running.load()) return;
+            ByteWriter sw(128);
+            sw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_GAMEPAD_STATE));
+            serialize_gamepad_state(gs, sw);
+            send_udp(sw.data());
+        };
+        gamepad_client.on_raw_hid_in = [this, &raw_hid_seq](uint8_t slot, const uint8_t* usb64, size_t len) {
+            if (!running.load() || !usb64 || len == 0) return;
+            GamepadState gs{};
+            gs.slot = slot;
+            gs.flags = GP_STATE_HAS_RAW_HID;
+            gs.seq = raw_hid_seq.fetch_add(1, std::memory_order_relaxed);
+            gs.raw_hid_report.assign(usb64, usb64 + len);
+            ByteWriter sw(128 + len);
+            sw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_GAMEPAD_STATE));
+            serialize_gamepad_state(gs, sw);
+            send_udp(sw.data());
+        };
+        gamepad_client.on_log = [](const std::string& m) {
+            std::cout << "[RaguDesk-Gamepad] " << m << "\n";
+        };
+        if (!opts.headless) {
+            gamepad_client.start();
+        }
+
+        // Clipboard sync (headless-safe: skip when headless)
+        WinClipboard clipboard;
+        if (!opts.headless) {
+            clipboard.start([this](const std::string& txt) {
+                if (!running.load() || txt.empty()) return;
+                ByteWriter cw;
+                cw.write_str32(txt);
+                tcp_ch.send_msg(TcpMsgType::CLIPBOARD_TEXT, cw.data());
+            });
+        }
+
+        // Create Win32 Window + D3D11/D2D1 if not headless
+        if (!opts.headless) {
+            HINSTANCE hinst = GetModuleHandleW(nullptr);
+            const wchar_t* kClassName = L"RaguDeskD3D11ClientWnd";
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.style = CS_HREDRAW | CS_VREDRAW;
+            wc.lpfnWndProc = Impl::wnd_proc;
+            wc.hInstance = hinst;
+            wc.hIcon = LoadIconW(hinst, MAKEINTRESOURCEW(IDI_APPICON));
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+            wc.lpszClassName = kClassName;
+            RegisterClassExW(&wc);
+
+            int init_w = hs.displays.empty() ? 1280 : std::min<int>(1600, hs.displays[0].width);
+            int init_h = hs.displays.empty() ? 720 : std::min<int>(900, hs.displays[0].height);
+            RECT adj{0, 0, init_w, init_h};
+            AdjustWindowRectEx(&adj, WS_OVERLAPPEDWINDOW, FALSE, 0);
+
+            std::string title_u8 = "RaguDesk 1.3 \u2014 " + hs.peer_name + " (" + opts.host + ")";
+            std::wstring title_w = utf8_to_wide(title_u8);
+            hwnd = CreateWindowExW(
+                0, kClassName, title_w.c_str(),
+                WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
+                adj.right - adj.left, adj.bottom - adj.top,
+                nullptr, nullptr, hinst, this);
+            if (!hwnd || !init_d3d_and_d2d(hwnd)) {
+                closed_error = "Failed to initialize Direct3D 11 / Direct2D client window";
+                if (hwnd) {
+                    DestroyWindow(hwnd);
+                    hwnd = nullptr;
+                }
+                running = false;
+                clipboard.stop();
+                gamepad_client.stop();
+                if (audio_ok) audio_out.close();
+                tcp_ch.close();
+                udp_sock.close();
+                if (com_init) CoUninitialize();
+                notify_closed();
+                return 1;
+            }
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            if (opts.fullscreen) {
+                toggle_fullscreen();
+            }
+        }
+
+        // UDP receiver thread
+        std::thread udp_thread([&]() {
+            VideoReassembler reassembler;
+            ImaAdpcmDecoder adpcm;
+            ImaAdpcm4chDecoder haptic_adpcm[kMaxGamepads];
+            uint8_t buf[2048];
+            std::vector<uint8_t> payload;
+            std::vector<ReassembledFrame> completed;
+            auto last_maint = std::chrono::steady_clock::now();
+            auto last_bind = last_maint;
+            auto fps_start = last_maint;
+            auto connect_ts = last_maint;
+            auto last_thumb = last_maint;
+            bool saved_first_thumb = false;
+            uint32_t fps_cnt = 0;
+            VideoCodec active_codec = opts.stream.video_codec;
+
+            auto process_udp = [&](int n) {
+                if (!parse_udp_packet(buf, static_cast<size_t>(n), session_id,
+                                      udp_rx_cipher, opts.encrypt, payload) || payload.empty()) {
+                    return;
+                }
+                auto mtype = static_cast<UdpMsgType>(payload[0]);
+                if (mtype == UdpMsgType::UDP_VIDEO_FRAG) {
+                    completed.clear();
+                    reassembler.push_fragment(payload.data(), payload.size(), completed);
+                    for (auto& rf : completed) {
+                        bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
+                        if (reassembler.waiting_for_idr() && !is_key) {
+                            continue;
+                        }
+                        VideoCodec fcodec = (rf.video_flags & kVideoFlagHevc) ? VideoCodec::HEVC : VideoCodec::H264;
+                        if (fcodec != active_codec) {
+                            decoder.init(fcodec);
+                            active_codec = fcodec;
+                        }
+                        DecodedFrame df;
+                        if (decoder.decode(rf.data.data(), rf.data.size(), df)) {
+                            auto t_now = std::chrono::steady_clock::now();
+                            bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
+                                              (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
+                            if (want_thumb && !opts.headless) {
+                                saved_first_thumb = true;
+                                last_thumb = t_now;
+                                save_thumbnail_from_frame(df, hs.host_id, opts.host);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(stats_mu);
+                                stream_w = static_cast<uint16_t>(df.width);
+                                stream_h = static_cast<uint16_t>(df.height);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(frame_mu);
+                                latest_frame = std::move(df);
+                                has_new_frame = true;
+                                ++decoded_frames;
+                            }
+                            ++fps_cnt;
+                            if (hwnd) {
+                                PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
+                            }
+                        } else {
+                            std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
+                            send_udp(pli);
+                        }
+                    }
+                } else if (mtype == UdpMsgType::UDP_AUDIO && audio_ok && !audio_muted.load()) {
+                    ByteReader ar(payload);
+                    (void)ar.read_u8();
+                    (void)ar.read_u32();
+                    auto acodec = static_cast<AudioCodec>(ar.read_u8());
+                    uint16_t samples = ar.read_u16();
+                    (void)ar.read_u64();
+                    if (ar.ok() && samples > 0) {
+                        if (acodec == AudioCodec::IMA_ADPCM) {
+                            auto pcm = adpcm.decode(ar.ptr(), ar.remaining(), samples);
+                            if (!pcm.empty()) audio_out.write_frames(pcm.data(), pcm.size() / 2);
+                        } else if (acodec == AudioCodec::PCM16 && ar.remaining() >= static_cast<size_t>(samples) * 4u) {
+                            audio_out.write_frames(reinterpret_cast<const int16_t*>(ar.ptr()), samples);
+                        }
+                    }
+                } else if (mtype == UdpMsgType::UDP_GAMEPAD_HID_OUT) {
+                    ByteReader hr(payload.data() + 1, payload.size() - 1);
+                    uint8_t slot = 0;
+                    uint32_t seq = 0;
+                    std::vector<uint8_t> report;
+                    if (parse_gamepad_hid_out(hr, slot, seq, report) && !report.empty()) {
+                        (void)seq;
+                        gamepad_client.handle_raw_hid_out(slot, report.data(), report.size());
+                    }
+                } else if (mtype == UdpMsgType::UDP_HAPTIC_AUDIO && !opts.headless && !audio_muted.load()) {
+                    ByteReader hr(payload.data() + 1, payload.size() - 1);
+                    HapticAudioHeader hdr{};
+                    const uint8_t* hdata = nullptr;
+                    size_t hlen = 0;
+                    if (parse_haptic_audio_packet(hr, hdr, hdata, hlen) &&
+                        hdr.channels == 4 && hdr.frames > 0 && hdr.slot < kMaxGamepads) {
+                        if (hdr.codec == AudioCodec::IMA_ADPCM) {
+                            auto pcm = haptic_adpcm[hdr.slot].decode(hdata, hlen, hdr.frames);
+                            if (pcm.size() >= static_cast<size_t>(hdr.frames) * 4u) {
+                                gamepad_client.push_haptic_audio_4ch(hdr.slot, pcm.data(), hdr.frames);
+                            }
+                        } else if (hdr.codec == AudioCodec::PCM16 &&
+                                   hlen >= static_cast<size_t>(hdr.frames) * 4u * sizeof(int16_t)) {
+                            gamepad_client.push_haptic_audio_4ch(
+                                hdr.slot, reinterpret_cast<const int16_t*>(hdata), hdr.frames);
+                        }
+                    }
+                }
+            };
+
+            while (running.load()) {
+                Endpoint src;
+                int n = udp_sock.recv_from(buf, sizeof(buf), src, 3);
+                if (n > 0) {
+                    process_udp(n);
+                    while (running.load() && (n = udp_sock.recv_from_nowait(buf, sizeof(buf), src)) > 0) {
+                        process_udp(n);
+                    }
+                }
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_maint >= std::chrono::milliseconds(3)) {
+                    last_maint = now;
+                    std::vector<NackRequest> nacks;
+                    bool pli = false;
+                    reassembler.poll_maintenance(nacks, pli);
+                    for (const auto& nk : nacks) {
+                        ByteWriter w;
+                        w.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_VIDEO_NACK));
+                        w.write_u32(nk.frame_id);
+                        w.write_u16(nk.base_idx);
+                        w.write_u64(nk.missing_mask);
+                        send_udp(w.data());
+                    }
+                    if (pli) {
+                        std::vector<uint8_t> p = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
+                        send_udp(p);
+                    }
+                }
+                if (now - last_bind >= std::chrono::seconds(2)) {
+                    last_bind = now;
+                    std::vector<uint8_t> b = {static_cast<uint8_t>(UdpMsgType::UDP_BIND)};
+                    send_udp(b);
+                }
+                if (now - fps_start >= std::chrono::seconds(1)) {
+                    double secs = std::chrono::duration<double>(now - fps_start).count();
+                    std::lock_guard<std::mutex> lk(stats_mu);
+                    client_fps = static_cast<uint32_t>(fps_cnt / std::max(0.001, secs) + 0.5);
+                    fps_cnt = 0;
+                    fps_start = now;
+                }
+            }
+        });
+
+        // TCP control receiver thread
+        std::thread tcp_thread([&]() {
+            FileReceiver file_rx;
+            std::unordered_map<uint32_t, std::pair<std::string, uint64_t>> rx_meta;
+            auto last_ping = std::chrono::steady_clock::now();
+            while (running.load()) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_ping >= std::chrono::seconds(1)) {
+                    last_ping = now;
+                    ByteWriter pw;
+                    pw.write_u64(steady_now_us());
+                    tcp_ch.send_msg(TcpMsgType::PING, pw.data());
+                }
+                if (!tcp_ch.poll_readable(50)) continue;
+
+                TcpMsgType type{};
+                uint8_t flags = 0;
+                std::vector<uint8_t> payload;
+                if (!tcp_ch.recv_msg(type, payload, flags, 2000)) {
+                    running = false;
+                    if (hwnd) PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
+                    break;
+                }
+                ByteReader r(payload);
+                switch (type) {
+                    case TcpMsgType::PONG: {
+                        uint64_t ts = r.read_u64();
+                        uint32_t hfps = r.read_u32();
+                        uint32_t henc = r.read_u32();
+                        uint32_t hkbps = r.read_u32();
+                        if (r.ok()) {
+                            uint64_t now_us = steady_now_us();
+                            std::lock_guard<std::mutex> lk(stats_mu);
+                            rtt_us = (now_us > ts) ? static_cast<uint32_t>(now_us - ts) : 0;
+                            host_fps = hfps;
+                            host_encode_us = henc;
+                            host_bitrate_kbps = hkbps;
+                        }
+                        break;
+                    }
+                    case TcpMsgType::CURSOR_SHAPE: {
+                        CursorImage ci;
+                        ci.width = r.read_u16();
+                        ci.height = r.read_u16();
+                        ci.hot_x = r.read_u16();
+                        ci.hot_y = r.read_u16();
+                        ci.visible = (r.read_u8() != 0);
+                        size_t bytes = static_cast<size_t>(ci.width) * ci.height * 4u;
+                        if (bytes <= 1024u * 1024u) {
+                            ci.rgba.resize(bytes);
+                            if (bytes > 0) r.read_bytes(ci.rgba.data(), bytes);
+                            if (r.ok()) {
+                                std::lock_guard<std::mutex> lk(cursor_mu);
+                                pending_cursor = std::move(ci);
+                                has_new_cursor = true;
+                            }
+                        }
+                        break;
+                    }
+                    case TcpMsgType::CLIPBOARD_TEXT: {
+                        std::string txt = r.read_str32();
+                        if (r.ok() && !opts.headless) {
+                            clipboard.set_text(txt);
+                        }
+                        break;
+                    }
+                    case TcpMsgType::FILE_OFFER: {
+                        uint32_t tid = r.read_u32();
+                        uint64_t sz = r.read_u64();
+                        std::string fname = r.read_str16();
+                        std::string dest_dir = (r.remaining() >= 2) ? r.read_str16() : "";
+                        if (r.ok()) {
+                            rx_meta[tid] = {fname, sz};
+                            if (opts.on_file_transfer) {
+                                FileTransferEvent ev{};
+                                ev.transfer_id = tid;
+                                ev.filename = fname;
+                                ev.incoming = true;
+                                ev.total_bytes = sz;
+                                opts.on_file_transfer(ev);
+                            }
+                            file_rx.on_offer(tid, fname, sz, dest_dir,
+                                [this, fname](uint32_t id, uint64_t done, uint64_t total) {
+                                    if (opts.on_file_transfer) {
+                                        FileTransferEvent ev{};
+                                        ev.transfer_id = id;
+                                        ev.filename = fname;
+                                        ev.incoming = true;
+                                        ev.bytes_done = done;
+                                        ev.total_bytes = total;
+                                        opts.on_file_transfer(ev);
+                                    }
+                                });
+                        }
+                        break;
+                    }
+                    case TcpMsgType::FILE_CHUNK: {
+                        uint32_t tid = r.read_u32();
+                        uint64_t off = r.read_u64();
+                        if (r.ok()) file_rx.on_chunk(tid, off, r.ptr(), r.remaining());
+                        break;
+                    }
+                    case TcpMsgType::FILE_DONE: {
+                        uint32_t tid = r.read_u32();
+                        uint8_t digest[32]{};
+                        r.read_bytes(digest, 32);
+                        std::string saved;
+                        bool ok = r.ok() && file_rx.on_done(tid, digest, saved);
+                        auto it = rx_meta.find(tid);
+                        std::string fname = (it != rx_meta.end()) ? it->second.first : std::filesystem::path(saved).filename().string();
+                        uint64_t sz = (it != rx_meta.end()) ? it->second.second : 0;
+                        if (it != rx_meta.end()) rx_meta.erase(it);
+                        if (opts.on_file_transfer) {
+                            FileTransferEvent ev{};
+                            ev.transfer_id = tid;
+                            ev.filename = fname;
+                            ev.full_path = saved;
+                            ev.incoming = true;
+                            ev.bytes_done = ok ? sz : 0;
+                            ev.total_bytes = sz;
+                            ev.completed = ok;
+                            ev.failed = !ok;
+                            opts.on_file_transfer(ev);
+                        }
+                        if (ok) {
+                            set_status("Saved: " + std::filesystem::path(saved).filename().string());
+                        }
+                        break;
+                    }
+                    case TcpMsgType::FILE_ACK: {
+                        (void)r.read_u32();
+                        uint8_t ok = r.read_u8();
+                        std::string p = r.read_str16();
+                        if (r.ok() && ok) {
+                            set_status("Uploaded -> " + p);
+                        }
+                        break;
+                    }
+                    case TcpMsgType::DISCONNECT:
+                        running = false;
+                        if (hwnd) PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
+                        break;
+                    case TcpMsgType::DISPLAY_LIST: {
+                        uint16_t active_idx = r.read_u16();
+                        uint16_t cnt = r.read_u16();
+                        std::string summary = "Display -> idx=" + std::to_string(active_idx);
+                        for (uint16_t i = 0; i < cnt && r.ok(); ++i) {
+                            uint16_t idx = r.read_u16();
+                            (void)r.read_i32();
+                            (void)r.read_i32();
+                            uint16_t dw = r.read_u16();
+                            uint16_t dh = r.read_u16();
+                            (void)r.read_u16();
+                            (void)r.read_u8();
+                            std::string nm = r.read_str16();
+                            if (idx == active_idx) {
+                                summary = "Monitor: " + nm + " (" + std::to_string(dw) + "x" + std::to_string(dh) + ")";
+                            }
+                        }
+                        if (r.ok()) set_status(summary);
+                        break;
+                    }
+                    case TcpMsgType::PAIR_GRANT: {
+                        std::string hid = r.read_str16();
+                        std::string hname = r.read_str16();
+                        std::string hos = r.read_str16();
+                        std::string tok = r.read_str16();
+                        if (r.ok() && !hid.empty() && !tok.empty()) {
+                            SavedDevice dev;
+                            dev.host_id = hid;
+                            dev.hostname = hname;
+                            dev.os_name = hos;
+                            dev.ip = opts.host;
+                            dev.port = opts.port;
+                            dev.token = tok;
+                            upsert_saved_device(dev);
+                            set_status("Device paired for PIN-free login");
+                        }
+                        break;
+                    }
+                    case TcpMsgType::GAMEPAD_FEEDBACK: {
+                        GamepadFeedback fb;
+                        if (parse_gamepad_feedback(r, fb)) {
+                            gamepad_client.handle_feedback(fb);
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        });
+
+        int exit_code = 0;
+        if (opts.headless) {
+            auto t0 = std::chrono::steady_clock::now();
+            uint64_t target = (opts.benchmark_frames > 0) ? static_cast<uint64_t>(opts.benchmark_frames) : 60;
+            while (running.load()) {
+                uint64_t done = 0;
+                {
+                    std::lock_guard<std::mutex> lk(frame_mu);
+                    done = decoded_frames;
+                }
+                if (done >= target) break;
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(10)) {
+                    closed_error = "Benchmark timeout waiting for frames";
+                    std::cerr << closed_error << "\n";
+                    exit_code = 1;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            if (exit_code == 0) {
+                double secs = std::max(0.001, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                uint64_t frames = 0;
+                uint32_t rtt = 0, enc_us = 0;
+                {
+                    std::lock_guard<std::mutex> lk(frame_mu);
+                    frames = decoded_frames;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(stats_mu);
+                    rtt = rtt_us;
+                    enc_us = host_encode_us;
+                }
+                std::cout << "[Benchmark] Decoded " << frames << " frames in " << secs
+                          << "s (" << (frames / secs) << " FPS) | HostEnc=" << (enc_us / 1000.0)
+                          << "ms | RTT=" << (rtt / 1000.0) << "ms" << std::endl;
+            }
+        } else {
+            MSG msg{};
+            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Teardown
+        running = false;
+        join_uploads();
+        if (!opts.headless) {
+            clipboard.stop();
+            gamepad_client.stop();
+        }
+        tcp_ch.send_msg(TcpMsgType::DISCONNECT);
+        tcp_ch.close();
+        if (udp_thread.joinable()) udp_thread.join();
+        if (tcp_thread.joinable()) tcp_thread.join();
+        udp_sock.close();
+        if (audio_ok) audio_out.close();
+
+        // Release D3D11 / D2D1 COM objects on the thread that created them
+        cursor_bitmap.Reset();
+        toast_font.Reset();
+        hud_btn_font.Reset();
+        hud_font.Reset();
+        dwrite_factory.Reset();
+        if (d2d_ctx) d2d_ctx->SetTarget(nullptr);
+        d2d_target_bitmap.Reset();
+        d2d_ctx.Reset();
+        d2d_device.Reset();
+        d2d_factory.Reset();
+        srv_v.Reset(); tex_v.Reset();
+        srv_u.Reset(); tex_u.Reset();
+        srv_uv.Reset(); tex_uv.Reset();
+        srv_y.Reset(); tex_y.Reset();
+        rast_state.Reset();
+        sampler.Reset();
+        mode_cb.Reset();
+        ps.Reset();
+        vs.Reset();
+        rtv.Reset();
+        swap_chain.Reset();
+        d3d_ctx.Reset();
+        d3d_dev.Reset();
+
+        if (com_init) CoUninitialize();
+        notify_closed();
+        return exit_code;
+    }
+};
+
+WinD3D11ClientSession::WinD3D11ClientSession(WinClientConnectOptions opts)
+    : impl_(std::make_unique<Impl>(std::move(opts))) {}
+
+WinD3D11ClientSession::~WinD3D11ClientSession() {
+    stop();
+}
+
+bool WinD3D11ClientSession::start_async() {
+    if (running_.exchange(true)) return false;
+    worker_ = std::thread([this]() {
+        impl_->run();
+        running_ = false;
+    });
+    return true;
+}
+
+int WinD3D11ClientSession::run_blocking() {
+    running_ = true;
+    int rc = impl_->run();
+    running_ = false;
+    return rc;
+}
+
+void WinD3D11ClientSession::stop() {
+    impl_->stop_requested = true;
+    impl_->running = false;
+    HWND w = impl_->hwnd;
+    if (w) {
+        PostMessageW(w, WM_CLOSE, 0, 0);
+    }
+    if (worker_.joinable()) {
+        worker_.join();
+    }
+    running_ = false;
+}
+
+bool WinD3D11ClientSession::send_file(const std::string& local_path) {
+    if (!running_.load() || !impl_->running.load()) return false;
+    impl_->queue_send_file(local_path);
+    return true;
+}
+
+void WinD3D11ClientSession::focus_window() {
+    HWND w = impl_->hwnd;
+    if (w) {
+        ShowWindow(w, SW_RESTORE);
+        SetForegroundWindow(w);
+    }
+}
+
+std::string WinD3D11ClientSession::remote_host_id() const {
+    std::lock_guard<std::mutex> lk(impl_->id_mu);
+    return impl_->peer_host_id;
+}
+
+std::string WinD3D11ClientSession::remote_host_name() const {
+    std::lock_guard<std::mutex> lk(impl_->id_mu);
+    return impl_->peer_host_name;
+}
+
+int run_win_d3d11_client(const WinClientConnectOptions& opts) {
+    WinD3D11ClientSession session(opts);
+    return session.run_blocking();
+}
+
+} // namespace novadesk

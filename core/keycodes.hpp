@@ -370,4 +370,120 @@ inline constexpr uint16_t hid_to_macos_vk(uint16_t hid) {
     return (hid < kTable.size()) ? kTable[hid] : 0xFFFF;
 }
 
+struct WinScanCode {
+    uint16_t scan = 0;
+    bool extended = false;
+};
+
+// Map USB HID Usage (0..255) -> Windows PS/2 Set 1 scancode + extended flag
+inline constexpr WinScanCode hid_to_windows_scancode(uint16_t hid) {
+    constexpr std::array<WinScanCode, 256> kTable = []() {
+        std::array<WinScanCode, 256> t{};
+        t[ND_KEY_A] = {0x1E, false}; t[ND_KEY_B] = {0x30, false}; t[ND_KEY_C] = {0x2E, false};
+        t[ND_KEY_D] = {0x20, false}; t[ND_KEY_E] = {0x12, false}; t[ND_KEY_F] = {0x21, false};
+        t[ND_KEY_G] = {0x22, false}; t[ND_KEY_H] = {0x23, false}; t[ND_KEY_I] = {0x17, false};
+        t[ND_KEY_J] = {0x24, false}; t[ND_KEY_K] = {0x25, false}; t[ND_KEY_L] = {0x26, false};
+        t[ND_KEY_M] = {0x32, false}; t[ND_KEY_N] = {0x31, false}; t[ND_KEY_O] = {0x18, false};
+        t[ND_KEY_P] = {0x19, false}; t[ND_KEY_Q] = {0x10, false}; t[ND_KEY_R] = {0x13, false};
+        t[ND_KEY_S] = {0x1F, false}; t[ND_KEY_T] = {0x14, false}; t[ND_KEY_U] = {0x16, false};
+        t[ND_KEY_V] = {0x2F, false}; t[ND_KEY_W] = {0x11, false}; t[ND_KEY_X] = {0x2D, false};
+        t[ND_KEY_Y] = {0x15, false}; t[ND_KEY_Z] = {0x2C, false};
+
+        t[ND_KEY_1] = {0x02, false}; t[ND_KEY_2] = {0x03, false}; t[ND_KEY_3] = {0x04, false};
+        t[ND_KEY_4] = {0x05, false}; t[ND_KEY_5] = {0x06, false}; t[ND_KEY_6] = {0x07, false};
+        t[ND_KEY_7] = {0x08, false}; t[ND_KEY_8] = {0x09, false}; t[ND_KEY_9] = {0x0A, false};
+        t[ND_KEY_0] = {0x0B, false};
+
+        t[ND_KEY_RETURN] = {0x1C, false};
+        t[ND_KEY_ESCAPE] = {0x01, false};
+        t[ND_KEY_BACKSPACE] = {0x0E, false};
+        t[ND_KEY_TAB] = {0x0F, false};
+        t[ND_KEY_SPACE] = {0x39, false};
+
+        t[ND_KEY_MINUS] = {0x0C, false};
+        t[ND_KEY_EQUALS] = {0x0D, false};
+        t[ND_KEY_LEFTBRACKET] = {0x1A, false};
+        t[ND_KEY_RIGHTBRACKET] = {0x1B, false};
+        t[ND_KEY_BACKSLASH] = {0x2B, false};
+        t[ND_KEY_NONUSHASH] = {0x2B, false};
+        t[ND_KEY_SEMICOLON] = {0x27, false};
+        t[ND_KEY_APOSTROPHE] = {0x28, false};
+        t[ND_KEY_GRAVE] = {0x29, false};
+        t[ND_KEY_COMMA] = {0x33, false};
+        t[ND_KEY_PERIOD] = {0x34, false};
+        t[ND_KEY_SLASH] = {0x35, false};
+        t[ND_KEY_CAPSLOCK] = {0x3A, false};
+
+        t[ND_KEY_F1] = {0x3B, false}; t[ND_KEY_F2] = {0x3C, false}; t[ND_KEY_F3] = {0x3D, false};
+        t[ND_KEY_F4] = {0x3E, false}; t[ND_KEY_F5] = {0x3F, false}; t[ND_KEY_F6] = {0x40, false};
+        t[ND_KEY_F7] = {0x41, false}; t[ND_KEY_F8] = {0x42, false}; t[ND_KEY_F9] = {0x43, false};
+        t[ND_KEY_F10] = {0x44, false}; t[ND_KEY_F11] = {0x57, false}; t[ND_KEY_F12] = {0x58, false};
+
+        t[ND_KEY_PRINTSCREEN] = {0x37, true};
+        t[ND_KEY_SCROLLLOCK] = {0x46, false};
+        t[ND_KEY_PAUSE] = {0x45, false};
+        t[ND_KEY_INSERT] = {0x52, true};
+        t[ND_KEY_HOME] = {0x47, true};
+        t[ND_KEY_PAGEUP] = {0x49, true};
+        t[ND_KEY_DELETE] = {0x53, true};
+        t[ND_KEY_END] = {0x4F, true};
+        t[ND_KEY_PAGEDOWN] = {0x51, true};
+        t[ND_KEY_RIGHT] = {0x4D, true};
+        t[ND_KEY_LEFT] = {0x4B, true};
+        t[ND_KEY_DOWN] = {0x50, true};
+        t[ND_KEY_UP] = {0x48, true};
+
+        t[ND_KEY_NUMLOCKCLEAR] = {0x45, false};
+        t[ND_KEY_KP_DIVIDE] = {0x35, true};
+        t[ND_KEY_KP_MULTIPLY] = {0x37, false};
+        t[ND_KEY_KP_MINUS] = {0x4A, false};
+        t[ND_KEY_KP_PLUS] = {0x4E, false};
+        t[ND_KEY_KP_ENTER] = {0x1C, true};
+        t[ND_KEY_KP_1] = {0x4F, false}; t[ND_KEY_KP_2] = {0x50, false}; t[ND_KEY_KP_3] = {0x51, false};
+        t[ND_KEY_KP_4] = {0x4B, false}; t[ND_KEY_KP_5] = {0x4C, false}; t[ND_KEY_KP_6] = {0x4D, false};
+        t[ND_KEY_KP_7] = {0x47, false}; t[ND_KEY_KP_8] = {0x48, false}; t[ND_KEY_KP_9] = {0x49, false};
+        t[ND_KEY_KP_0] = {0x52, false}; t[ND_KEY_KP_PERIOD] = {0x53, false};
+
+        t[ND_KEY_NONUSBACKSLASH] = {0x56, false};
+        t[ND_KEY_APPLICATION] = {0x5D, true};
+        t[ND_KEY_KP_EQUALS] = {0x59, false};
+
+        t[ND_KEY_F13] = {0x64, false}; t[ND_KEY_F14] = {0x65, false}; t[ND_KEY_F15] = {0x66, false};
+        t[ND_KEY_F16] = {0x67, false}; t[ND_KEY_F17] = {0x68, false}; t[ND_KEY_F18] = {0x69, false};
+        t[ND_KEY_F19] = {0x6A, false}; t[ND_KEY_F20] = {0x6B, false};
+
+        t[ND_KEY_MUTE] = {0x20, true};
+        t[ND_KEY_VOLUMEDOWN] = {0x2E, true};
+        t[ND_KEY_VOLUMEUP] = {0x30, true};
+
+        t[ND_KEY_LCTRL] = {0x1D, false};
+        t[ND_KEY_LSHIFT] = {0x2A, false};
+        t[ND_KEY_LALT] = {0x38, false};
+        t[ND_KEY_LGUI] = {0x5B, true};
+        t[ND_KEY_RCTRL] = {0x1D, true};
+        t[ND_KEY_RSHIFT] = {0x36, false};
+        t[ND_KEY_RALT] = {0x38, true};
+        t[ND_KEY_RGUI] = {0x5C, true};
+        return t;
+    }();
+    return (hid < kTable.size()) ? kTable[hid] : WinScanCode{};
+}
+
+// Map Windows PS/2 Set 1 scancode + extended flag -> USB HID Usage
+inline constexpr uint16_t windows_scancode_to_hid(uint16_t scan, bool extended) {
+    if (scan >= 256) return ND_KEY_UNKNOWN;
+    constexpr std::array<std::array<uint16_t, 256>, 2> kTables = []() {
+        std::array<std::array<uint16_t, 256>, 2> t{};
+        for (uint16_t hid = 0; hid < 256; ++hid) {
+            if (hid == ND_KEY_NONUSHASH || hid == ND_KEY_PAUSE) continue;
+            WinScanCode sc = hid_to_windows_scancode(hid);
+            if (sc.scan != 0 && sc.scan < 256) {
+                t[sc.extended ? 1 : 0][sc.scan] = hid;
+            }
+        }
+        return t;
+    }();
+    return kTables[extended ? 1 : 0][scan];
+}
+
 } // namespace novadesk

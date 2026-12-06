@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../core/gamepad_protocol.hpp"
 #include "../core/protocol.hpp"
 
 #include <cstdint>
@@ -132,6 +133,19 @@ public:
     virtual void start(std::function<void(const std::string&)> on_local_change) = 0;
     virtual void stop() = 0;
     virtual void set_text(const std::string& text) = 0;
+};
+
+class IGamepadHost {
+public:
+    virtual ~IGamepadHost() = default;
+    virtual void set_feedback_callback(std::function<void(const GamepadFeedback&)> cb) = 0;
+    virtual void set_raw_hid_out_callback(std::function<void(uint8_t slot, const uint8_t* report, size_t len)> cb) = 0;
+    virtual void set_haptic_audio_callback(std::function<void(uint8_t slot, const int16_t* pcm_4ch, size_t frames)> cb) = 0;
+    virtual void on_gamepad_connect(const GamepadInfo& info) = 0;
+    virtual void on_gamepad_disconnect(uint8_t slot) = 0;
+    virtual void on_gamepad_state(const GamepadState& state) = 0;
+    virtual void on_gamepad_raw_hid_in(uint8_t slot, const uint8_t* report, size_t len) = 0;
+    virtual void release_all() = 0;
 };
 
 } // namespace novadesk

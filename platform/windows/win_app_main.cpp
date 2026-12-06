@@ -1,0 +1,2245 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "../../core/discovery.hpp"
+#include "../../core/host_engine.hpp"
+#include "../../core/net_socket.hpp"
+#include "../../core/session.hpp"
+#include "../../core/trust_store.hpp"
+#include "resource.h"
+#include "win_clipboard.hpp"
+#include "win_d3d11_client.hpp"
+#include "win_dxgi_capture.hpp"
+#include "win_gamepad_host.hpp"
+#include "win_input.hpp"
+#include "win_mf_encoder.hpp"
+#include "win_wasapi_audio.hpp"
+
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <d2d1_1.h>
+#include <dwmapi.h>
+#include <dwrite.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+// Custom Win32 messages & timer IDs
+constexpr UINT kMsgTrayIcon = WM_APP + 200;
+constexpr UINT kMsgUiWakeup = WM_APP + 201;
+constexpr UINT_PTR kRefreshTimerId = 1;
+
+constexpr UINT kTrayCmdShow = 1001;
+constexpr UINT kTrayCmdExit = 1002;
+
+constexpr int kEditSearchId = 2001;
+constexpr int kEditQcHostId = 2002;
+constexpr int kEditQcPortId = 2003;
+constexpr int kEditQcPinId = 2004;
+constexpr int kEditModalPinId = 2005;
+constexpr int kEditRelayHostId = 2006;
+constexpr int kEditRelayPortId = 2007;
+constexpr int kEditRelayPinId = 2008;
+
+constexpr DWORD kDwmUseImmersiveDarkMode = 20;
+
+// Layout constants (in DIPs)
+constexpr float kSidebarW = 216.0f;
+constexpr float kDrawerW = 260.0f;
+constexpr float kBottomBarH = 28.0f;
+
+// Obsidian-Coral palette
+inline D2D1_COLOR_F col(uint32_t rgb, float a = 1.0f) {
+    return D2D1::ColorF(rgb, a);
+}
+
+std::wstring utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0) return {};
+    std::wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::string format_bytes(uint64_t b) {
+    char buf[64]{};
+    if (b < 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%llu B", static_cast<unsigned long long>(b));
+    } else if (b < 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(b) / 1024.0);
+    } else if (b < 1024ULL * 1024ULL * 1024ULL) {
+        std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(b) / (1024.0 * 1024.0));
+    } else {
+        std::snprintf(buf, sizeof(buf), "%.2f GB", static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0));
+    }
+    return buf;
+}
+
+std::wstring get_exe_dir() {
+    wchar_t path[MAX_PATH * 2]{};
+    DWORD len = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+    if (len == 0) return L".";
+    std::filesystem::path p(std::wstring(path, len));
+    return p.parent_path().wstring();
+}
+
+std::wstring resolve_asset_path(const std::wstring& rel) {
+    std::filesystem::path base(get_exe_dir());
+    const std::filesystem::path candidates[] = {
+        base / L"assets" / rel,
+        base.parent_path() / L"assets" / rel,
+        base.parent_path().parent_path() / L"assets" / rel,
+    };
+    for (const auto& c : candidates) {
+        DWORD attr = GetFileAttributesW(c.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            return c.wstring();
+        }
+    }
+    return {};
+}
+
+std::string lower_ascii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+std::wstring os_key_from_name(const std::string& os_name) {
+    std::string lo = lower_ascii(os_name);
+    if (lo.find("win") != std::string::npos) return L"windows";
+    if (lo.find("mac") != std::string::npos || lo.find("darwin") != std::string::npos) return L"macos";
+    if (lo.find("linux") != std::string::npos || lo.find("ubuntu") != std::string::npos ||
+        lo.find("arch") != std::string::npos || lo.find("debian") != std::string::npos ||
+        lo.find("fedora") != std::string::npos) {
+        return L"linux";
+    }
+    return L"generic";
+}
+
+bool query_autostart_enabled() {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_READ, &hkey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    LSTATUS st = RegQueryValueExW(hkey, L"RaguDesk", nullptr, &type, nullptr, &size);
+    RegCloseKey(hkey);
+    return (st == ERROR_SUCCESS && size > 0);
+}
+
+bool set_autostart_enabled(bool enable) {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER,
+                        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                        0, nullptr, 0, KEY_SET_VALUE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = ERROR_SUCCESS;
+    if (enable) {
+        wchar_t exe_path[MAX_PATH * 2]{};
+        DWORD len = GetModuleFileNameW(nullptr, exe_path, static_cast<DWORD>(std::size(exe_path)));
+        std::wstring cmd = L"\"" + std::wstring(exe_path, len) + L"\" --minimized";
+        st = RegSetValueExW(hkey, L"RaguDesk", 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(cmd.c_str()),
+                            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+    } else {
+        st = RegDeleteValueW(hkey, L"RaguDesk");
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(hkey);
+    return st == ERROR_SUCCESS;
+}
+
+void open_url_in_browser(const wchar_t* url) {
+    ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void copy_text_to_clipboard(HWND hwnd, const std::string& text) {
+    std::wstring w = utf8_to_wide(text);
+    if (!OpenClipboard(hwnd)) return;
+    EmptyClipboard();
+    size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (hg) {
+        void* p = GlobalLock(hg);
+        if (p) {
+            std::memcpy(p, w.c_str(), bytes);
+            GlobalUnlock(hg);
+            SetClipboardData(CF_UNICODETEXT, hg);
+        } else {
+            GlobalFree(hg);
+        }
+    }
+    CloseClipboard();
+}
+
+std::string get_edit_text_utf8(HWND h) {
+    if (!h) return {};
+    int len = GetWindowTextLengthW(h);
+    if (len <= 0) return {};
+    std::wstring w(static_cast<size_t>(len) + 1, L'\0');
+    GetWindowTextW(h, w.data(), len + 1);
+    w.resize(static_cast<size_t>(len));
+    return wide_to_utf8(w);
+}
+
+void set_edit_text_utf8(HWND h, const std::string& s) {
+    if (!h) return;
+    std::wstring w = utf8_to_wide(s);
+    SetWindowTextW(h, w.c_str());
+}
+
+enum class NavPage {
+    Devices = 0,
+    Host = 1,
+    Relay = 2,
+    Transfers = 3,
+    Settings = 4,
+};
+
+enum class DeviceFilter {
+    All = 0,
+    Online = 1,
+    Lan = 2,
+    Remote = 3,
+};
+
+struct DeviceCardModel {
+    std::string host_id;
+    std::string hostname;
+    std::string os_name;
+    std::string ip;
+    uint16_t port = novadesk::kControlPort;
+    std::string encoder;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    double rtt_ms = 0.0;
+    std::vector<double> rtt_history;
+    std::string mac_address;
+    std::string token;
+    std::string route_mode = "lan";
+    bool online = false;
+    bool saved = false;
+};
+
+struct UiTransferItem {
+    uint32_t id = 0;
+    std::string filename;
+    std::string full_path;
+    bool incoming = true;
+    uint64_t bytes_done = 0;
+    uint64_t total_bytes = 0;
+    bool completed = false;
+    bool failed = false;
+};
+
+enum class ActionId {
+    None = 0,
+    NavDevices,
+    NavHost,
+    NavRelay,
+    NavTransfers,
+    NavSettings,
+    FilterAll,
+    FilterOnline,
+    FilterLan,
+    FilterRemote,
+    ToggleQuickConnect,
+    QuickConnectGo,
+    CardConnect,
+    CardFiles,
+    CardWake,
+    CardRemove,
+    PinModalConnect,
+    PinModalCancel,
+    HostToggleStart,
+    HostCopyPin,
+    HostRegenPin,
+    HostRevokeAll,
+    HostDownloadUsbip,
+    HostDownloadVigem,
+    RelayCopyId,
+    RelayConnect,
+    RelayToggleUsbip,
+    DrawerCopyId,
+    DrawerDropClick,
+    TransferOpen,
+    TransfersOpenDir,
+    TransfersSendFile,
+    SetFps30,
+    SetFps60,
+    SetFps120,
+    SetBitrate8,
+    SetBitrate15,
+    SetBitrate35,
+    SetBitrate60,
+    SetCodecH264,
+    SetCodecHevc,
+    ToggleAudio,
+    ToggleEncrypt,
+    ToggleAutostart,
+};
+
+struct HitTarget {
+    D2D1_RECT_F rect{};
+    ActionId action = ActionId::None;
+    int index = -1;
+};
+
+struct AppState {
+    HWND hwnd = nullptr;
+    HINSTANCE hinst = nullptr;
+    float dpi = 96.0f;
+    float scale = 1.0f;
+    float win_dip_w = 1240.0f;
+    float win_dip_h = 720.0f;
+
+    // Navigation & filters
+    NavPage page = NavPage::Devices;
+    DeviceFilter filter = DeviceFilter::All;
+    bool quick_connect_open = false;
+    std::string search_query;
+    float center_scroll_y = 0.0f;
+    float center_content_h = 600.0f;
+
+    // PIN modal state
+    bool pin_modal_open = false;
+    DeviceCardModel pin_modal_target{};
+    std::string pin_modal_error;
+
+    // Settings
+    uint16_t pref_fps = 60;
+    uint32_t pref_bitrate_kbps = 15000;
+    novadesk::VideoCodec pref_codec = novadesk::VideoCodec::H264;
+    bool pref_audio = true;
+    bool pref_encrypt = true;
+    bool pref_autostart = false;
+
+    // Backend instances
+    novadesk::DiscoveryScanner scanner;
+    std::mutex hosts_mu;
+    std::vector<novadesk::DiscoveredHost> discovered_hosts;
+
+    std::unique_ptr<novadesk::HostEngine> host_engine;
+    std::string host_pin;
+    std::string local_rid;
+    novadesk::WinGamepadDriverStatus drv_status{};
+
+    std::unique_ptr<novadesk::WinD3D11ClientSession> active_client;
+    std::string pending_send_file;
+
+    // Transfers & status
+    std::mutex tx_mu;
+    std::vector<UiTransferItem> transfers;
+    std::mutex status_mu;
+    std::string bottom_status = "Ready";
+    std::string copy_feedback;
+    std::chrono::steady_clock::time_point copy_feedback_ts{};
+    std::mutex send_threads_mu;
+    std::vector<std::thread> send_threads;
+
+    // USB/IP Relay tunnel state
+    bool relay_usbip_listening = false;
+    uint16_t relay_usbip_port = 0;
+
+    // Child EDIT controls
+    HWND edit_search = nullptr;
+    HWND edit_qc_host = nullptr;
+    HWND edit_qc_port = nullptr;
+    HWND edit_qc_pin = nullptr;
+    HWND edit_modal_pin = nullptr;
+    HWND edit_relay_host = nullptr;
+    HWND edit_relay_port = nullptr;
+    HWND edit_relay_pin = nullptr;
+    HBRUSH edit_bg_brush = nullptr;
+    HFONT edit_font = nullptr;
+
+    // Tray icon
+    NOTIFYICONDATAW nid{};
+    bool tray_added = false;
+    bool exiting = false;
+
+    // Direct2D / DirectWrite / WIC
+    ComPtr<ID2D1Factory1> d2d_factory;
+    ComPtr<ID2D1HwndRenderTarget> rt;
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IWICImagingFactory> wic;
+
+    ComPtr<IDWriteTextFormat> fmt_title;
+    ComPtr<IDWriteTextFormat> fmt_card_title;
+    ComPtr<IDWriteTextFormat> fmt_body;
+    ComPtr<IDWriteTextFormat> fmt_small;
+    ComPtr<IDWriteTextFormat> fmt_mono;
+    ComPtr<IDWriteTextFormat> fmt_pin;
+    ComPtr<IDWriteTextFormat> fmt_btn;
+    ComPtr<IDWriteTextFormat> fmt_kicker;
+
+    std::unordered_map<std::wstring, ComPtr<ID2D1Bitmap>> bmp_cache;
+    std::vector<DeviceCardModel> visible_cards;
+    std::vector<HitTarget> hits;
+    int hovered_hit = -1;
+    D2D1_RECT_F drop_zone_rect{};
+};
+
+void post_ui_wakeup(AppState* st) {
+    if (st && st->hwnd) {
+        PostMessageW(st->hwnd, kMsgUiWakeup, 0, 0);
+    }
+}
+
+void set_bottom_status(AppState* st, const std::string& msg) {
+    if (!st) return;
+    {
+        std::lock_guard<std::mutex> lk(st->status_mu);
+        st->bottom_status = msg;
+    }
+    post_ui_wakeup(st);
+}
+
+std::string get_bottom_status(AppState* st) {
+    if (!st) return {};
+    std::lock_guard<std::mutex> lk(st->status_mu);
+    return st->bottom_status;
+}
+
+void draw_text_w(AppState* st, const wchar_t* txt, IDWriteTextFormat* fmt,
+                 const D2D1_RECT_F& r, ID2D1Brush* br) {
+    if (!st || !st->rt || !txt || !fmt || !br) return;
+    st->rt->DrawTextW(txt, static_cast<UINT32>(std::wcslen(txt)), fmt, r, br);
+}
+
+void draw_text_w(AppState* st, const std::wstring& txt, IDWriteTextFormat* fmt,
+                 const D2D1_RECT_F& r, ID2D1Brush* br) {
+    if (!st || !st->rt || !fmt || !br) return;
+    st->rt->DrawTextW(txt.c_str(), static_cast<UINT32>(txt.size()), fmt, r, br);
+}
+
+void record_transfer_event(AppState* st, const novadesk::FileTransferEvent& ev) {
+    {
+        std::lock_guard<std::mutex> lk(st->tx_mu);
+        bool found = false;
+        for (auto& item : st->transfers) {
+            if (item.id == ev.transfer_id && item.incoming == ev.incoming) {
+                if (!ev.filename.empty()) item.filename = ev.filename;
+                if (!ev.full_path.empty()) item.full_path = ev.full_path;
+                item.bytes_done = ev.bytes_done;
+                if (ev.total_bytes > 0) item.total_bytes = ev.total_bytes;
+                item.completed = ev.completed;
+                item.failed = ev.failed;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            UiTransferItem item;
+            item.id = ev.transfer_id;
+            item.filename = ev.filename;
+            item.full_path = ev.full_path;
+            item.incoming = ev.incoming;
+            item.bytes_done = ev.bytes_done;
+            item.total_bytes = ev.total_bytes;
+            item.completed = ev.completed;
+            item.failed = ev.failed;
+            st->transfers.insert(st->transfers.begin(), std::move(item));
+            if (st->transfers.size() > 32) {
+                st->transfers.resize(32);
+            }
+        }
+    }
+    post_ui_wakeup(st);
+}
+
+ComPtr<ID2D1Bitmap> load_bitmap_cached(AppState* st, const std::wstring& path) {
+    if (!st || !st->rt || !st->wic || path.empty()) return nullptr;
+    auto it = st->bmp_cache.find(path);
+    if (it != st->bmp_cache.end()) {
+        return it->second;
+    }
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(st->wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnDemand, &decoder))) {
+        st->bmp_cache[path] = nullptr;
+        return nullptr;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) {
+        st->bmp_cache[path] = nullptr;
+        return nullptr;
+    }
+    ComPtr<IWICFormatConverter> conv;
+    if (FAILED(st->wic->CreateFormatConverter(&conv))) {
+        st->bmp_cache[path] = nullptr;
+        return nullptr;
+    }
+    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                WICBitmapDitherTypeNone, nullptr, 0.0,
+                                WICBitmapPaletteTypeMedianCut))) {
+        st->bmp_cache[path] = nullptr;
+        return nullptr;
+    }
+    ComPtr<ID2D1Bitmap> bmp;
+    if (FAILED(st->rt->CreateBitmapFromWicBitmap(conv.Get(), nullptr, &bmp))) {
+        st->bmp_cache[path] = nullptr;
+        return nullptr;
+    }
+    st->bmp_cache[path] = bmp;
+    return bmp;
+}
+
+void rebuild_device_cards(AppState* st) {
+    std::string self_id = novadesk::load_or_create_host_id();
+    std::string self_rid = st->local_rid;
+    std::vector<novadesk::DiscoveredHost> disc;
+    {
+        std::lock_guard<std::mutex> lk(st->hosts_mu);
+        disc = st->discovered_hosts;
+    }
+    auto saved = novadesk::list_saved_devices();
+
+    std::unordered_map<std::string, DeviceCardModel> by_key;
+    std::vector<std::string> order;
+
+    auto key_for = [](const std::string& hid, const std::string& ip) {
+        return !hid.empty() ? ("id:" + hid) : ("ip:" + ip);
+    };
+
+    for (const auto& s : saved) {
+        if (!s.host_id.empty() && (s.host_id == self_id || s.host_id == self_rid)) continue;
+        std::string k = key_for(s.host_id, s.ip);
+        DeviceCardModel m;
+        m.host_id = s.host_id;
+        m.hostname = s.hostname.empty() ? s.ip : s.hostname;
+        m.os_name = s.os_name;
+        m.ip = s.ip;
+        m.port = s.port;
+        m.encoder = s.encoder;
+        m.width = s.width;
+        m.height = s.height;
+        m.mac_address = s.mac_address;
+        m.token = s.token;
+        m.route_mode = s.route_mode.empty() ? "lan" : s.route_mode;
+        m.online = false;
+        m.saved = true;
+        by_key[k] = std::move(m);
+        order.push_back(k);
+    }
+
+    for (const auto& d : disc) {
+        if (!d.host_id.empty() && (d.host_id == self_id || d.host_id == self_rid)) continue;
+        std::string k = key_for(d.host_id, d.ip);
+        auto it = by_key.find(k);
+        if (it == by_key.end()) {
+            // Also check IP match in case saved entry lacked host_id
+            std::string ip_k = "ip:" + d.ip;
+            auto it2 = by_key.find(ip_k);
+            if (it2 != by_key.end()) {
+                it = it2;
+            }
+        }
+        if (it == by_key.end()) {
+            DeviceCardModel m;
+            m.host_id = d.host_id;
+            m.hostname = d.hostname.empty() ? d.ip : d.hostname;
+            m.os_name = d.os_name;
+            m.ip = d.ip;
+            m.port = d.tcp_port;
+            m.encoder = d.encoder;
+            m.width = d.width;
+            m.height = d.height;
+            m.rtt_ms = d.rtt_ms;
+            m.rtt_history = d.rtt_history;
+            m.mac_address = d.mac_address;
+            m.route_mode = "lan";
+            m.online = true;
+            by_key[k] = std::move(m);
+            order.push_back(k);
+        } else {
+            auto& m = it->second;
+            if (!d.host_id.empty()) m.host_id = d.host_id;
+            if (!d.hostname.empty()) m.hostname = d.hostname;
+            if (!d.os_name.empty()) m.os_name = d.os_name;
+            m.ip = d.ip;
+            m.port = d.tcp_port;
+            m.encoder = d.encoder;
+            m.width = d.width;
+            m.height = d.height;
+            m.rtt_ms = d.rtt_ms;
+            m.rtt_history = d.rtt_history;
+            if (!d.mac_address.empty()) m.mac_address = d.mac_address;
+            m.online = true;
+        }
+    }
+
+    std::string q = lower_ascii(st->search_query);
+    st->visible_cards.clear();
+    for (const auto& k : order) {
+        const auto& m = by_key[k];
+        if (st->filter == DeviceFilter::Online && !m.online) continue;
+        if (st->filter == DeviceFilter::Lan && m.route_mode == "remote") continue;
+        if (st->filter == DeviceFilter::Remote && m.route_mode != "remote") continue;
+        if (!q.empty()) {
+            std::string hay = lower_ascii(m.hostname + " " + m.ip + " " + m.os_name + " " + m.host_id);
+            if (hay.find(q) == std::string::npos) continue;
+        }
+        st->visible_cards.push_back(m);
+    }
+    std::stable_sort(st->visible_cards.begin(), st->visible_cards.end(),
+                     [](const DeviceCardModel& a, const DeviceCardModel& b) {
+                         return a.online > b.online;
+                     });
+}
+
+void start_client_connection(AppState* st, const std::string& host, uint16_t port,
+                             const std::string& pin, const std::string& token,
+                             const std::string& host_id, const std::string& host_name,
+                             const std::string& send_file_path = "") {
+    if (!st || host.empty()) return;
+    if (st->active_client && st->active_client->is_running()) {
+        st->active_client->stop();
+        st->active_client.reset();
+    }
+
+    novadesk::WinClientConnectOptions opts;
+    opts.host = host;
+    opts.port = port ? port : novadesk::kControlPort;
+    opts.pin = pin;
+    opts.trusted_token = token;
+    opts.host_id = host_id;
+    opts.host_name = host_name;
+    opts.encrypt = st->pref_encrypt;
+    opts.request_pair = true;
+    opts.send_file_path = send_file_path;
+    opts.stream.target_fps = st->pref_fps;
+    opts.stream.bitrate_kbps = st->pref_bitrate_kbps;
+    opts.stream.video_codec = st->pref_codec;
+    opts.stream.audio_codec = novadesk::AudioCodec::IMA_ADPCM;
+    opts.stream.audio_enabled = st->pref_audio ? 1 : 0;
+    opts.stream.low_latency_mode = 1;
+    opts.stream.virtual_display_mode = 0;
+
+    opts.on_status = [st](const std::string& msg) {
+        set_bottom_status(st, msg);
+    };
+    opts.on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
+        record_transfer_event(st, ev);
+    };
+    opts.on_closed = [st](const std::string& err) {
+        set_bottom_status(st, err.empty() ? "Session disconnected" : err);
+    };
+
+    set_bottom_status(st, "Connecting to " + host + ":" + std::to_string(opts.port) + "...");
+    st->active_client = std::make_unique<novadesk::WinD3D11ClientSession>(std::move(opts));
+    st->active_client->start_async();
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+}
+
+void start_or_stop_host(AppState* st) {
+    if (!st) return;
+    if (st->host_engine && st->host_engine->is_running()) {
+        st->host_engine->stop();
+        st->host_engine.reset();
+        st->relay_usbip_listening = false;
+        st->relay_usbip_port = 0;
+        set_bottom_status(st, "Host stopped");
+        return;
+    }
+
+    auto cap = std::make_unique<novadesk::WinDxgiCapture>();
+    auto enc = std::make_unique<novadesk::WinMfEncoder>();
+    auto inp = std::make_unique<novadesk::WinInputInjector>();
+    auto aud = std::make_unique<novadesk::WinWasapiCapture>();
+    auto clip = std::make_unique<novadesk::WinClipboard>();
+
+    auto engine = std::make_unique<novadesk::HostEngine>(
+        std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
+
+    auto gamepad = std::make_unique<novadesk::WinGamepadHost>();
+    gamepad->set_log_callback([st](const std::string& m) {
+        set_bottom_status(st, m);
+    });
+    engine->set_gamepad_host(std::move(gamepad));
+
+    engine->on_log = [st](const std::string& m) {
+        set_bottom_status(st, m);
+    };
+    engine->on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
+        record_transfer_event(st, ev);
+    };
+
+    novadesk::HostOptions hopts;
+    hopts.os_name = "windows";
+    hopts.pin = st->host_pin;
+    hopts.default_fps = st->pref_fps;
+    hopts.default_bitrate_kbps = st->pref_bitrate_kbps;
+    hopts.default_codec = st->pref_codec;
+    hopts.enable_audio = st->pref_audio;
+    hopts.encrypt = st->pref_encrypt;
+    hopts.virtual_display_mode = 0;
+
+    if (engine->start(hopts)) {
+        st->host_pin = engine->pin();
+        st->host_engine = std::move(engine);
+        set_bottom_status(st, "Host active on port " + std::to_string(hopts.tcp_port));
+    } else {
+        set_bottom_status(st, "Failed to start HostEngine");
+    }
+}
+
+std::string browse_open_file(HWND owner) {
+    wchar_t buf[4096]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = L"All Files\0*.*\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = static_cast<DWORD>(std::size(buf));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle = L"Select File to Send";
+    if (GetOpenFileNameW(&ofn)) {
+        return wide_to_utf8(buf);
+    }
+    return {};
+}
+
+void send_file_to_active_peer(AppState* st, const std::string& path) {
+    if (!st || path.empty()) return;
+    if (st->active_client && st->active_client->is_running()) {
+        st->active_client->send_file(path);
+        set_bottom_status(st, "Sending file via client session...");
+    } else if (st->host_engine && st->host_engine->is_running() && st->host_engine->stats().client_connected) {
+        std::lock_guard<std::mutex> lk(st->send_threads_mu);
+        st->send_threads.emplace_back([st, path]() {
+            bool ok = st->host_engine && st->host_engine->send_file_to_client(path);
+            set_bottom_status(st, ok ? "Sent file to connected client" : "Failed to send file");
+        });
+    } else {
+        set_bottom_status(st, "Connect to a device or host session first to send files");
+    }
+}
+
+void create_edit_controls(AppState* st) {
+    auto make_edit = [&](int id, const wchar_t* init_txt, bool password = false) -> HWND {
+        DWORD style = WS_CHILD | ES_AUTOHSCROLL | (password ? ES_PASSWORD : 0);
+        HWND h = CreateWindowExW(
+            0, L"EDIT", init_txt, style,
+            0, 0, 100, 24, st->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+            st->hinst, nullptr);
+        if (st->edit_font) {
+            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st->edit_font), TRUE);
+        }
+        return h;
+    };
+
+    st->edit_search = make_edit(kEditSearchId, L"");
+    SendMessageW(st->edit_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search devices or IP..."));
+
+    st->edit_qc_host = make_edit(kEditQcHostId, L"");
+    SendMessageW(st->edit_qc_host, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Host IP (e.g. 192.168.1.50)"));
+
+    st->edit_qc_port = make_edit(kEditQcPortId, L"47989");
+    st->edit_qc_pin = make_edit(kEditQcPinId, L"", true);
+    SendMessageW(st->edit_qc_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6-digit PIN"));
+
+    st->edit_modal_pin = make_edit(kEditModalPinId, L"", true);
+    SendMessageW(st->edit_modal_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Enter 6-digit PIN"));
+
+    st->edit_relay_host = make_edit(kEditRelayHostId, L"");
+    SendMessageW(st->edit_relay_host, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"WAN IP / Relay Host"));
+
+    st->edit_relay_port = make_edit(kEditRelayPortId, L"47989");
+    st->edit_relay_pin = make_edit(kEditRelayPinId, L"", true);
+    SendMessageW(st->edit_relay_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6-digit PIN"));
+}
+
+void place_edit_dip(AppState* st, HWND h, float x, float y, float w, float h_dip, bool show) {
+    if (!h) return;
+    if (!show) {
+        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+        return;
+    }
+    int px = static_cast<int>(std::lround(x * st->scale));
+    int py = static_cast<int>(std::lround(y * st->scale));
+    int pw = std::max(10, static_cast<int>(std::lround(w * st->scale)));
+    int ph = std::max(16, static_cast<int>(std::lround(h_dip * st->scale)));
+    MoveWindow(h, px, py, pw, ph, TRUE);
+    if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOW);
+}
+
+void hide_all_edits(AppState* st) {
+    HWND edits[] = {
+        st->edit_search, st->edit_qc_host, st->edit_qc_port, st->edit_qc_pin,
+        st->edit_modal_pin, st->edit_relay_host, st->edit_relay_port, st->edit_relay_pin,
+    };
+    for (HWND h : edits) {
+        if (h && IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+    }
+}
+
+bool ensure_d2d_resources(AppState* st) {
+    if (!st->d2d_factory) {
+        D2D1_FACTORY_OPTIONS fopt{};
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1),
+                                     &fopt, reinterpret_cast<void**>(st->d2d_factory.GetAddressOf())))) {
+            return false;
+        }
+    }
+    if (!st->dwrite) {
+        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(st->dwrite.GetAddressOf())))) {
+            return false;
+        }
+        auto mk_fmt = [&](const wchar_t* face, DWRITE_FONT_WEIGHT w, float sz,
+                          DWRITE_TEXT_ALIGNMENT ha, DWRITE_PARAGRAPH_ALIGNMENT va,
+                          ComPtr<IDWriteTextFormat>& out) {
+            st->dwrite->CreateTextFormat(face, nullptr, w, DWRITE_FONT_STYLE_NORMAL,
+                                         DWRITE_FONT_STRETCH_NORMAL, sz, L"en-US", &out);
+            if (out) {
+                out->SetTextAlignment(ha);
+                out->SetParagraphAlignment(va);
+                DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+                ComPtr<IDWriteInlineObject> ell;
+                st->dwrite->CreateEllipsisTrimmingSign(out.Get(), &ell);
+                out->SetTrimming(&trim, ell.Get());
+            }
+        };
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 21.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_title);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 14.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_card_title);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 12.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_body);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_small);
+        mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_mono);
+        mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_BOLD, 20.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_pin);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_btn);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 10.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_kicker);
+    }
+    if (!st->wic) {
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(&st->wic));
+    }
+    if (!st->rt) {
+        RECT rc{};
+        GetClientRect(st->hwnd, &rc);
+        D2D1_SIZE_U sz = D2D1::SizeU(
+            std::max<UINT32>(1, static_cast<UINT32>(rc.right - rc.left)),
+            std::max<UINT32>(1, static_cast<UINT32>(rc.bottom - rc.top)));
+        D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties();
+        rtp.dpiX = st->dpi;
+        rtp.dpiY = st->dpi;
+        D2D1_HWND_RENDER_TARGET_PROPERTIES hrtp = D2D1::HwndRenderTargetProperties(st->hwnd, sz);
+        if (FAILED(st->d2d_factory->CreateHwndRenderTarget(rtp, hrtp, &st->rt))) {
+            return false;
+        }
+        st->bmp_cache.clear();
+    }
+    return true;
+}
+
+void draw_button(AppState* st, const D2D1_RECT_F& r, const std::wstring& text,
+                 ActionId action, int idx, int style /*0=sec,1=coral,2=danger,3=active_pill*/,
+                 bool enabled = true) {
+    int hit_idx = static_cast<int>(st->hits.size());
+    if (enabled && action != ActionId::None) {
+        st->hits.push_back({r, action, idx});
+    }
+    bool hovered = enabled && (st->hovered_hit == hit_idx);
+
+    ComPtr<ID2D1SolidColorBrush> br_fill, br_bdr, br_txt;
+    D2D1_COLOR_F fill_c = col(0x1F2736, enabled ? 1.0f : 0.5f);
+    D2D1_COLOR_F bdr_c = col(0xFFFFFF, 0.11f);
+    D2D1_COLOR_F txt_c = col(0xE2E8F0, enabled ? 1.0f : 0.45f);
+
+    if (style == 1) {
+        fill_c = col(hovered ? 0xF47A60 : 0xE9534F, enabled ? 1.0f : 0.5f);
+        bdr_c = col(0xF4A284, 0.45f);
+        txt_c = col(0xFFFFFF, 1.0f);
+    } else if (style == 2) {
+        fill_c = col(hovered ? 0x6B212A : 0x3D1820, 1.0f);
+        bdr_c = col(0xF87171, 0.35f);
+        txt_c = col(0xFCA5A5, 1.0f);
+    } else if (style == 3) {
+        fill_c = col(0xE9534F, 0.22f);
+        bdr_c = col(0xF47A60, 0.55f);
+        txt_c = col(0xFFFFFF, 1.0f);
+    } else if (hovered) {
+        fill_c = col(0x293347, 1.0f);
+    }
+
+    st->rt->CreateSolidColorBrush(fill_c, &br_fill);
+    st->rt->CreateSolidColorBrush(bdr_c, &br_bdr);
+    st->rt->CreateSolidColorBrush(txt_c, &br_txt);
+
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(r, 8.0f, 8.0f);
+    st->rt->FillRoundedRectangle(rr, br_fill.Get());
+    st->rt->DrawRoundedRectangle(rr, br_bdr.Get(), 1.0f);
+    if (st->fmt_btn) {
+        st->rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()),
+                          st->fmt_btn.Get(), r, br_txt.Get());
+    }
+}
+
+void draw_edit_box_chrome(AppState* st, float x, float y, float w, float h, const wchar_t* label = nullptr) {
+    ComPtr<ID2D1SolidColorBrush> br_bg, br_bdr, br_lbl;
+    st->rt->CreateSolidColorBrush(col(0x0E131C, 1.0f), &br_bg);
+    st->rt->CreateSolidColorBrush(col(0xFFFFFF, 0.14f), &br_bdr);
+    st->rt->CreateSolidColorBrush(col(0x94A3B8, 1.0f), &br_lbl);
+    if (label && *label && st->fmt_small) {
+        st->rt->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)),
+                          st->fmt_small.Get(), D2D1::RectF(x, y - 16.0f, x + w, y), br_lbl.Get());
+    }
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 7.0f, 7.0f);
+    st->rt->FillRoundedRectangle(rr, br_bg.Get());
+    st->rt->DrawRoundedRectangle(rr, br_bdr.Get(), 1.0f);
+}
+
+void render_ui(AppState* st) {
+    if (!ensure_d2d_resources(st)) return;
+
+    rebuild_device_cards(st);
+    st->hits.clear();
+
+    const float W = st->win_dip_w;
+    const float H = st->win_dip_h;
+    const float body_h = std::max(200.0f, H - kBottomBarH);
+    const float center_x = kSidebarW;
+    const float center_w = std::max(320.0f, W - kSidebarW - kDrawerW);
+    const float drawer_x = W - kDrawerW;
+
+    st->rt->BeginDraw();
+    st->rt->Clear(col(0x0D111A, 1.0f));
+
+    ComPtr<ID2D1SolidColorBrush> br_sidebar, br_surface, br_card_hi, br_hair, br_coral,
+        br_emerald, br_emerald_bg, br_cyan, br_cyan_bg, br_txt, br_sec, br_muted, br_pill;
+    st->rt->CreateSolidColorBrush(col(0x10151F, 1.0f), &br_sidebar);
+    st->rt->CreateSolidColorBrush(col(0x151C28, 1.0f), &br_surface);
+    st->rt->CreateSolidColorBrush(col(0x1B2434, 1.0f), &br_card_hi);
+    st->rt->CreateSolidColorBrush(col(0xFFFFFF, 0.08f), &br_hair);
+    st->rt->CreateSolidColorBrush(col(0xE9534F, 1.0f), &br_coral);
+    st->rt->CreateSolidColorBrush(col(0x34D399, 1.0f), &br_emerald);
+    st->rt->CreateSolidColorBrush(col(0x133429, 0.95f), &br_emerald_bg);
+    st->rt->CreateSolidColorBrush(col(0x06B6D4, 1.0f), &br_cyan);
+    st->rt->CreateSolidColorBrush(col(0x06B6D4, 0.16f), &br_cyan_bg);
+    st->rt->CreateSolidColorBrush(col(0xF8FAFC, 1.0f), &br_txt);
+    st->rt->CreateSolidColorBrush(col(0x94A3B8, 1.0f), &br_sec);
+    st->rt->CreateSolidColorBrush(col(0x7D8B9D, 1.0f), &br_muted);
+    st->rt->CreateSolidColorBrush(col(0x1E2634, 1.0f), &br_pill);
+
+    // =========================================================================
+    // 1. LEFT SIDEBAR (216px)
+    // =========================================================================
+    st->rt->FillRectangle(D2D1::RectF(0, 0, kSidebarW, body_h), br_sidebar.Get());
+    st->rt->DrawLine(D2D1::Point2F(kSidebarW, 0), D2D1::Point2F(kSidebarW, body_h), br_hair.Get(), 1.0f);
+
+    // Brand header
+    std::wstring icon_path = resolve_asset_path(L"ragudesk-icon.png");
+    ComPtr<ID2D1Bitmap> app_bmp = load_bitmap_cached(st, icon_path);
+    D2D1_RECT_F logo_r = D2D1::RectF(14.0f, 18.0f, 50.0f, 54.0f);
+    if (app_bmp) {
+        st->rt->DrawBitmap(app_bmp.Get(), logo_r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    } else {
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(logo_r, 9.0f, 9.0f), br_coral.Get());
+    }
+    st->rt->DrawTextW(L"RaguDesk", 8, st->fmt_card_title.Get(),
+                      D2D1::RectF(58.0f, 16.0f, 146.0f, 36.0f), br_txt.Get());
+    D2D1_ROUNDED_RECT ver_rr = D2D1::RoundedRect(D2D1::RectF(146.0f, 18.0f, 178.0f, 34.0f), 5.0f, 5.0f);
+    st->rt->FillRoundedRectangle(ver_rr, br_pill.Get());
+    st->rt->DrawTextW(L"1.3", 3, st->fmt_mono.Get(),
+                      D2D1::RectF(152.0f, 18.0f, 178.0f, 34.0f), br_sec.Get());
+    st->rt->DrawTextW(L"Native Remote Desktop", 21, st->fmt_small.Get(),
+                      D2D1::RectF(58.0f, 36.0f, kSidebarW - 10.0f, 54.0f), br_muted.Get());
+
+    size_t tx_count = 0;
+    {
+        std::lock_guard<std::mutex> lk(st->tx_mu);
+        tx_count = st->transfers.size();
+    }
+
+    struct NavDef {
+        NavPage p;
+        ActionId act;
+        std::wstring title;
+    };
+    const std::array<NavDef, 5> navs = {{
+        {NavPage::Devices, ActionId::NavDevices, L"Devices"},
+        {NavPage::Host, ActionId::NavHost, L"Host"},
+        {NavPage::Relay, ActionId::NavRelay, L"Remote Relay"},
+        {NavPage::Transfers, ActionId::NavTransfers,
+         tx_count > 0 ? (L"File Transfers (" + std::to_wstring(tx_count) + L")") : L"File Transfers"},
+        {NavPage::Settings, ActionId::NavSettings, L"Settings"},
+    }};
+
+    float ny = 74.0f;
+    for (const auto& nv : navs) {
+        D2D1_RECT_F nr = D2D1::RectF(14.0f, ny, kSidebarW - 14.0f, ny + 36.0f);
+        int hidx = static_cast<int>(st->hits.size());
+        st->hits.push_back({nr, nv.act, -1});
+        bool active = (st->page == nv.p);
+        bool hovered = (st->hovered_hit == hidx);
+        if (active) {
+            ComPtr<ID2D1SolidColorBrush> br_act_bg, br_act_bdr;
+            st->rt->CreateSolidColorBrush(col(0xE9534F, 0.16f), &br_act_bg);
+            st->rt->CreateSolidColorBrush(col(0xF47A60, 0.48f), &br_act_bdr);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(nr, 9.0f, 9.0f), br_act_bg.Get());
+            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(nr, 9.0f, 9.0f), br_act_bdr.Get(), 1.0f);
+        } else if (hovered) {
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(nr, 9.0f, 9.0f), br_surface.Get());
+        }
+        st->rt->DrawTextW(nv.title.c_str(), static_cast<UINT32>(nv.title.size()),
+                          st->fmt_body.Get(),
+                          D2D1::RectF(nr.left + 12.0f, nr.top, nr.right - 8.0f, nr.bottom),
+                          active ? br_txt.Get() : br_sec.Get());
+        ny += 42.0f;
+    }
+
+    // Bottom Local Node card
+    bool host_running = (st->host_engine && st->host_engine->is_running());
+    D2D1_RECT_F node_r = D2D1::RectF(14.0f, body_h - 68.0f, kSidebarW - 14.0f, body_h - 14.0f);
+    st->rt->FillRoundedRectangle(D2D1::RoundedRect(node_r, 11.0f, 11.0f), br_surface.Get());
+    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(node_r, 11.0f, 11.0f), br_hair.Get(), 1.0f);
+    std::wstring node_lbl = host_running ? L"This PC \u00B7 Host Live" : L"This PC \u00B7 Host Ready";
+    st->rt->DrawTextW(node_lbl.c_str(), static_cast<UINT32>(node_lbl.size()), st->fmt_small.Get(),
+                      D2D1::RectF(node_r.left + 12.0f, node_r.top + 8.0f, node_r.right - 22.0f, node_r.top + 26.0f),
+                      br_txt.Get());
+    st->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(node_r.right - 14.0f, node_r.top + 17.0f), 4.0f, 4.0f),
+                        host_running ? br_emerald.Get() : br_sec.Get());
+    st->rt->DrawTextW(L"X25519 \u00B7 DXGI", 13, st->fmt_mono.Get(),
+                      D2D1::RectF(node_r.left + 12.0f, node_r.top + 28.0f, node_r.right - 10.0f, node_r.bottom - 6.0f),
+                      br_muted.Get());
+
+    // =========================================================================
+    // 2. RIGHT DRAWER (260px)
+    // =========================================================================
+    st->rt->FillRectangle(D2D1::RectF(drawer_x, 0, W, body_h), br_sidebar.Get());
+    st->rt->DrawLine(D2D1::Point2F(drawer_x, 0), D2D1::Point2F(drawer_x, body_h), br_hair.Get(), 1.0f);
+    st->rt->DrawTextW(L"File Transfers", 14, st->fmt_card_title.Get(),
+                      D2D1::RectF(drawer_x + 16.0f, 16.0f, W - 16.0f, 40.0f), br_txt.Get());
+
+    const float rid_card_h = 84.0f;
+    const float drop_h = 88.0f;
+    const float rid_card_y = body_h - rid_card_h - 14.0f;
+    const float drop_y = rid_card_y - drop_h - 12.0f;
+
+    // Transfer list inside drawer
+    {
+        std::lock_guard<std::mutex> lk(st->tx_mu);
+        float ty = 48.0f;
+        if (st->transfers.empty()) {
+            draw_text_w(st, L"No active transfers.\nDrop a file below to send.", st->fmt_small.Get(),
+                        D2D1::RectF(drawer_x + 16.0f, ty, W - 16.0f, ty + 48.0f), br_muted.Get());
+        } else {
+            for (size_t i = 0; i < st->transfers.size() && ty + 62.0f <= drop_y - 8.0f; ++i) {
+                const auto& t = st->transfers[i];
+                D2D1_RECT_F tr = D2D1::RectF(drawer_x + 14.0f, ty, W - 14.0f, ty + 58.0f);
+                st->rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), br_surface.Get());
+                st->rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), br_hair.Get(), 1.0f);
+
+                std::wstring fn = utf8_to_wide((t.incoming ? "\xE2\x86\x93 " : "\xE2\x86\x91 ") + t.filename);
+                st->rt->DrawTextW(fn.c_str(), static_cast<UINT32>(fn.size()), st->fmt_small.Get(),
+                                  D2D1::RectF(tr.left + 10.0f, tr.top + 6.0f, tr.right - 10.0f, tr.top + 24.0f),
+                                  br_txt.Get());
+
+                double frac = (t.total_bytes > 0)
+                    ? std::clamp(static_cast<double>(t.bytes_done) / static_cast<double>(t.total_bytes), 0.0, 1.0)
+                    : (t.completed ? 1.0 : 0.0);
+                std::string meta = t.failed
+                    ? "Failed"
+                    : (t.completed ? ("100% \u00B7 " + format_bytes(t.total_bytes))
+                                   : (std::to_string(static_cast<int>(frac * 100.0)) + "% \u00B7 " + format_bytes(t.total_bytes)));
+                std::wstring wmeta = utf8_to_wide(meta);
+                st->rt->DrawTextW(wmeta.c_str(), static_cast<UINT32>(wmeta.size()), st->fmt_mono.Get(),
+                                  D2D1::RectF(tr.left + 10.0f, tr.top + 24.0f, tr.right - 64.0f, tr.top + 40.0f),
+                                  t.failed ? br_coral.Get() : (t.completed ? br_emerald.Get() : br_sec.Get()));
+
+                if (t.completed && !t.full_path.empty()) {
+                    draw_button(st, D2D1::RectF(tr.right - 56.0f, tr.top + 22.0f, tr.right - 8.0f, tr.top + 42.0f),
+                                L"Open", ActionId::TransferOpen, static_cast<int>(i), 0);
+                }
+
+                // Progress trough
+                D2D1_RECT_F bar_bg = D2D1::RectF(tr.left + 10.0f, tr.bottom - 10.0f, tr.right - 10.0f, tr.bottom - 6.0f);
+                st->rt->FillRoundedRectangle(D2D1::RoundedRect(bar_bg, 2.0f, 2.0f), br_pill.Get());
+                if (frac > 0.01) {
+                    D2D1_RECT_F bar_fg = D2D1::RectF(bar_bg.left, bar_bg.top,
+                                                     bar_bg.left + static_cast<float>((bar_bg.right - bar_bg.left) * frac),
+                                                     bar_bg.bottom);
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(bar_fg, 2.0f, 2.0f),
+                                                 t.failed ? br_coral.Get() : br_emerald.Get());
+                }
+                ty += 64.0f;
+            }
+        }
+    }
+
+    // Dashed coral drop zone
+    st->drop_zone_rect = D2D1::RectF(drawer_x + 14.0f, drop_y, W - 14.0f, drop_y + drop_h);
+    {
+        ComPtr<ID2D1SolidColorBrush> br_dz_bg, br_dz_bdr;
+        st->rt->CreateSolidColorBrush(col(0x141B27, 1.0f), &br_dz_bg);
+        st->rt->CreateSolidColorBrush(col(0xF47A60, 0.55f), &br_dz_bdr);
+        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties();
+        ssp.dashStyle = D2D1_DASH_STYLE_DASH;
+        ComPtr<ID2D1StrokeStyle> dash_style;
+        st->d2d_factory->CreateStrokeStyle(ssp, nullptr, 0, &dash_style);
+        D2D1_ROUNDED_RECT drr = D2D1::RoundedRect(st->drop_zone_rect, 11.0f, 11.0f);
+        st->rt->FillRoundedRectangle(drr, br_dz_bg.Get());
+        st->rt->DrawRoundedRectangle(drr, br_dz_bdr.Get(), 1.5f, dash_style.Get());
+        st->hits.push_back({st->drop_zone_rect, ActionId::DrawerDropClick, -1});
+        draw_text_w(st, L"Drop file here\nor click to send", st->fmt_btn.Get(),
+                    st->drop_zone_rect, br_sec.Get());
+    }
+
+    // Bottom Your Remote ID card
+    D2D1_RECT_F rid_r = D2D1::RectF(drawer_x + 14.0f, rid_card_y, W - 14.0f, rid_card_y + rid_card_h);
+    st->rt->FillRoundedRectangle(D2D1::RoundedRect(rid_r, 11.0f, 11.0f), br_surface.Get());
+    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(rid_r, 11.0f, 11.0f), br_hair.Get(), 1.0f);
+    st->rt->DrawTextW(L"YOUR REMOTE ID", 14, st->fmt_kicker.Get(),
+                      D2D1::RectF(rid_r.left + 12.0f, rid_r.top + 8.0f, rid_r.right - 12.0f, rid_r.top + 24.0f),
+                      br_muted.Get());
+    std::wstring wrid = utf8_to_wide(st->local_rid);
+    st->rt->DrawTextW(wrid.c_str(), static_cast<UINT32>(wrid.size()), st->fmt_mono.Get(),
+                      D2D1::RectF(rid_r.left + 12.0f, rid_r.top + 24.0f, rid_r.right - 12.0f, rid_r.top + 44.0f),
+                      br_txt.Get());
+    bool copied_recently = (std::chrono::steady_clock::now() - st->copy_feedback_ts < std::chrono::seconds(2));
+    draw_button(st, D2D1::RectF(rid_r.left + 12.0f, rid_r.bottom - 34.0f, rid_r.right - 12.0f, rid_r.bottom - 10.0f),
+                copied_recently ? L"Copied!" : L"Copy Remote ID", ActionId::DrawerCopyId, -1, 0);
+
+    // =========================================================================
+    // 3. CENTER PANE
+    // =========================================================================
+    hide_all_edits(st);
+    st->rt->PushAxisAlignedClip(D2D1::RectF(center_x, 0, center_x + center_w, body_h),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    const float pad_x = 22.0f;
+    const float cx0 = center_x + pad_x;
+    const float cw = std::max(240.0f, center_w - pad_x * 2.0f);
+    float y = 18.0f - st->center_scroll_y;
+
+    if (st->page == NavPage::Devices) {
+        // Header row
+        st->rt->DrawTextW(L"Devices", 7, st->fmt_title.Get(),
+                          D2D1::RectF(cx0, y, cx0 + 160.0f, y + 32.0f), br_txt.Get());
+        draw_button(st, D2D1::RectF(cx0 + cw - 134.0f, y, cx0 + cw, y + 32.0f),
+                    L"+ Quick Connect", ActionId::ToggleQuickConnect, -1, 1);
+
+        // Filter pills + search bar
+        y += 42.0f;
+        const std::array<std::pair<DeviceFilter, std::pair<ActionId, const wchar_t*>>, 4> filters = {{
+            {DeviceFilter::All, {ActionId::FilterAll, L"All"}},
+            {DeviceFilter::Online, {ActionId::FilterOnline, L"Online"}},
+            {DeviceFilter::Lan, {ActionId::FilterLan, L"LAN"}},
+            {DeviceFilter::Remote, {ActionId::FilterRemote, L"Remote"}},
+        }};
+        float fx = cx0;
+        for (const auto& f : filters) {
+            float fw = 64.0f;
+            draw_button(st, D2D1::RectF(fx, y, fx + fw, y + 28.0f), f.second.second,
+                        f.second.first, -1, st->filter == f.first ? 3 : 0);
+            fx += fw + 6.0f;
+        }
+        float search_x = fx + 8.0f;
+        float search_w = std::max(120.0f, cx0 + cw - search_x);
+        draw_edit_box_chrome(st, search_x, y, search_w, 28.0f);
+        place_edit_dip(st, st->edit_search, search_x + 8.0f, y + 4.0f, search_w - 16.0f, 20.0f,
+                       !st->pin_modal_open && y >= -10.0f);
+        y += 40.0f;
+
+        // Inline Quick Connect panel
+        if (st->quick_connect_open) {
+            D2D1_RECT_F qcr = D2D1::RectF(cx0, y, cx0 + cw, y + 86.0f);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(qcr, 12.0f, 12.0f), br_surface.Get());
+            ComPtr<ID2D1SolidColorBrush> br_qcb;
+            st->rt->CreateSolidColorBrush(col(0xF4A284, 0.42f), &br_qcb);
+            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(qcr, 12.0f, 12.0f), br_qcb.Get(), 1.0f);
+
+            float qx = qcr.left + 14.0f;
+            float qy = qcr.top + 32.0f;
+            float pin_w = 110.0f;
+            float port_w = 82.0f;
+            float btn_w = 104.0f;
+            float host_w = std::max(120.0f, cw - 28.0f - pin_w - port_w - btn_w - 30.0f);
+
+            draw_edit_box_chrome(st, qx, qy, host_w, 32.0f, L"Host / IP");
+            place_edit_dip(st, st->edit_qc_host, qx + 8.0f, qy + 6.0f, host_w - 16.0f, 20.0f, !st->pin_modal_open);
+
+            float px2 = qx + host_w + 10.0f;
+            draw_edit_box_chrome(st, px2, qy, port_w, 32.0f, L"Port");
+            place_edit_dip(st, st->edit_qc_port, px2 + 8.0f, qy + 6.0f, port_w - 16.0f, 20.0f, !st->pin_modal_open);
+
+            float px3 = px2 + port_w + 10.0f;
+            draw_edit_box_chrome(st, px3, qy, pin_w, 32.0f, L"PIN");
+            place_edit_dip(st, st->edit_qc_pin, px3 + 8.0f, qy + 6.0f, pin_w - 16.0f, 20.0f, !st->pin_modal_open);
+
+            draw_button(st, D2D1::RectF(px3 + pin_w + 10.0f, qy, px3 + pin_w + 10.0f + btn_w, qy + 32.0f),
+                        L"Connect", ActionId::QuickConnectGo, -1, 1);
+            y += 98.0f;
+        }
+
+        // 2-Column Device Card Grid
+        if (st->visible_cards.empty()) {
+            D2D1_RECT_F er = D2D1::RectF(cx0, y, cx0 + cw, y + 110.0f);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_surface.Get());
+            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+            st->rt->DrawTextW(L"Scanning LAN for RaguDesk hosts...\nStart RaguDesk Host on another PC or use + Quick Connect.",
+                              92, st->fmt_btn.Get(), er, br_sec.Get());
+            y += 126.0f;
+        } else {
+            const float gap = 14.0f;
+            const float card_w = (cw - gap) * 0.5f;
+            const float card_h = 258.0f;
+            for (size_t i = 0; i < st->visible_cards.size(); ++i) {
+                const auto& c = st->visible_cards[i];
+                size_t col_i = i % 2;
+                size_t row_i = i / 2;
+                float card_x = cx0 + static_cast<float>(col_i) * (card_w + gap);
+                float card_y = y + static_cast<float>(row_i) * (card_h + gap);
+
+                D2D1_RECT_F cr = D2D1::RectF(card_x, card_y, card_x + card_w, card_y + card_h);
+                st->rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 13.0f, 13.0f), br_surface.Get());
+                st->rt->DrawRoundedRectangle(D2D1::RoundedRect(cr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+
+                // Preview image (BMP thumbnail if cached, else OS preview PNG)
+                std::wstring os_key = os_key_from_name(c.os_name);
+                std::wstring thumb_path;
+                if (!c.host_id.empty() && novadesk::has_device_thumbnail(c.host_id)) {
+                    thumb_path = utf8_to_wide(novadesk::device_thumbnail_path(c.host_id));
+                } else if (!c.ip.empty() && novadesk::has_device_thumbnail(c.ip)) {
+                    thumb_path = utf8_to_wide(novadesk::device_thumbnail_path(c.ip));
+                } else {
+                    thumb_path = resolve_asset_path(L"devices\\" + (c.online ? (L"preview-" + os_key + L".png") : L"preview-offline.png"));
+                }
+                ComPtr<ID2D1Bitmap> preview_bmp = load_bitmap_cached(st, thumb_path);
+                D2D1_RECT_F prev_r = D2D1::RectF(cr.left + 1.0f, cr.top + 1.0f, cr.right - 1.0f, cr.top + 116.0f);
+                if (preview_bmp) {
+                    st->rt->DrawBitmap(preview_bmp.Get(), prev_r, c.online ? 1.0f : 0.45f,
+                                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                } else {
+                    st->rt->FillRectangle(prev_r, br_card_hi.Get());
+                }
+
+                // Status badge over preview
+                D2D1_RECT_F badge_r = D2D1::RectF(cr.left + 10.0f, cr.top + 10.0f, cr.left + 106.0f, cr.top + 30.0f);
+                if (c.online && c.route_mode == "remote") {
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_cyan_bg.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_cyan.Get(), 1.0f);
+                    st->rt->DrawTextW(L"Remote P2P", 10, st->fmt_btn.Get(), badge_r, br_cyan.Get());
+                } else if (c.online) {
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_emerald_bg.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_emerald.Get(), 1.0f);
+                    st->rt->DrawTextW(L"LAN \u00B7 Direct", 12, st->fmt_btn.Get(), badge_r, br_emerald.Get());
+                } else {
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_pill.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_hair.Get(), 1.0f);
+                    st->rt->DrawTextW(L"Offline", 7, st->fmt_btn.Get(), badge_r, br_sec.Get());
+                }
+
+                // OS icon + hostname
+                std::wstring os_ico_path = resolve_asset_path(L"devices\\os-" + os_key + L".png");
+                ComPtr<ID2D1Bitmap> os_bmp = load_bitmap_cached(st, os_ico_path);
+                float info_y = cr.top + 124.0f;
+                if (os_bmp) {
+                    st->rt->DrawBitmap(os_bmp.Get(), D2D1::RectF(cr.left + 12.0f, info_y + 2.0f, cr.left + 32.0f, info_y + 22.0f),
+                                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                }
+                std::wstring hname = utf8_to_wide(c.hostname);
+                st->rt->DrawTextW(hname.c_str(), static_cast<UINT32>(hname.size()), st->fmt_card_title.Get(),
+                                  D2D1::RectF(cr.left + 40.0f, info_y, cr.right - 12.0f, info_y + 22.0f), br_txt.Get());
+
+                std::string sub_str = c.ip + ":" + std::to_string(c.port);
+                if (c.width > 0 && c.height > 0) {
+                    sub_str += " \u00B7 " + std::to_string(c.width) + "x" + std::to_string(c.height);
+                }
+                if (!c.encoder.empty()) sub_str += " \u00B7 " + c.encoder;
+                std::wstring wsub = utf8_to_wide(sub_str);
+                st->rt->DrawTextW(wsub.c_str(), static_cast<UINT32>(wsub.size()), st->fmt_small.Get(),
+                                  D2D1::RectF(cr.left + 12.0f, info_y + 24.0f, cr.right - 12.0f, info_y + 42.0f), br_sec.Get());
+
+                // RTT + sparkline
+                float sp_y = info_y + 46.0f;
+                if (c.online) {
+                    wchar_t rtt_buf[48]{};
+                    std::swprintf(rtt_buf, std::size(rtt_buf), L"RTT %.1f ms", c.rtt_ms);
+                    st->rt->DrawTextW(rtt_buf, static_cast<UINT32>(std::wcslen(rtt_buf)), st->fmt_mono.Get(),
+                                      D2D1::RectF(cr.left + 12.0f, sp_y, cr.left + 110.0f, sp_y + 24.0f), br_emerald.Get());
+
+                    if (c.rtt_history.size() >= 2) {
+                        float gx0 = cr.left + 112.0f;
+                        float gx1 = cr.right - 14.0f;
+                        float gy0 = sp_y + 2.0f;
+                        float gy1 = sp_y + 22.0f;
+                        double mx = 1.0;
+                        for (double v : c.rtt_history) mx = std::max(mx, v);
+                        size_t n = c.rtt_history.size();
+                        for (size_t k = 1; k < n; ++k) {
+                            float x0 = gx0 + (gx1 - gx0) * static_cast<float>(k - 1) / static_cast<float>(n - 1);
+                            float x1 = gx0 + (gx1 - gx0) * static_cast<float>(k) / static_cast<float>(n - 1);
+                            float y0 = gy1 - static_cast<float>(c.rtt_history[k - 1] / mx) * (gy1 - gy0);
+                            float y1 = gy1 - static_cast<float>(c.rtt_history[k] / mx) * (gy1 - gy0);
+                            st->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), br_emerald.Get(), 1.5f);
+                        }
+                    }
+                } else {
+                    std::wstring mac_w = utf8_to_wide(c.mac_address.empty()
+                        ? "Saved device"
+                        : ("Wake-on-LAN \u00B7 " + c.mac_address));
+                    st->rt->DrawTextW(mac_w.c_str(), static_cast<UINT32>(mac_w.size()), st->fmt_mono.Get(),
+                                      D2D1::RectF(cr.left + 12.0f, sp_y, cr.right - 12.0f, sp_y + 24.0f), br_muted.Get());
+                }
+
+                // Bottom action row
+                float by0 = cr.bottom - 40.0f;
+                float by1 = cr.bottom - 12.0f;
+                if (c.online) {
+                    float w_conn = (card_w - 30.0f) * 0.62f;
+                    draw_button(st, D2D1::RectF(cr.left + 12.0f, by0, cr.left + 12.0f + w_conn, by1),
+                                L"Connect", ActionId::CardConnect, static_cast<int>(i), 1);
+                    draw_button(st, D2D1::RectF(cr.left + 18.0f + w_conn, by0, cr.right - 12.0f, by1),
+                                L"Files", ActionId::CardFiles, static_cast<int>(i), 0);
+                } else {
+                    float rm_w = 30.0f;
+                    float wake_w = card_w - 30.0f - rm_w;
+                    draw_button(st, D2D1::RectF(cr.left + 12.0f, by0, cr.left + 12.0f + wake_w, by1),
+                                L"Wake PC", ActionId::CardWake, static_cast<int>(i), 0, !c.mac_address.empty());
+                    draw_button(st, D2D1::RectF(cr.right - 12.0f - rm_w, by0, cr.right - 12.0f, by1),
+                                L"\u00D7", ActionId::CardRemove, static_cast<int>(i), 2, c.saved);
+                }
+            }
+            size_t rows = (st->visible_cards.size() + 1) / 2;
+            y += static_cast<float>(rows) * (card_h + gap);
+        }
+    } else if (st->page == NavPage::Host) {
+        st->rt->DrawTextW(L"Host This PC", 12, st->fmt_title.Get(),
+                          D2D1::RectF(cx0, y, cx0 + 240.0f, y + 32.0f), br_txt.Get());
+        draw_button(st, D2D1::RectF(cx0 + cw - 132.0f, y, cx0 + cw, y + 32.0f),
+                    host_running ? L"Stop Host" : L"Start Host",
+                    ActionId::HostToggleStart, -1, host_running ? 2 : 1);
+        y += 46.0f;
+
+        // PIN Hero Card
+        D2D1_RECT_F pin_r = D2D1::RectF(cx0, y, cx0 + cw, y + 108.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(pin_r, 13.0f, 13.0f), br_surface.Get());
+        ComPtr<ID2D1SolidColorBrush> br_pin_bdr;
+        st->rt->CreateSolidColorBrush(col(0xF4A284, 0.45f), &br_pin_bdr);
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(pin_r, 13.0f, 13.0f), br_pin_bdr.Get(), 1.0f);
+        st->rt->DrawTextW(L"SESSION ACCESS PIN", 18, st->fmt_kicker.Get(),
+                          D2D1::RectF(pin_r.left + 16.0f, pin_r.top + 10.0f, pin_r.right - 16.0f, pin_r.top + 26.0f),
+                          br_muted.Get());
+
+        std::string pin_str = host_running ? st->host_engine->pin() : st->host_pin;
+        if (pin_str.size() < 6) pin_str = "000000";
+        for (int k = 0; k < 6; ++k) {
+            float kx = pin_r.left + 16.0f + static_cast<float>(k) * 44.0f;
+            D2D1_RECT_F kr = D2D1::RectF(kx, pin_r.top + 36.0f, kx + 38.0f, pin_r.top + 82.0f);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_card_hi.Get());
+            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_hair.Get(), 1.0f);
+            wchar_t ch[2]{static_cast<wchar_t>(pin_str[static_cast<size_t>(k)]), L'\0'};
+            st->rt->DrawTextW(ch, 1, st->fmt_pin.Get(), kr, br_txt.Get());
+        }
+        draw_button(st, D2D1::RectF(pin_r.right - 210.0f, pin_r.top + 44.0f, pin_r.right - 116.0f, pin_r.top + 76.0f),
+                    L"Copy PIN", ActionId::HostCopyPin, -1, 0);
+        draw_button(st, D2D1::RectF(pin_r.right - 108.0f, pin_r.top + 44.0f, pin_r.right - 16.0f, pin_r.top + 76.0f),
+                    L"Regenerate", ActionId::HostRegenPin, -1, 0);
+        y += 122.0f;
+
+        // Network & Live Stats card
+        D2D1_RECT_F net_r = D2D1::RectF(cx0, y, cx0 + cw, y + 114.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(net_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(net_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        auto ips = novadesk::get_local_lan_ips();
+        std::string ip_line = "LAN IPs: ";
+        if (ips.empty()) ip_line += "127.0.0.1";
+        else {
+            for (size_t i = 0; i < ips.size(); ++i) {
+                if (i) ip_line += ", ";
+                ip_line += ips[i];
+            }
+        }
+        ip_line += "   |   Remote ID: " + st->local_rid;
+        std::wstring wip = utf8_to_wide(ip_line);
+        st->rt->DrawTextW(L"NETWORK & TELEMETRY", 19, st->fmt_kicker.Get(),
+                          D2D1::RectF(net_r.left + 16.0f, net_r.top + 10.0f, net_r.right - 16.0f, net_r.top + 26.0f),
+                          br_muted.Get());
+        st->rt->DrawTextW(wip.c_str(), static_cast<UINT32>(wip.size()), st->fmt_mono.Get(),
+                          D2D1::RectF(net_r.left + 16.0f, net_r.top + 32.0f, net_r.right - 16.0f, net_r.top + 54.0f),
+                          br_txt.Get());
+        std::string stats_line = "Status: Idle";
+        if (host_running) {
+            auto hst = st->host_engine->stats();
+            if (hst.client_connected) {
+                char sb[192]{};
+                std::snprintf(sb, sizeof(sb),
+                              "Client: %s  |  %u FPS  |  Cap %.1fms  |  Enc %.1fms (%s)  |  %.1f Mbps",
+                              hst.client_addr.c_str(), hst.current_fps,
+                              hst.capture_us / 1000.0, hst.encode_us / 1000.0,
+                              hst.encoder_name.c_str(), hst.bitrate_kbps / 1000.0);
+                stats_line = sb;
+            } else {
+                stats_line = "Listening on TCP 47989 / UDP 47990 \u00B7 Waiting for client...";
+            }
+        }
+        std::wstring wst = utf8_to_wide(stats_line);
+        st->rt->DrawTextW(wst.c_str(), static_cast<UINT32>(wst.size()), st->fmt_small.Get(),
+                          D2D1::RectF(net_r.left + 16.0f, net_r.top + 62.0f, net_r.right - 16.0f, net_r.bottom - 12.0f),
+                          host_running ? br_emerald.Get() : br_sec.Get());
+        y += 128.0f;
+
+        // Gamepad & USB Drivers card
+        D2D1_RECT_F drv_r = D2D1::RectF(cx0, y, cx0 + cw, y + 140.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(drv_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(drv_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        st->rt->DrawTextW(L"GAMEPAD & USB DRIVERS", 21, st->fmt_kicker.Get(),
+                          D2D1::RectF(drv_r.left + 16.0f, drv_r.top + 10.0f, drv_r.right - 16.0f, drv_r.top + 26.0f),
+                          br_muted.Get());
+
+        // Row 1: usbip-win2
+        float r1y = drv_r.top + 36.0f;
+        st->rt->DrawTextW(L"usbip-win2 (DualSense Full Features)", 36, st->fmt_body.Get(),
+                          D2D1::RectF(drv_r.left + 16.0f, r1y, drv_r.right - 250.0f, r1y + 28.0f), br_txt.Get());
+        D2D1_RECT_F b1r = D2D1::RectF(drv_r.right - 240.0f, r1y + 2.0f, drv_r.right - 140.0f, r1y + 26.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(b1r, 10.0f, 10.0f),
+                                     st->drv_status.usbip_win2_installed ? br_emerald_bg.Get() : br_pill.Get());
+        st->rt->DrawTextW(st->drv_status.usbip_win2_installed ? L"Installed" : L"Not Installed",
+                          st->drv_status.usbip_win2_installed ? 9 : 13, st->fmt_btn.Get(), b1r,
+                          st->drv_status.usbip_win2_installed ? br_emerald.Get() : br_sec.Get());
+        draw_button(st, D2D1::RectF(drv_r.right - 130.0f, r1y, drv_r.right - 16.0f, r1y + 28.0f),
+                    L"Get Driver", ActionId::HostDownloadUsbip, -1, 0);
+
+        // Row 2: ViGEmBus
+        float r2y = drv_r.top + 78.0f;
+        draw_text_w(st, L"ViGEmBus (Xbox / DS4 Virtual Pad)", st->fmt_body.Get(),
+                    D2D1::RectF(drv_r.left + 16.0f, r2y, drv_r.right - 250.0f, r2y + 28.0f), br_txt.Get());
+        D2D1_RECT_F b2r = D2D1::RectF(drv_r.right - 240.0f, r2y + 2.0f, drv_r.right - 140.0f, r2y + 26.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(b2r, 10.0f, 10.0f),
+                                     st->drv_status.vigem_installed ? br_emerald_bg.Get() : br_pill.Get());
+        draw_text_w(st, st->drv_status.vigem_installed ? L"Installed" : L"Not Installed",
+                    st->fmt_btn.Get(), b2r,
+                    st->drv_status.vigem_installed ? br_emerald.Get() : br_sec.Get());
+        draw_button(st, D2D1::RectF(drv_r.right - 130.0f, r2y, drv_r.right - 16.0f, r2y + 28.0f),
+                    L"Get Driver", ActionId::HostDownloadVigem, -1, 0);
+        y += 154.0f;
+
+        // Paired Clients card
+        auto trusted = novadesk::list_trusted_clients();
+        D2D1_RECT_F tr_r = D2D1::RectF(cx0, y, cx0 + cw, y + 96.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(tr_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(tr_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        std::wstring tr_hdr = L"PAIRED CLIENTS (" + std::to_wstring(trusted.size()) + L")";
+        st->rt->DrawTextW(tr_hdr.c_str(), static_cast<UINT32>(tr_hdr.size()), st->fmt_kicker.Get(),
+                          D2D1::RectF(tr_r.left + 16.0f, tr_r.top + 10.0f, tr_r.right - 130.0f, tr_r.top + 28.0f),
+                          br_muted.Get());
+        draw_button(st, D2D1::RectF(tr_r.right - 116.0f, tr_r.top + 12.0f, tr_r.right - 16.0f, tr_r.top + 40.0f),
+                    L"Revoke All", ActionId::HostRevokeAll, -1, 2, !trusted.empty());
+        std::string names;
+        for (size_t i = 0; i < trusted.size() && i < 4; ++i) {
+            if (i) names += " \u00B7 ";
+            names += trusted[i].client_name.empty() ? trusted[i].client_id : trusted[i].client_name;
+        }
+        if (names.empty()) names = "No paired devices yet. Clients that connect with PIN will appear here.";
+        std::wstring wnames = utf8_to_wide(names);
+        st->rt->DrawTextW(wnames.c_str(), static_cast<UINT32>(wnames.size()), st->fmt_small.Get(),
+                          D2D1::RectF(tr_r.left + 16.0f, tr_r.top + 44.0f, tr_r.right - 16.0f, tr_r.bottom - 10.0f),
+                          br_sec.Get());
+        y += 110.0f;
+    } else if (st->page == NavPage::Relay) {
+        st->rt->DrawTextW(L"Remote Relay & USB/IP", 21, st->fmt_title.Get(),
+                          D2D1::RectF(cx0, y, cx0 + cw, y + 32.0f), br_txt.Get());
+        y += 46.0f;
+
+        // Local Remote ID Card
+        D2D1_RECT_F id_r = D2D1::RectF(cx0, y, cx0 + cw, y + 86.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(id_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(id_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        st->rt->DrawTextW(L"LOCAL REMOTE ID", 15, st->fmt_kicker.Get(),
+                          D2D1::RectF(id_r.left + 16.0f, id_r.top + 10.0f, id_r.right - 130.0f, id_r.top + 26.0f),
+                          br_muted.Get());
+        std::wstring wrid = utf8_to_wide(st->local_rid);
+        st->rt->DrawTextW(wrid.c_str(), static_cast<UINT32>(wrid.size()), st->fmt_pin.Get(),
+                          D2D1::RectF(id_r.left + 16.0f, id_r.top + 32.0f, id_r.left + 210.0f, id_r.top + 68.0f),
+                          br_txt.Get());
+        draw_button(st, D2D1::RectF(id_r.right - 116.0f, id_r.top + 28.0f, id_r.right - 16.0f, id_r.top + 60.0f),
+                    L"Copy ID", ActionId::RelayCopyId, -1, 0);
+        y += 100.0f;
+
+        // WAN / Relay target connect inputs
+        D2D1_RECT_F rc_r = D2D1::RectF(cx0, y, cx0 + cw, y + 112.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(rc_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(rc_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        st->rt->DrawTextW(L"WAN / RELAY DIRECT CONNECT", 26, st->fmt_kicker.Get(),
+                          D2D1::RectF(rc_r.left + 16.0f, rc_r.top + 10.0f, rc_r.right - 16.0f, rc_r.top + 26.0f),
+                          br_muted.Get());
+        float rx0 = rc_r.left + 16.0f;
+        float ry0 = rc_r.top + 54.0f;
+        float r_pin_w = 110.0f;
+        float r_port_w = 80.0f;
+        float r_btn_w = 114.0f;
+        float r_host_w = std::max(120.0f, cw - 32.0f - r_pin_w - r_port_w - r_btn_w - 30.0f);
+
+        draw_edit_box_chrome(st, rx0, ry0, r_host_w, 32.0f, L"Target IP / Relay Endpoint");
+        place_edit_dip(st, st->edit_relay_host, rx0 + 8.0f, ry0 + 6.0f, r_host_w - 16.0f, 20.0f, !st->pin_modal_open);
+        float rx1 = rx0 + r_host_w + 10.0f;
+        draw_edit_box_chrome(st, rx1, ry0, r_port_w, 32.0f, L"Port");
+        place_edit_dip(st, st->edit_relay_port, rx1 + 8.0f, ry0 + 6.0f, r_port_w - 16.0f, 20.0f, !st->pin_modal_open);
+        float rx2 = rx1 + r_port_w + 10.0f;
+        draw_edit_box_chrome(st, rx2, ry0, r_pin_w, 32.0f, L"PIN");
+        place_edit_dip(st, st->edit_relay_pin, rx2 + 8.0f, ry0 + 6.0f, r_pin_w - 16.0f, 20.0f, !st->pin_modal_open);
+        draw_button(st, D2D1::RectF(rx2 + r_pin_w + 10.0f, ry0, rx2 + r_pin_w + 10.0f + r_btn_w, ry0 + 32.0f),
+                    L"Connect", ActionId::RelayConnect, -1, 1);
+        y += 126.0f;
+
+        // Encrypted USB/IP Tunnel listener card
+        D2D1_RECT_F ur_r = D2D1::RectF(cx0, y, cx0 + cw, y + 102.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(ur_r, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(ur_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+        st->rt->DrawTextW(L"ENCRYPTED USB/IP TUNNEL BRIDGE", 30, st->fmt_kicker.Get(),
+                          D2D1::RectF(ur_r.left + 16.0f, ur_r.top + 10.0f, ur_r.right - 16.0f, ur_r.top + 26.0f),
+                          br_muted.Get());
+        std::wstring uinfo = st->relay_usbip_listening
+            ? (L"Listening on 127.0.0.1:" + std::to_wstring(st->relay_usbip_port) +
+               L" \u00B7 Channels: " + std::to_wstring(st->host_engine ? st->host_engine->usbip_tunnel().active_channel_count() : 0))
+            : L"Tunnel idle. Start Host to expose encrypted USB/IP forwarding on 127.0.0.1:3240.";
+        st->rt->DrawTextW(uinfo.c_str(), static_cast<UINT32>(uinfo.size()), st->fmt_small.Get(),
+                          D2D1::RectF(ur_r.left + 16.0f, ur_r.top + 38.0f, ur_r.right - 170.0f, ur_r.bottom - 14.0f),
+                          st->relay_usbip_listening ? br_emerald.Get() : br_sec.Get());
+        draw_button(st, D2D1::RectF(ur_r.right - 156.0f, ur_r.top + 42.0f, ur_r.right - 16.0f, ur_r.top + 74.0f),
+                    st->relay_usbip_listening ? L"Stop Tunnel" : L"Start Listener",
+                    ActionId::RelayToggleUsbip, -1, st->relay_usbip_listening ? 2 : 0, host_running);
+        y += 116.0f;
+    } else if (st->page == NavPage::Transfers) {
+        st->rt->DrawTextW(L"File Transfers", 14, st->fmt_title.Get(),
+                          D2D1::RectF(cx0, y, cx0 + 220.0f, y + 32.0f), br_txt.Get());
+        draw_button(st, D2D1::RectF(cx0 + cw - 252.0f, y, cx0 + cw - 122.0f, y + 32.0f),
+                    L"Open Downloads", ActionId::TransfersOpenDir, -1, 0);
+        draw_button(st, D2D1::RectF(cx0 + cw - 114.0f, y, cx0 + cw, y + 32.0f),
+                    L"Send File...", ActionId::TransfersSendFile, -1, 1);
+        y += 48.0f;
+
+        std::lock_guard<std::mutex> lk(st->tx_mu);
+        if (st->transfers.empty()) {
+            D2D1_RECT_F er = D2D1::RectF(cx0, y, cx0 + cw, y + 100.0f);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_surface.Get());
+            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+            draw_text_w(st, L"No transfers yet. Drop files onto the right drawer or click Send File...",
+                        st->fmt_btn.Get(), er, br_sec.Get());
+            y += 116.0f;
+        } else {
+            for (size_t i = 0; i < st->transfers.size(); ++i) {
+                const auto& t = st->transfers[i];
+                D2D1_RECT_F tr = D2D1::RectF(cx0, y, cx0 + cw, y + 60.0f);
+                st->rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 11.0f, 11.0f), br_surface.Get());
+                st->rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 11.0f, 11.0f), br_hair.Get(), 1.0f);
+                std::wstring fn = utf8_to_wide((t.incoming ? "Incoming: " : "Outgoing: ") + t.filename);
+                st->rt->DrawTextW(fn.c_str(), static_cast<UINT32>(fn.size()), st->fmt_body.Get(),
+                                  D2D1::RectF(tr.left + 14.0f, tr.top + 8.0f, tr.right - 120.0f, tr.top + 30.0f),
+                                  br_txt.Get());
+                std::string meta = t.failed ? "Failed" : (format_bytes(t.bytes_done) + " / " + format_bytes(t.total_bytes));
+                std::wstring wm = utf8_to_wide(meta);
+                st->rt->DrawTextW(wm.c_str(), static_cast<UINT32>(wm.size()), st->fmt_mono.Get(),
+                                  D2D1::RectF(tr.left + 14.0f, tr.top + 30.0f, tr.right - 120.0f, tr.bottom - 8.0f),
+                                  t.completed ? br_emerald.Get() : br_sec.Get());
+                if (t.completed && !t.full_path.empty()) {
+                    draw_button(st, D2D1::RectF(tr.right - 96.0f, tr.top + 14.0f, tr.right - 14.0f, tr.bottom - 14.0f),
+                                L"Show File", ActionId::TransferOpen, static_cast<int>(i), 0);
+                }
+                y += 68.0f;
+            }
+        }
+    } else if (st->page == NavPage::Settings) {
+        st->rt->DrawTextW(L"Settings", 8, st->fmt_title.Get(),
+                          D2D1::RectF(cx0, y, cx0 + 200.0f, y + 32.0f), br_txt.Get());
+        y += 46.0f;
+
+        D2D1_RECT_F sr = D2D1::RectF(cx0, y, cx0 + cw, y + 296.0f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 13.0f, 13.0f), br_surface.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
+
+        auto row_label = [&](float ry, const wchar_t* lbl) {
+            st->rt->DrawTextW(lbl, static_cast<UINT32>(std::wcslen(lbl)), st->fmt_body.Get(),
+                              D2D1::RectF(sr.left + 18.0f, ry, sr.left + 190.0f, ry + 30.0f), br_sec.Get());
+        };
+        float rx = sr.left + 200.0f;
+        float ry = sr.top + 18.0f;
+
+        // FPS
+        row_label(ry, L"Target FPS");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 68.0f, ry + 30.0f), L"30 FPS", ActionId::SetFps30, -1, st->pref_fps == 30 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 76.0f, ry, rx + 144.0f, ry + 30.0f), L"60 FPS", ActionId::SetFps60, -1, st->pref_fps == 60 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 152.0f, ry, rx + 226.0f, ry + 30.0f), L"120 FPS", ActionId::SetFps120, -1, st->pref_fps == 120 ? 3 : 0);
+        ry += 44.0f;
+
+        // Bitrate
+        row_label(ry, L"Stream Bitrate");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 68.0f, ry + 30.0f), L"8 Mbps", ActionId::SetBitrate8, -1, st->pref_bitrate_kbps == 8000 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 76.0f, ry, rx + 148.0f, ry + 30.0f), L"15 Mbps", ActionId::SetBitrate15, -1, st->pref_bitrate_kbps == 15000 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 156.0f, ry, rx + 228.0f, ry + 30.0f), L"35 Mbps", ActionId::SetBitrate35, -1, st->pref_bitrate_kbps == 35000 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 236.0f, ry, rx + 308.0f, ry + 30.0f), L"60 Mbps", ActionId::SetBitrate60, -1, st->pref_bitrate_kbps == 60000 ? 3 : 0);
+        ry += 44.0f;
+
+        // Codec
+        row_label(ry, L"Video Codec");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 102.0f, ry + 30.0f), L"H.264 HW", ActionId::SetCodecH264, -1,
+                    st->pref_codec == novadesk::VideoCodec::H264 ? 3 : 0);
+        draw_button(st, D2D1::RectF(rx + 110.0f, ry, rx + 212.0f, ry + 30.0f), L"HEVC HW", ActionId::SetCodecHevc, -1,
+                    st->pref_codec == novadesk::VideoCodec::HEVC ? 3 : 0);
+        ry += 44.0f;
+
+        // Audio
+        row_label(ry, L"Remote Audio");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 130.0f, ry + 30.0f),
+                    st->pref_audio ? L"Enabled" : L"Disabled", ActionId::ToggleAudio, -1, st->pref_audio ? 3 : 0);
+        ry += 44.0f;
+
+        // Encryption
+        row_label(ry, L"E2EE Encryption");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 180.0f, ry + 30.0f),
+                    st->pref_encrypt ? L"ChaCha20-Poly1305" : L"Disabled",
+                    ActionId::ToggleEncrypt, -1, st->pref_encrypt ? 3 : 2);
+        ry += 44.0f;
+
+        // Autostart
+        row_label(ry, L"Autostart with Windows");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 130.0f, ry + 30.0f),
+                    st->pref_autostart ? L"Enabled" : L"Disabled",
+                    ActionId::ToggleAutostart, -1, st->pref_autostart ? 3 : 0);
+
+        y += 312.0f;
+    }
+
+    st->center_content_h = std::max(body_h, (y + st->center_scroll_y) + 24.0f);
+    st->rt->PopAxisAlignedClip();
+
+    // =========================================================================
+    // 4. OPTIONAL PIN MODAL OVERLAY (when connecting to unpaired device)
+    // =========================================================================
+    if (st->pin_modal_open) {
+        ComPtr<ID2D1SolidColorBrush> br_scrim;
+        st->rt->CreateSolidColorBrush(col(0x05070B, 0.72f), &br_scrim);
+        st->rt->FillRectangle(D2D1::RectF(0, 0, W, H), br_scrim.Get());
+
+        D2D1_RECT_F mr = D2D1::RectF((W - 360.0f) * 0.5f, (H - 186.0f) * 0.5f,
+                                     (W + 360.0f) * 0.5f, (H + 186.0f) * 0.5f);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_surface.Get());
+        ComPtr<ID2D1SolidColorBrush> br_mbdr;
+        st->rt->CreateSolidColorBrush(col(0xF47A60, 0.55f), &br_mbdr);
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_mbdr.Get(), 1.2f);
+
+        std::wstring mtitle = utf8_to_wide("Pair with " + st->pin_modal_target.hostname);
+        st->rt->DrawTextW(mtitle.c_str(), static_cast<UINT32>(mtitle.size()), st->fmt_card_title.Get(),
+                          D2D1::RectF(mr.left + 20.0f, mr.top + 16.0f, mr.right - 20.0f, mr.top + 42.0f),
+                          br_txt.Get());
+        std::wstring msub = utf8_to_wide(st->pin_modal_target.ip + ":" + std::to_string(st->pin_modal_target.port));
+        st->rt->DrawTextW(msub.c_str(), static_cast<UINT32>(msub.size()), st->fmt_small.Get(),
+                          D2D1::RectF(mr.left + 20.0f, mr.top + 42.0f, mr.right - 20.0f, mr.top + 60.0f),
+                          br_sec.Get());
+
+        draw_edit_box_chrome(st, mr.left + 20.0f, mr.top + 74.0f, 320.0f, 34.0f);
+        place_edit_dip(st, st->edit_modal_pin, mr.left + 30.0f, mr.top + 81.0f, 300.0f, 20.0f, true);
+
+        draw_button(st, D2D1::RectF(mr.left + 20.0f, mr.bottom - 50.0f, mr.left + 172.0f, mr.bottom - 18.0f),
+                    L"Cancel", ActionId::PinModalCancel, -1, 0);
+        draw_button(st, D2D1::RectF(mr.right - 172.0f, mr.bottom - 50.0f, mr.right - 20.0f, mr.bottom - 18.0f),
+                    L"Connect", ActionId::PinModalConnect, -1, 1);
+    }
+
+    // =========================================================================
+    // 5. BOTTOM TELEMETRY BAR (28px)
+    // =========================================================================
+    D2D1_RECT_F bbar = D2D1::RectF(0, H - kBottomBarH, W, H);
+    st->rt->FillRectangle(bbar, br_sidebar.Get());
+    st->rt->DrawLine(D2D1::Point2F(0, H - kBottomBarH), D2D1::Point2F(W, H - kBottomBarH), br_hair.Get(), 1.0f);
+    std::string bar_txt = "P2P Mesh: Ready \u00B7 LAN UDP \u00B7 ChaCha20-Poly1305 \u00B7 DXGI + MF HW  |  " + get_bottom_status(st);
+    std::wstring wbar = utf8_to_wide(bar_txt);
+    draw_text_w(st, wbar, st->fmt_mono.Get(),
+                D2D1::RectF(14.0f, H - kBottomBarH, W - 14.0f, H), br_sec.Get());
+
+    HRESULT hr = st->rt->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET) {
+        st->rt.Reset();
+        st->bmp_cache.clear();
+    }
+}
+
+void trigger_card_connect(AppState* st, const DeviceCardModel& card, const std::string& send_file = "") {
+    if (!card.token.empty()) {
+        start_client_connection(st, card.ip, card.port, "", card.token, card.host_id, card.hostname, send_file);
+        return;
+    }
+    novadesk::SavedDevice saved;
+    if ((!card.host_id.empty() && novadesk::find_saved_device(card.host_id, saved)) ||
+        novadesk::find_saved_device(card.ip, saved)) {
+        if (!saved.token.empty()) {
+            start_client_connection(st, card.ip, card.port, "", saved.token, card.host_id, card.hostname, send_file);
+            return;
+        }
+    }
+    st->pin_modal_open = true;
+    st->pin_modal_target = card;
+    st->pending_send_file = send_file;
+    set_edit_text_utf8(st->edit_modal_pin, "");
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+    SetFocus(st->edit_modal_pin);
+}
+
+void execute_hit(AppState* st, const HitTarget& hit) {
+    switch (hit.action) {
+        case ActionId::NavDevices: st->page = NavPage::Devices; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavHost: st->page = NavPage::Host; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavRelay: st->page = NavPage::Relay; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavTransfers: st->page = NavPage::Transfers; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavSettings: st->page = NavPage::Settings; st->center_scroll_y = 0.0f; break;
+
+        case ActionId::FilterAll: st->filter = DeviceFilter::All; st->center_scroll_y = 0.0f; break;
+        case ActionId::FilterOnline: st->filter = DeviceFilter::Online; st->center_scroll_y = 0.0f; break;
+        case ActionId::FilterLan: st->filter = DeviceFilter::Lan; st->center_scroll_y = 0.0f; break;
+        case ActionId::FilterRemote: st->filter = DeviceFilter::Remote; st->center_scroll_y = 0.0f; break;
+
+        case ActionId::ToggleQuickConnect:
+            st->quick_connect_open = !st->quick_connect_open;
+            break;
+        case ActionId::QuickConnectGo: {
+            std::string h = get_edit_text_utf8(st->edit_qc_host);
+            std::string p_str = get_edit_text_utf8(st->edit_qc_port);
+            std::string pin = get_edit_text_utf8(st->edit_qc_pin);
+            uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
+            if (h.empty()) {
+                set_bottom_status(st, "Enter host IP address to connect");
+                break;
+            }
+            std::string tok;
+            if (pin.empty()) {
+                novadesk::SavedDevice sd;
+                if (novadesk::find_saved_device(h, sd)) tok = sd.token;
+            }
+            start_client_connection(st, h, port, pin, tok, "", h);
+            break;
+        }
+        case ActionId::CardConnect:
+            if (hit.index >= 0 && static_cast<size_t>(hit.index) < st->visible_cards.size()) {
+                trigger_card_connect(st, st->visible_cards[static_cast<size_t>(hit.index)]);
+            }
+            break;
+        case ActionId::CardFiles:
+            if (hit.index >= 0 && static_cast<size_t>(hit.index) < st->visible_cards.size()) {
+                std::string fpath = browse_open_file(st->hwnd);
+                if (!fpath.empty()) {
+                    trigger_card_connect(st, st->visible_cards[static_cast<size_t>(hit.index)], fpath);
+                }
+            }
+            break;
+        case ActionId::CardWake:
+            if (hit.index >= 0 && static_cast<size_t>(hit.index) < st->visible_cards.size()) {
+                const auto& c = st->visible_cards[static_cast<size_t>(hit.index)];
+                bool ok = novadesk::send_wake_on_lan(c.mac_address);
+                set_bottom_status(st, ok ? ("Sent Wake-on-LAN magic packet to " + c.hostname)
+                                         : "Failed to send Wake-on-LAN packet");
+            }
+            break;
+        case ActionId::CardRemove:
+            if (hit.index >= 0 && static_cast<size_t>(hit.index) < st->visible_cards.size()) {
+                const auto& c = st->visible_cards[static_cast<size_t>(hit.index)];
+                novadesk::remove_saved_device(c.host_id.empty() ? c.ip : c.host_id);
+                set_bottom_status(st, "Removed saved device " + c.hostname);
+            }
+            break;
+        case ActionId::PinModalCancel:
+            st->pin_modal_open = false;
+            st->pending_send_file.clear();
+            break;
+        case ActionId::PinModalConnect: {
+            std::string pin = get_edit_text_utf8(st->edit_modal_pin);
+            if (!pin.empty()) {
+                auto target = st->pin_modal_target;
+                auto send_f = st->pending_send_file;
+                st->pin_modal_open = false;
+                st->pending_send_file.clear();
+                start_client_connection(st, target.ip, target.port, pin, "", target.host_id, target.hostname, send_f);
+            }
+            break;
+        }
+        case ActionId::HostToggleStart:
+            start_or_stop_host(st);
+            break;
+        case ActionId::HostCopyPin: {
+            std::string pin = (st->host_engine && st->host_engine->is_running())
+                ? st->host_engine->pin() : st->host_pin;
+            copy_text_to_clipboard(st->hwnd, pin);
+            set_bottom_status(st, "Host PIN copied to clipboard");
+            break;
+        }
+        case ActionId::HostRegenPin:
+            st->host_pin = novadesk::generate_random_pin();
+            novadesk::save_host_pin(st->host_pin);
+            if (st->host_engine && st->host_engine->is_running()) {
+                st->host_engine->set_pin(st->host_pin);
+            }
+            set_bottom_status(st, "Generated new host PIN");
+            break;
+        case ActionId::HostRevokeAll:
+            if (st->host_engine) st->host_engine->revoke_trusted_clients();
+            else novadesk::clear_trusted_clients();
+            set_bottom_status(st, "Revoked all paired clients");
+            break;
+        case ActionId::HostDownloadUsbip:
+            open_url_in_browser(L"https://github.com/vadimgrn/usbip-win2/releases/latest");
+            break;
+        case ActionId::HostDownloadVigem:
+            open_url_in_browser(L"https://github.com/nefarius/ViGEmBus/releases/latest");
+            break;
+        case ActionId::RelayCopyId:
+        case ActionId::DrawerCopyId:
+            copy_text_to_clipboard(st->hwnd, st->local_rid);
+            st->copy_feedback_ts = std::chrono::steady_clock::now();
+            set_bottom_status(st, "Remote ID copied to clipboard");
+            break;
+        case ActionId::RelayConnect: {
+            std::string h = get_edit_text_utf8(st->edit_relay_host);
+            std::string p_str = get_edit_text_utf8(st->edit_relay_port);
+            std::string pin = get_edit_text_utf8(st->edit_relay_pin);
+            uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
+            if (!h.empty()) {
+                start_client_connection(st, h, port, pin, "", "", h);
+            }
+            break;
+        }
+        case ActionId::RelayToggleUsbip:
+            if (st->host_engine && st->host_engine->is_running()) {
+                auto& tun = st->host_engine->usbip_tunnel();
+                if (st->relay_usbip_listening) {
+                    tun.stop_local_listener();
+                    st->relay_usbip_listening = false;
+                    st->relay_usbip_port = 0;
+                    set_bottom_status(st, "USB/IP tunnel listener stopped");
+                } else {
+                    if (tun.start_local_listener(novadesk::kDefaultUsbIpPort, novadesk::kDefaultUsbIpPort, "127.0.0.1")) {
+                        st->relay_usbip_listening = true;
+                        st->relay_usbip_port = tun.local_listen_port();
+                        set_bottom_status(st, "USB/IP tunnel listening on 127.0.0.1:" + std::to_string(st->relay_usbip_port));
+                    } else {
+                        set_bottom_status(st, "Failed to bind USB/IP tunnel port 3240");
+                    }
+                }
+            }
+            break;
+        case ActionId::DrawerDropClick:
+        case ActionId::TransfersSendFile: {
+            std::string fpath = browse_open_file(st->hwnd);
+            if (!fpath.empty()) send_file_to_active_peer(st, fpath);
+            break;
+        }
+        case ActionId::TransferOpen: {
+            std::string path;
+            {
+                std::lock_guard<std::mutex> lk(st->tx_mu);
+                if (hit.index >= 0 && static_cast<size_t>(hit.index) < st->transfers.size()) {
+                    path = st->transfers[static_cast<size_t>(hit.index)].full_path;
+                }
+            }
+            if (!path.empty()) {
+                std::wstring wp = utf8_to_wide(path);
+                std::wstring arg = L"/select,\"" + wp + L"\"";
+                ShellExecuteW(st->hwnd, L"open", L"explorer.exe", arg.c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            break;
+        }
+        case ActionId::TransfersOpenDir: {
+            std::wstring wdir = utf8_to_wide(novadesk::default_downloads_dir());
+            ShellExecuteW(st->hwnd, L"open", wdir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            break;
+        }
+        case ActionId::SetFps30: st->pref_fps = 30; break;
+        case ActionId::SetFps60: st->pref_fps = 60; break;
+        case ActionId::SetFps120: st->pref_fps = 120; break;
+        case ActionId::SetBitrate8: st->pref_bitrate_kbps = 8000; break;
+        case ActionId::SetBitrate15: st->pref_bitrate_kbps = 15000; break;
+        case ActionId::SetBitrate35: st->pref_bitrate_kbps = 35000; break;
+        case ActionId::SetBitrate60: st->pref_bitrate_kbps = 60000; break;
+        case ActionId::SetCodecH264: st->pref_codec = novadesk::VideoCodec::H264; break;
+        case ActionId::SetCodecHevc: st->pref_codec = novadesk::VideoCodec::HEVC; break;
+        case ActionId::ToggleAudio: st->pref_audio = !st->pref_audio; break;
+        case ActionId::ToggleEncrypt: st->pref_encrypt = !st->pref_encrypt; break;
+        case ActionId::ToggleAutostart:
+            if (set_autostart_enabled(!st->pref_autostart)) {
+                st->pref_autostart = !st->pref_autostart;
+                set_bottom_status(st, st->pref_autostart ? "Autostart with Windows enabled" : "Autostart disabled");
+            }
+            break;
+        case ActionId::None:
+            break;
+    }
+    InvalidateRect(st->hwnd, nullptr, FALSE);
+}
+
+void add_tray_icon(AppState* st) {
+    if (st->tray_added) return;
+    st->nid = {};
+    st->nid.cbSize = sizeof(NOTIFYICONDATAW);
+    st->nid.hWnd = st->hwnd;
+    st->nid.uID = 1;
+    st->nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    st->nid.uCallbackMessage = kMsgTrayIcon;
+    st->nid.hIcon = LoadIconW(st->hinst, MAKEINTRESOURCEW(IDI_APPICON));
+    std::wcsncpy(st->nid.szTip, L"RaguDesk 1.3", std::size(st->nid.szTip) - 1);
+    st->tray_added = (Shell_NotifyIconW(NIM_ADD, &st->nid) != FALSE);
+}
+
+void remove_tray_icon(AppState* st) {
+    if (!st->tray_added) return;
+    Shell_NotifyIconW(NIM_DELETE, &st->nid);
+    st->tray_added = false;
+}
+
+void show_tray_menu(AppState* st) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, kTrayCmdShow, L"Show RaguDesk");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
+    POINT pt{};
+    GetCursorPos(&pt);
+    SetForegroundWindow(st->hwnd);
+    UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, st->hwnd, nullptr);
+    DestroyMenu(menu);
+    if (cmd == kTrayCmdShow) {
+        ShowWindow(st->hwnd, SW_RESTORE);
+        SetForegroundWindow(st->hwnd);
+    } else if (cmd == kTrayCmdExit) {
+        st->exiting = true;
+        DestroyWindow(st->hwnd);
+    }
+}
+
+LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        st = static_cast<AppState*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if (!st) return DefWindowProcW(hwnd, msg, wp, lp);
+
+    switch (msg) {
+        case WM_CREATE: {
+            st->hwnd = hwnd;
+            st->dpi = static_cast<float>(GetDpiForWindow(hwnd));
+            if (st->dpi <= 0.0f) st->dpi = 96.0f;
+            st->scale = st->dpi / 96.0f;
+
+            BOOL dark = TRUE;
+            DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
+            DragAcceptFiles(hwnd, TRUE);
+
+            st->edit_bg_brush = CreateSolidBrush(RGB(0x0E, 0x13, 0x1C));
+            int font_h = -MulDiv(10, static_cast<int>(st->dpi), 72);
+            st->edit_font = CreateFontW(font_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            create_edit_controls(st);
+            add_tray_icon(st);
+            SetTimer(hwnd, kRefreshTimerId, 1000, nullptr);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mmi = reinterpret_cast<MINMAXINFO*>(lp);
+            mmi->ptMinTrackSize.x = static_cast<LONG>(std::lround(980.0f * st->scale));
+            mmi->ptMinTrackSize.y = static_cast<LONG>(std::lround(620.0f * st->scale));
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            st->dpi = static_cast<float>(HIWORD(wp));
+            if (st->dpi <= 0.0f) st->dpi = 96.0f;
+            st->scale = st->dpi / 96.0f;
+            if (st->rt) st->rt->SetDpi(st->dpi, st->dpi);
+            auto* suggested = reinterpret_cast<RECT*>(lp);
+            SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
+                         suggested->right - suggested->left,
+                         suggested->bottom - suggested->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+            return 0;
+        }
+        case WM_SIZE: {
+            UINT w = LOWORD(lp);
+            UINT h = HIWORD(lp);
+            if (w > 0 && h > 0 && wp != SIZE_MINIMIZED) {
+                st->win_dip_w = static_cast<float>(w) / st->scale;
+                st->win_dip_h = static_cast<float>(h) / st->scale;
+                if (st->rt) {
+                    st->rt->Resize(D2D1::SizeU(w, h));
+                }
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            SetTextColor(hdc, RGB(0xF8, 0xFA, 0xFC));
+            SetBkColor(hdc, RGB(0x0E, 0x13, 0x1C));
+            return reinterpret_cast<LRESULT>(st->edit_bg_brush);
+        }
+        case WM_COMMAND: {
+            int cid = LOWORD(wp);
+            int code = HIWORD(wp);
+            if (cid == kEditSearchId && code == EN_CHANGE) {
+                st->search_query = get_edit_text_utf8(st->edit_search);
+                st->center_scroll_y = 0.0f;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            float dx = static_cast<float>(GET_X_LPARAM(lp)) / st->scale;
+            float dy = static_cast<float>(GET_Y_LPARAM(lp)) / st->scale;
+            int found = -1;
+            for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                const auto& r = st->hits[static_cast<size_t>(i)].rect;
+                if (dx >= r.left && dx <= r.right && dy >= r.top && dy <= r.bottom) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found != st->hovered_hit) {
+                st->hovered_hit = found;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_SETCURSOR: {
+            if (LOWORD(lp) == HTCLIENT && st->hovered_hit >= 0) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        case WM_LBUTTONDOWN: {
+            float dx = static_cast<float>(GET_X_LPARAM(lp)) / st->scale;
+            float dy = static_cast<float>(GET_Y_LPARAM(lp)) / st->scale;
+            for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
+                const auto& hit = st->hits[static_cast<size_t>(i)];
+                if (dx >= hit.rect.left && dx <= hit.rect.right &&
+                    dy >= hit.rect.top && dy <= hit.rect.bottom) {
+                    execute_hit(st, hit);
+                    return 0;
+                }
+            }
+            return 0;
+        }
+        case WM_MOUSEWHEEL: {
+            float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
+            float body_h = std::max(200.0f, st->win_dip_h - kBottomBarH);
+            float max_scroll = std::max(0.0f, st->center_content_h - body_h);
+            st->center_scroll_y = std::clamp(st->center_scroll_y - delta * 42.0f, 0.0f, max_scroll);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_DROPFILES: {
+            HDROP drop = reinterpret_cast<HDROP>(wp);
+            UINT count = DragQueryFileW(drop, 0xFFFFFFFFu, nullptr, 0);
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                if (len > 0) {
+                    std::wstring p(static_cast<size_t>(len) + 1, L'\0');
+                    DragQueryFileW(drop, i, p.data(), len + 1);
+                    p.resize(len);
+                    send_file_to_active_peer(st, wide_to_utf8(p));
+                }
+            }
+            DragFinish(drop);
+            return 0;
+        }
+        case kMsgTrayIcon: {
+            if (lp == WM_LBUTTONDBLCLK) {
+                ShowWindow(hwnd, SW_RESTORE);
+                SetForegroundWindow(hwnd);
+            } else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) {
+                show_tray_menu(st);
+            }
+            return 0;
+        }
+        case kMsgUiWakeup:
+        case WM_TIMER: {
+            if (msg == WM_TIMER && wp == kRefreshTimerId) {
+                st->drv_status = novadesk::WinGamepadHost::query_driver_status();
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            BeginPaint(hwnd, &ps);
+            render_ui(st);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_CLOSE: {
+            if (!st->exiting && st->host_engine && st->host_engine->is_running()) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            DestroyWindow(hwnd);
+            return 0;
+        }
+        case WM_DESTROY: {
+            KillTimer(hwnd, kRefreshTimerId);
+            remove_tray_icon(st);
+            st->scanner.stop();
+            if (st->active_client) {
+                st->active_client->stop();
+                st->active_client.reset();
+            }
+            if (st->host_engine) {
+                st->host_engine->stop();
+                st->host_engine.reset();
+            }
+            {
+                std::vector<std::thread> threads;
+                {
+                    std::lock_guard<std::mutex> lk(st->send_threads_mu);
+                    threads.swap(st->send_threads);
+                }
+                for (auto& t : threads) {
+                    if (t.joinable()) t.join();
+                }
+            }
+            st->bmp_cache.clear();
+            st->rt.Reset();
+            st->wic.Reset();
+            st->dwrite.Reset();
+            st->d2d_factory.Reset();
+            if (st->edit_bg_brush) {
+                DeleteObject(st->edit_bg_brush);
+                st->edit_bg_brush = nullptr;
+            }
+            if (st->edit_font) {
+                DeleteObject(st->edit_font);
+                st->edit_font = nullptr;
+            }
+            PostQuitMessage(0);
+            return 0;
+        }
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLine, int nCmdShow) {
+    (void)hPrevInstance;
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool com_init = SUCCEEDED(com_hr);
+
+    bool start_minimized = (lpCmdLine && std::wcsstr(lpCmdLine, L"--minimized") != nullptr);
+
+    AppState state;
+    state.hinst = hInstance;
+    state.host_pin = novadesk::load_or_create_host_pin();
+    state.local_rid = novadesk::local_remote_id();
+    state.pref_autostart = query_autostart_enabled();
+    state.drv_status = novadesk::WinGamepadHost::query_driver_status();
+
+    state.scanner.start([&state](const std::vector<novadesk::DiscoveredHost>& hosts) {
+        {
+            std::lock_guard<std::mutex> lk(state.hosts_mu);
+            state.discovered_hosts = hosts;
+        }
+        post_ui_wakeup(&state);
+    });
+
+    const wchar_t* kWndClass = L"RaguDeskMainWindowClass";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = main_wnd_proc;
+    wc.hInstance = hInstance;
+    wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hIconSm = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hbrBackground = CreateSolidBrush(RGB(0x0D, 0x11, 0x1A));
+    wc.lpszClassName = kWndClass;
+    RegisterClassExW(&wc);
+
+    UINT sys_dpi = GetDpiForSystem();
+    if (sys_dpi == 0) sys_dpi = 96;
+    int init_w = MulDiv(1240, static_cast<int>(sys_dpi), 96);
+    int init_h = MulDiv(720, static_cast<int>(sys_dpi), 96);
+    RECT wr{0, 0, init_w, init_h};
+    AdjustWindowRectExForDpi(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0, sys_dpi);
+
+    HWND hwnd = CreateWindowExW(
+        0, kWndClass, L"RaguDesk 1.3",
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT, CW_USEDEFAULT,
+        wr.right - wr.left, wr.bottom - wr.top,
+        nullptr, nullptr, hInstance, &state);
+    if (!hwnd) {
+        state.scanner.stop();
+        if (com_init) CoUninitialize();
+        return 1;
+    }
+
+    if (start_minimized) {
+        ShowWindow(hwnd, SW_HIDE);
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (state.pin_modal_open && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
+            execute_hit(&state, {D2D1_RECT_F{}, ActionId::PinModalConnect, -1});
+            continue;
+        }
+        if (state.pin_modal_open && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            execute_hit(&state, {D2D1_RECT_F{}, ActionId::PinModalCancel, -1});
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    if (wc.hbrBackground) DeleteObject(wc.hbrBackground);
+    if (com_init) CoUninitialize();
+    return static_cast<int>(msg.wParam);
+}

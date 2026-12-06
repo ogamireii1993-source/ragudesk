@@ -9,7 +9,7 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="RaguDesk.app"
 APP_DIR="$BUILD_DIR/$APP_NAME"
 LOCAL_APP="$HOME/Applications/$APP_NAME"
-VERSION="${VERSION:-1.2.1}"
+VERSION="${VERSION:-1.3.0}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 INSTALL_LOCAL=0
 UNIVERSAL=0
@@ -59,7 +59,7 @@ if [[ "$UNIVERSAL" == "1" ]]; then
 fi
 
 NCPU="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-COMMON_FLAGS=(-std=c++20 "${ARCH_FLAGS[@]}" "-mmacosx-version-min=$DEPLOYMENT_TARGET" -O3 -Wall -Wextra "-I$ROOT_DIR")
+COMMON_FLAGS=(-std=c++20 ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} "-mmacosx-version-min=$DEPLOYMENT_TARGET" -O3 -Wall -Wextra "-I$ROOT_DIR")
 
 CORE_SRCS=(
     "$ROOT_DIR/core/crypto.cpp"
@@ -69,6 +69,7 @@ CORE_SRCS=(
     "$ROOT_DIR/core/video_transport.cpp"
     "$ROOT_DIR/core/session.cpp"
     "$ROOT_DIR/core/trust_store.cpp"
+    "$ROOT_DIR/core/usbip_tunnel.cpp"
     "$ROOT_DIR/core/host_engine.cpp"
 )
 
@@ -76,6 +77,7 @@ MM_SRCS=(
     "$ROOT_DIR/platform/macos/mac_videotoolbox.mm"
     "$ROOT_DIR/platform/macos/mac_metal_view.mm"
     "$ROOT_DIR/platform/macos/mac_audio.mm"
+    "$ROOT_DIR/platform/macos/mac_gamepad_client.mm"
     "$ROOT_DIR/platform/macos/mac_host.mm"
     "$ROOT_DIR/platform/macos/mac_file_manager.mm"
     "$ROOT_DIR/platform/macos/mac_client_window.mm"
@@ -111,12 +113,12 @@ for src in "${MM_SRCS[@]}"; do
     wait_slot
 done
 
-for pid in "${PIDS[@]}"; do
+for pid in ${PIDS[@]+"${PIDS[@]}"}; do
     wait "$pid"
 done
 
 echo "[3/4] Linking & bundling $APP_NAME (macOS >= $DEPLOYMENT_TARGET, $ARCH_LABEL)..."
-clang++ -std=c++20 "${ARCH_FLAGS[@]}" "-mmacosx-version-min=$DEPLOYMENT_TARGET" -O3 -fobjc-arc "${OBJ_FILES[@]}" \
+clang++ -std=c++20 ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} "-mmacosx-version-min=$DEPLOYMENT_TARGET" -O3 -fobjc-arc "${OBJ_FILES[@]}" \
     -framework Cocoa \
     -framework Metal \
     -framework QuartzCore \
@@ -126,6 +128,10 @@ clang++ -std=c++20 "${ARCH_FLAGS[@]}" "-mmacosx-version-min=$DEPLOYMENT_TARGET" 
     -framework CoreGraphics \
     -framework ApplicationServices \
     -framework AudioToolbox \
+    -framework CoreAudio \
+    -framework IOKit \
+    -framework GameController \
+    -framework CoreHaptics \
     -weak_framework ScreenCaptureKit \
     -o "$STAGE_MACOS/RaguDesk"
 
@@ -133,6 +139,13 @@ cp "$ROOT_DIR/platform/macos/Info.plist" "$STAGE_APP/Contents/Info.plist"
 printf 'APPL????' > "$STAGE_APP/Contents/PkgInfo"
 
 ICON_PNG="$ROOT_DIR/assets/ragudesk-icon.png"
+if [[ -f "$ICON_PNG" ]]; then
+    cp "$ICON_PNG" "$STAGE_RES/ragudesk-icon.png"
+fi
+if [[ -d "$ROOT_DIR/assets/devices" ]]; then
+    mkdir -p "$STAGE_RES/devices"
+    cp "$ROOT_DIR"/assets/devices/*.png "$STAGE_RES/devices/" 2>/dev/null || true
+fi
 if [[ -f "$ICON_PNG" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
     ICONSET_DIR="$STAGE_DIR/AppIcon.iconset"
     mkdir -p "$ICONSET_DIR"

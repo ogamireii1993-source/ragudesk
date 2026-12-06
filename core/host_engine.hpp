@@ -7,6 +7,7 @@
 #include "protocol.hpp"
 #include "session.hpp"
 #include "trust_store.hpp"
+#include "usbip_tunnel.hpp"
 #include "video_transport.hpp"
 
 #include <atomic>
@@ -70,6 +71,8 @@ public:
     void set_resolution_override(uint16_t width, uint16_t height);
     void disconnect_client();
     bool send_file_to_client(const std::string& local_path);
+    void set_gamepad_host(std::unique_ptr<IGamepadHost> gamepad);
+    UsbIpTunnelBridge& usbip_tunnel() { return usbip_tunnel_; }
 
     std::function<void(const std::string&)> on_log;
     std::function<void(const std::string&)> on_file_received;
@@ -144,6 +147,13 @@ private:
 
     mutable std::mutex stats_mu_;
     HostStats stats_{};
+
+    std::mutex haptic_enc_mu_;
+    ImaAdpcm4chEncoder haptic_adpcm_[kMaxGamepads];
+    std::atomic<uint32_t> gamepad_hid_out_seq_{1};
+    std::atomic<uint32_t> haptic_audio_seq_{1};
+    UsbIpTunnelBridge usbip_tunnel_;
+    std::unique_ptr<IGamepadHost> gamepad_;
 };
 
 } // namespace novadesk

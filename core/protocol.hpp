@@ -51,6 +51,9 @@ enum class TcpMsgType : uint8_t {
     INPUT_KEY = 0x20,
     INPUT_MOUSE_BUTTON = 0x21,
     INPUT_MOUSE_WHEEL = 0x22,
+    GAMEPAD_CONNECT = 0x24,
+    GAMEPAD_DISCONNECT = 0x25,
+    GAMEPAD_FEEDBACK = 0x26,
 
     // Cursor & Clipboard (encrypted)
     CURSOR_SHAPE = 0x30,
@@ -69,6 +72,11 @@ enum class TcpMsgType : uint8_t {
     FS_DELETE_REQ = 0x47,
     FS_OP_RESP = 0x48,
     FS_DOWNLOAD_REQ = 0x49,
+
+    // Encrypted USB/IP Tunnel (encrypted)
+    USBIP_TUNNEL_OPEN = 0x50,
+    USBIP_TUNNEL_DATA = 0x51,
+    USBIP_TUNNEL_CLOSE = 0x52,
 };
 
 enum class UdpMsgType : uint8_t {
@@ -78,6 +86,9 @@ enum class UdpMsgType : uint8_t {
     UDP_PLI = 0x04,
     UDP_AUDIO = 0x05,
     UDP_MOUSE_MOVE = 0x06,
+    UDP_GAMEPAD_STATE = 0x07,
+    UDP_GAMEPAD_HID_OUT = 0x08,
+    UDP_HAPTIC_AUDIO = 0x09,
 };
 
 // TCP frame header (8 bytes):
@@ -240,6 +251,10 @@ public:
         buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
     }
 
+    void write_i16(int16_t v) {
+        write_u16(static_cast<uint16_t>(v));
+    }
+
     void write_u32(uint32_t v) {
         buf_.push_back(static_cast<uint8_t>(v & 0xFF));
         buf_.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
@@ -316,6 +331,10 @@ public:
                      (static_cast<uint16_t>(data_[pos_ + 1]) << 8);
         pos_ += 2;
         return v;
+    }
+
+    int16_t read_i16() {
+        return static_cast<int16_t>(read_u16());
     }
 
     uint32_t read_u32() {

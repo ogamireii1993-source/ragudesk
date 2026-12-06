@@ -2,8 +2,20 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
+#endif
 
 namespace novadesk {
 
@@ -494,6 +506,20 @@ void compute_poly1305_tag(const Bytes32& key, const Bytes12& nonce,
 
 bool csprng_bytes(uint8_t* out, size_t len) {
     if (!out || len == 0) return true;
+#ifdef _WIN32
+    size_t got = 0;
+    while (got < len) {
+        size_t rem = len - got;
+        ULONG chunk = rem > static_cast<size_t>(std::numeric_limits<ULONG>::max())
+                          ? std::numeric_limits<ULONG>::max()
+                          : static_cast<ULONG>(rem);
+        if (BCryptGenRandom(nullptr, out + got, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+            return false;
+        }
+        got += chunk;
+    }
+    return true;
+#else
     int fd = ::open("/dev/urandom", O_RDONLY);
     if (fd < 0) return false;
     size_t got = 0;
@@ -507,6 +533,7 @@ bool csprng_bytes(uint8_t* out, size_t len) {
     }
     ::close(fd);
     return true;
+#endif
 }
 
 Sha256Hasher::Sha256Hasher()

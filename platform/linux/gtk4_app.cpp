@@ -5,67 +5,82 @@
 #include "../../core/trust_store.hpp"
 #include "ffmpeg_encoder.hpp"
 #include "linux_backend.hpp"
+#include "linux_gamepad_host.hpp"
 #include "pulse_audio.hpp"
 
 #include <gtk/gtk.h>
 #include <glib-unix.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <clocale>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
 static const char* kObsidianCoralCss = R"CSS(
 window {
-    background: linear-gradient(180deg, #0E131D 0%, #0A0E15 100%);
+    background: linear-gradient(180deg, #0D111A 0%, #090C12 100%);
     color: #F1F5F9;
     font-family: "Inter", "Noto Sans", sans-serif;
     font-size: 13px;
 }
 .sidebar {
-    background-color: #111722;
+    background-color: #10151F;
     border-right: 1px solid rgba(255, 255, 255, 0.08);
     padding: 18px 14px 14px 14px;
 }
 .drawer {
-    background-color: #111722;
+    background-color: #10151F;
     border-left: 1px solid rgba(255, 255, 255, 0.08);
     padding: 18px 14px 14px 14px;
 }
 .brand-badge {
-    background: linear-gradient(135deg, #E9534F 0%, #F47A60 100%);
+    background-image: linear-gradient(135deg, #F0524D 0%, #F57A5E 100%);
     color: #FFFFFF;
-    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
-    font-size: 12px;
+    font-family: "Inter", "JetBrains Mono", sans-serif;
+    font-size: 15px;
     font-weight: 800;
-    border-radius: 8px;
-    min-width: 30px;
-    min-height: 30px;
+    letter-spacing: -0.4px;
+    border-radius: 10px;
+    min-width: 38px;
+    min-height: 38px;
+    box-shadow: 0 4px 16px rgba(239, 68, 68, 0.38);
 }
 .brand-name {
     font-size: 16px;
     font-weight: 700;
     color: #F8FAFC;
-    letter-spacing: -0.2px;
+    letter-spacing: -0.25px;
 }
 .brand-ver {
-    background-color: #1E2634;
-    color: #94A3B8;
+    background-color: #1E2533;
+    color: #CBD5E1;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 6px;
     padding: 1px 6px;
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-size: 10px;
-    font-weight: 600;
+    font-weight: 700;
 }
 .brand-sub {
     color: #7D8B9D;
@@ -84,14 +99,17 @@ window {
     letter-spacing: -0.3px;
 }
 .drawer-title {
-    font-size: 15px;
+    font-size: 14.5px;
     font-weight: 700;
     color: #F8FAFC;
+}
+.drawer-hdr-icon {
+    color: #94A3B8;
 }
 .card-title {
     font-size: 14px;
     font-weight: 700;
-    color: #F1F5F9;
+    color: #F8FAFC;
 }
 .section-k {
     font-size: 10px;
@@ -112,23 +130,23 @@ window {
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
     font-feature-settings: "tnum" 1;
     font-size: 11px;
-    color: #8A96A8;
+    color: #94A3B8;
 }
 .card-surface {
-    background-color: #161E2B;
+    background-color: #151C28;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 13px;
     padding: 13px 15px;
 }
 .pin-hero-card {
-    background-color: #161C29;
-    border: 1px solid rgba(244, 162, 132, 0.50);
+    background-color: #151B27;
+    border: 1px solid rgba(244, 162, 132, 0.48);
     border-radius: 14px;
     padding: 14px 17px;
     box-shadow: 0 0 22px rgba(233, 83, 79, 0.14);
 }
 .pin-keycap {
-    background-color: #202838;
+    background-color: #1F2736;
     border: 1px solid rgba(255, 255, 255, 0.10);
     border-radius: 8px;
     min-width: 36px;
@@ -148,7 +166,7 @@ window {
 }
 .pill-live {
     background-color: #133429;
-    border: 1px solid rgba(52, 211, 153, 0.42);
+    border: 1px solid rgba(52, 211, 153, 0.44);
     color: #34D399;
     border-radius: 999px;
     padding: 3px 11px;
@@ -171,39 +189,59 @@ button.nav-btn {
     font-size: 13px;
     font-weight: 600;
     border-radius: 10px;
-    padding: 9px 12px;
-    border: none;
+    padding: 9px 11px;
+    border: 1px solid transparent;
     box-shadow: none;
 }
 button.nav-btn:hover {
-    background-color: #1A2231;
+    background-color: #18202E;
     color: #F8FAFC;
 }
 button.nav-btn.nav-active {
-    background-image: linear-gradient(90deg, #E9534F 0%, #F47A60 100%);
+    background-image: linear-gradient(180deg, rgba(239, 68, 68, 0.18) 0%, rgba(233, 83, 79, 0.09) 100%);
+    background-color: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(244, 122, 96, 0.44);
     color: #FFFFFF;
-    box-shadow: 0 4px 14px rgba(233, 83, 79, 0.25);
+    box-shadow: 0 4px 16px rgba(233, 83, 79, 0.16), inset 0 -1px 0 rgba(244, 122, 96, 0.36);
+}
+button.nav-btn.nav-active image {
+    color: #F47A60;
 }
 button.primary-btn {
-    background-image: linear-gradient(90deg, #E9534F 0%, #F47A60 100%);
+    background-image: linear-gradient(90deg, #EE524D 0%, #F57B5E 100%);
     color: #FFFFFF;
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 700;
     border-radius: 8px;
-    padding: 6px 14px;
+    padding: 5px 14px;
+    min-height: 30px;
     border: none;
-    box-shadow: none;
+    box-shadow: 0 2px 10px rgba(238, 82, 77, 0.22);
 }
 button.primary-btn:hover {
     opacity: 0.92;
 }
+button.top-qc-btn {
+    background-image: linear-gradient(90deg, #EE524D 0%, #F57B5E 100%);
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 700;
+    border-radius: 8px;
+    padding: 0 14px;
+    min-height: 32px;
+    border: none;
+    box-shadow: 0 2px 12px rgba(238, 82, 77, 0.28);
+}
+button.top-qc-btn:hover {
+    opacity: 0.92;
+}
 button.action-btn {
-    background-color: #202838;
+    background-color: #1F2736;
     background-image: none;
     color: #E2E8F0;
     font-size: 12px;
     font-weight: 600;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.11);
     border-radius: 8px;
     padding: 5px 12px;
     box-shadow: none;
@@ -213,7 +251,58 @@ button.action-btn:hover {
     border-color: rgba(255, 255, 255, 0.18);
 }
 button.action-btn:disabled {
-    opacity: 0.45;
+    background-color: #1A212E;
+    color: #94A3B8;
+    border-color: rgba(255, 255, 255, 0.12);
+    opacity: 0.68;
+}
+button.card-connect-btn {
+    background-image: linear-gradient(90deg, #EE524D 0%, #F57B5E 100%);
+    color: #FFFFFF;
+    font-size: 11.5px;
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 3px 13px;
+    min-height: 26px;
+    border: none;
+    box-shadow: 0 2px 8px rgba(238, 82, 77, 0.22);
+}
+button.card-connect-btn:hover {
+    opacity: 0.92;
+}
+button.card-files-btn {
+    background-color: rgba(233, 83, 79, 0.14);
+    background-image: none;
+    color: #F4A99B;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid rgba(244, 122, 96, 0.34);
+    border-radius: 7px;
+    padding: 3px 12px;
+    min-height: 26px;
+    box-shadow: none;
+}
+button.card-files-btn:hover {
+    background-color: rgba(233, 83, 79, 0.24);
+    border-color: rgba(244, 122, 96, 0.52);
+    color: #FFFFFF;
+}
+button.card-wake-btn {
+    background-color: #202735;
+    background-image: none;
+    color: #A8B4C4;
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 7px;
+    padding: 3px 13px;
+    min-height: 26px;
+    box-shadow: none;
+}
+button.card-wake-btn:hover {
+    background-color: #2A3446;
+    border-color: rgba(255, 255, 255, 0.18);
+    color: #F8FAFC;
 }
 button.icon-btn {
     background-color: transparent;
@@ -231,7 +320,7 @@ button.icon-btn:hover {
     color: #F8FAFC;
 }
 button.quit-btn {
-    background-color: rgba(233, 83, 79, 0.12);
+    background-color: rgba(233, 83, 79, 0.11);
     background-image: none;
     color: #FCA5A5;
     font-size: 12px;
@@ -258,7 +347,7 @@ button.quit-btn:hover {
     font-weight: 600;
 }
 dropdown > button {
-    background-color: #202838;
+    background-color: #1F2736;
     background-image: none;
     color: #F1F5F9;
     border: 1px solid rgba(255, 255, 255, 0.10);
@@ -299,7 +388,7 @@ switch {
     background-color: #202838;
     border: 1px solid rgba(255, 255, 255, 0.12);
     border-radius: 999px;
-    min-width: 42px;
+    min-width: 40px;
     min-height: 22px;
 }
 switch:checked {
@@ -336,10 +425,10 @@ scale slider {
     margin: -5px 0;
 }
 .transfer-row {
-    background-color: #161E2B;
+    background-color: #151C28;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 10px;
-    padding: 9px 10px;
+    padding: 9px 11px;
 }
 .t-name {
     font-size: 12px;
@@ -348,55 +437,87 @@ scale slider {
 }
 .t-speed {
     font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
-    font-size: 11px;
+    font-feature-settings: "tnum" 1;
+    font-size: 10.5px;
+    color: #8A96A8;
+}
+.t-dir-in {
     color: #94A3B8;
 }
-.t-arrow-in {
-    color: #F47A60;
-    font-weight: 800;
-    font-size: 13px;
-}
-.t-arrow-out {
+.t-dir-out {
     color: #34D399;
-    font-weight: 800;
-    font-size: 13px;
+}
+.t-check-badge {
+    background-color: #22C57E;
+    color: #062114;
+    border-radius: 999px;
+    min-width: 15px;
+    min-height: 15px;
+    padding: 1px;
 }
 .t-ok {
-    color: #34D399;
+    color: #CBD5E1;
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 500;
 }
 .t-fail {
     color: #F87171;
     font-size: 11px;
     font-weight: 600;
 }
+button.t-mini-btn {
+    background-color: #1F2736;
+    background-image: none;
+    color: #CBD5E1;
+    font-size: 10.5px;
+    font-weight: 600;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 6px;
+    padding: 1px 8px;
+    min-height: 22px;
+    box-shadow: none;
+}
+button.t-mini-btn:hover {
+    background-color: #2A3447;
+    color: #FFFFFF;
+}
 progressbar trough {
     background-color: #1F2937;
     border-radius: 999px;
-    min-height: 5px;
+    min-height: 4px;
 }
 progressbar progress {
-    background-color: #22C594;
+    background-color: #22C57E;
     border-radius: 999px;
-    min-height: 5px;
+    min-height: 4px;
 }
 button.drop-zone {
-    background-color: #141B27;
+    background-color: rgba(233, 83, 79, 0.045);
     background-image: none;
-    color: #8A96A8;
-    border: 1px dashed rgba(255, 255, 255, 0.18);
-    border-radius: 10px;
-    padding: 14px 10px;
-    font-size: 12px;
-    font-weight: 500;
+    color: #CBD5E1;
+    border: 1.5px dashed rgba(244, 122, 96, 0.54);
+    border-radius: 11px;
+    min-height: 92px;
+    padding: 14px 12px;
     box-shadow: none;
 }
 button.drop-zone:hover,
 button.drop-zone.drop-hover {
-    background-color: rgba(244, 122, 96, 0.10);
+    background-color: rgba(244, 122, 96, 0.12);
     border-color: #F47A60;
-    color: #F8FAFC;
+    color: #FFFFFF;
+}
+.drop-icon {
+    color: #94A3B8;
+}
+.drop-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: #CBD5E1;
+}
+.drop-sub {
+    font-size: 10px;
+    color: #64748B;
 }
 list {
     background-color: #161E2B;
@@ -418,7 +539,260 @@ list > row:selected {
 separator {
     background-color: rgba(255, 255, 255, 0.08);
 }
+flowboxchild {
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: none;
+    outline: none;
+}
+.device-card {
+    background-color: #151C28;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 13px;
+    padding: 10px 10px 11px 10px;
+}
+.device-card:hover {
+    border-color: rgba(244, 122, 96, 0.42);
+}
+.device-preview-wrap {
+    background-color: #0B0F17;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 10px;
+}
+.badge-os {
+    background-color: rgba(11, 15, 23, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #F8FAFC;
+    border-radius: 7px;
+    padding: 3px 9px 3px 6px;
+    font-size: 11px;
+    font-weight: 700;
+}
+.badge-lan {
+    background-color: #24B874;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #051F13;
+    border-radius: 7px;
+    padding: 3px 9px;
+    font-size: 10.5px;
+    font-weight: 800;
+}
+.badge-remote {
+    background-color: #28C2EB;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #051E2A;
+    border-radius: 7px;
+    padding: 3px 9px 3px 7px;
+    font-size: 10.5px;
+    font-weight: 800;
+}
+.badge-offline {
+    background-color: rgba(45, 52, 66, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: #CBD5E1;
+    border-radius: 7px;
+    padding: 3px 9px;
+    font-size: 10.5px;
+    font-weight: 700;
+}
+.filter-group {
+    background-color: #131823;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9px;
+    padding: 2px;
+}
+button.filter-pill {
+    background-color: transparent;
+    background-image: none;
+    color: #94A3B8;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    padding: 2px 10px;
+    min-height: 26px;
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: none;
+}
+button.filter-pill:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+    color: #F8FAFC;
+}
+button.filter-pill.active {
+    background-color: #263042;
+    border-color: rgba(255, 255, 255, 0.10);
+    color: #FFFFFF;
+}
+entry.search-entry {
+    background-color: #121722;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 8px;
+    min-height: 32px;
+    padding: 0 9px;
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 12px;
+}
+entry.search-entry > image.left {
+    color: #64748B;
+    margin-right: 4px;
+}
+.card-meta-stack {
+    font-family: "Inter", "Noto Sans", sans-serif;
+    font-size: 11.5px;
+    color: #8A96A8;
+}
+.card-id-lbl {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11px;
+    color: #64748B;
+}
+.rtt-emerald {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #34D399;
+}
+.rtt-cyan {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #38BDF8;
+}
+.nav-count-badge {
+    background-color: #202838;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #E2E8F0;
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+}
+.local-node-card {
+    background-color: #151C28;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 11px;
+    padding: 9px 11px;
+}
+.remote-id-card {
+    background-color: #151C28;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 11px;
+    padding: 10px 12px;
+}
+.remote-id-val {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 13.5px;
+    font-weight: 800;
+    color: #F8FAFC;
+    letter-spacing: 0.4px;
+}
+.bottom-bar {
+    background-color: #0B0E16;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    padding: 5px 14px;
+}
+.bottom-bar-lbl {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11px;
+    color: #8A96A8;
+}
+.bottom-bar-lbl.bottom-bar-ok {
+    color: #34D399;
+}
+.status-dot-live {
+    background-color: #34D399;
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.70);
+}
+.status-dot-idle {
+    background-color: #64748B;
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+}
+.uhid-banner {
+    background-color: rgba(245, 158, 11, 0.08);
+    background-image: linear-gradient(90deg, rgba(245, 158, 11, 0.09) 0%, rgba(238, 82, 77, 0.07) 100%);
+    border: 1px solid rgba(244, 148, 92, 0.42);
+    border-radius: 11px;
+    padding: 8px 13px;
+}
+.uhid-banner-ico {
+    color: #F59E0B;
+}
+.uhid-banner-lbl {
+    color: #E2E8F0;
+    font-size: 12px;
+    font-weight: 500;
+}
+.status-ready {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #34D399;
+}
+.status-needed {
+    font-family: "JetBrains Mono", "DejaVu Sans Mono", monospace;
+    font-feature-settings: "tnum" 1;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #F59E0B;
+}
+button.compact-coral-btn {
+    background-image: linear-gradient(90deg, #EE524D 0%, #F57B5E 100%);
+    color: #FFFFFF;
+    font-size: 11.5px;
+    font-weight: 700;
+    border-radius: 7px;
+    padding: 3px 13px;
+    min-height: 26px;
+    border: none;
+    box-shadow: 0 2px 8px rgba(238, 82, 77, 0.24);
+}
+button.compact-coral-btn:hover {
+    opacity: 0.92;
+}
+button.compact-coral-btn:disabled {
+    opacity: 0.58;
+}
 )CSS";
+
+struct DeviceSparkState {
+    std::string card_key;
+    std::vector<double> samples;
+    bool is_remote = false;
+    GtkWidget* da = nullptr;
+    GtkWidget* rtt_label = nullptr;
+};
+
+struct DeviceCardModel {
+    std::string key;
+    std::string host_id;
+    std::string display_id;
+    std::string hostname;
+    std::string os_name;
+    std::string ip;
+    uint16_t port = novadesk::kControlPort;
+    std::string encoder;
+    uint16_t width = 0;
+    uint16_t height = 0;
+    std::string mac_address;
+    std::string route_mode = "lan";
+    bool online = false;
+    bool paired = false;
+    double rtt_ms = 0.0;
+    std::vector<double> rtt_history;
+    std::string thumb_path;
+};
 
 struct TransferRecord {
     uint32_t transfer_id = 0;
@@ -434,8 +808,21 @@ struct TransferRecord {
     uint64_t last_bytes = 0;
 };
 
+struct PreviewImageState {
+    cairo_surface_t* surface = nullptr;
+    double alpha = 1.0;
+    bool online = true;
+    ~PreviewImageState() {
+        if (surface) cairo_surface_destroy(surface);
+    }
+};
+
 struct AppState {
+    std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
     std::unique_ptr<novadesk::HostEngine> host;
+    novadesk::LinuxGamepadHost* gamepad_host = nullptr; // non-owning; owned by host
+    std::atomic<bool> input_setup_running{false};
+    bool last_gamepad_perms_ready = false;
     novadesk::DiscoveryScanner scanner;
     std::vector<novadesk::RemoteDisplayInfo> displays;
 
@@ -443,19 +830,31 @@ struct AppState {
     std::vector<novadesk::DiscoveredHost> discovered;
     bool disc_dirty = false;
     std::string exe_dir;
+    std::string local_host_id;
+    uint16_t active_host_port = novadesk::kControlPort;
 
     GtkApplication* app = nullptr;
     GtkWindow* main_window = nullptr;
     bool allow_quit = false;
     guint quit_confirm_timer = 0;
+    guint copy_reset_timer = 0;
     bool sync_switch_guard = false;
 
     GtkWidget* stack = nullptr;
     GtkWidget* nav_devices_btn = nullptr;
     GtkWidget* nav_host_btn = nullptr;
+    GtkWidget* nav_relay_btn = nullptr;
     GtkWidget* nav_transfers_btn = nullptr;
+    GtkWidget* nav_transfers_badge = nullptr;
     GtkWidget* nav_settings_btn = nullptr;
     GtkWidget* file_drawer = nullptr;
+
+    GtkWidget* local_node_dot = nullptr;
+    GtkWidget* local_node_title = nullptr;
+    GtkWidget* local_node_sub = nullptr;
+    GtkWidget* bottom_bar_label = nullptr;
+    std::string bottom_bar_flash_msg;
+    std::chrono::steady_clock::time_point bottom_bar_flash_until{};
 
     GtkWidget* quit_btn = nullptr;
     GtkWidget* quit_confirm_box = nullptr;
@@ -500,16 +899,40 @@ struct AppState {
     GtkWidget* settings_vdisp_label = nullptr;
     GtkWidget* settings_trusted_label = nullptr;
 
+    // Native Gamepad & DualSense (/dev/uhid + /dev/uinput) widgets
+    GtkWidget* host_uhid_banner = nullptr;
+    GtkWidget* host_uhid_banner_label = nullptr;
+    GtkWidget* host_uhid_enable_btn = nullptr;
+    GtkWidget* settings_uhid_label = nullptr;
+    GtkWidget* settings_uhid_enable_btn = nullptr;
+    std::string uhid_status_override;
+
     // Client / Devices widgets
-    GtkWidget* disc_list = nullptr;
+    int device_filter = 0; // 0=All, 1=Online, 2=LAN, 3=Remote
+    std::string device_search;
+    std::array<GtkWidget*, 4> filter_btns{};
+    GtkWidget* search_entry = nullptr;
+    GtkWidget* quick_connect_box = nullptr;
+    GtkWidget* devices_flowbox = nullptr;
+    std::string last_cards_sig;
+    std::vector<std::unique_ptr<DeviceSparkState>> card_spark_states;
+    std::string local_remote_id_str;
+
     GtkWidget* client_ip_entry = nullptr;
     GtkWidget* client_port_entry = nullptr;
     GtkWidget* client_pin_entry = nullptr;
     GtkWidget* client_codec_dd = nullptr;
     GtkWidget* client_fps_dd = nullptr;
+    GtkWidget* client_bitrate_label = nullptr;
     GtkWidget* client_bitrate_scale = nullptr;
     GtkWidget* client_audio_switch = nullptr;
     GtkWidget* client_status_label = nullptr;
+
+    GtkWidget* relay_status_label = nullptr;
+    GtkWidget* relay_transport_label = nullptr;
+    GtkWidget* relay_server_entry = nullptr;
+    GtkWidget* relay_rid_copy_btn = nullptr;
+    GtkWidget* drawer_rid_copy_btn = nullptr;
 
     // File Transfers Drawer
     std::mutex transfers_mu;
@@ -563,6 +986,227 @@ void draw_sparkline(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointe
         else cairo_line_to(cr, x, y);
     }
     cairo_stroke(cr);
+}
+
+void draw_device_sparkline(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* ss = static_cast<DeviceSparkState*>(user_data);
+    if (!ss || ss->samples.empty() || width <= 4 || height <= 4) return;
+
+    std::vector<double> pts = ss->samples;
+    if (pts.size() < 6) {
+        double base = pts.back();
+        static constexpr double kPulse[8] = {0.0, 0.25, -0.35, 0.72, -0.45, 0.55, -0.18, 0.12};
+        std::vector<double> synth;
+        synth.reserve(8);
+        double amp = std::max(0.35, base * 0.08);
+        for (size_t i = 0; i < 8; ++i) {
+            if (i + pts.size() >= 8) {
+                synth.push_back(pts[i + pts.size() - 8]);
+            } else {
+                synth.push_back(std::max(0.1, base + kPulse[i] * amp));
+            }
+        }
+        pts = std::move(synth);
+    }
+
+    double mn = *std::min_element(pts.begin(), pts.end());
+    double mx = *std::max_element(pts.begin(), pts.end());
+    double span = mx - mn;
+    if (span < 0.25) {
+        double mid = (mn + mx) * 0.5;
+        mn = mid - 0.5;
+        mx = mid + 0.5;
+        span = 1.0;
+    }
+
+    double r = ss->is_remote ? 0.22 : 0.20;
+    double g = ss->is_remote ? 0.74 : 0.83;
+    double b = ss->is_remote ? 0.97 : 0.60;
+
+    size_t n = pts.size();
+    std::vector<std::pair<double, double>> coords;
+    coords.reserve(n);
+    for (size_t i = 0; i < n; ++i) {
+        double x = (static_cast<double>(i) / static_cast<double>(n - 1)) * (width - 4) + 2.0;
+        double norm = (pts[i] - mn) / span;
+        double y = (height - 2.5) - norm * (height - 5.0);
+        coords.emplace_back(x, y);
+    }
+
+    // Subtle vertical gradient fill under sparkline
+    cairo_new_path(cr);
+    cairo_move_to(cr, coords.front().first, height - 1.0);
+    for (const auto& pt : coords) cairo_line_to(cr, pt.first, pt.second);
+    cairo_line_to(cr, coords.back().first, height - 1.0);
+    cairo_close_path(cr);
+    cairo_pattern_t* fill = cairo_pattern_create_linear(0, 0, 0, height);
+    cairo_pattern_add_color_stop_rgba(fill, 0.0, r, g, b, 0.22);
+    cairo_pattern_add_color_stop_rgba(fill, 1.0, r, g, b, 0.0);
+    cairo_set_source(cr, fill);
+    cairo_fill(cr);
+    cairo_pattern_destroy(fill);
+
+    // Crisp anti-aliased waveform stroke
+    cairo_set_line_width(cr, 1.45);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_source_rgba(cr, r, g, b, 0.94);
+    for (size_t i = 0; i < n; ++i) {
+        if (i == 0) cairo_move_to(cr, coords[i].first, coords[i].second);
+        else cairo_line_to(cr, coords[i].first, coords[i].second);
+    }
+    cairo_stroke(cr);
+}
+
+void draw_placeholder_preview(cairo_t* cr, int width, int height, bool online) {
+    cairo_pattern_t* pat = cairo_pattern_create_linear(0, 0, width, height);
+    if (online) {
+        cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.08, 0.11, 0.18);
+        cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.05, 0.07, 0.11);
+    } else {
+        cairo_pattern_add_color_stop_rgb(pat, 0.0, 0.07, 0.09, 0.13);
+        cairo_pattern_add_color_stop_rgb(pat, 1.0, 0.04, 0.05, 0.08);
+    }
+    cairo_set_source(cr, pat);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_fill(cr);
+    cairo_pattern_destroy(pat);
+
+    if (online) {
+        double wx = width * 0.18;
+        double wy = height * 0.20;
+        double ww = width * 0.64;
+        double wh = height * 0.62;
+        cairo_set_source_rgba(cr, 0.12, 0.16, 0.24, 0.90);
+        cairo_rectangle(cr, wx, wy, ww, wh);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.09);
+        cairo_set_line_width(cr, 1.0);
+        cairo_rectangle(cr, wx + 0.5, wy + 0.5, ww - 1.0, wh - 1.0);
+        cairo_stroke(cr);
+        cairo_set_source_rgba(cr, 0.91, 0.33, 0.31, 0.70);
+        cairo_rectangle(cr, wx + 8, wy + 8, ww * 0.28, 3);
+        cairo_fill(cr);
+    } else {
+        double cx = width * 0.5;
+        double cy = height * 0.50;
+        double r = std::min(width, height) * 0.17;
+        cairo_push_group(cr);
+        cairo_set_source_rgba(cr, 0.58, 0.64, 0.72, 0.45);
+        cairo_arc(cr, cx, cy, r, 0.0, 2.0 * M_PI);
+        cairo_fill(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_arc(cr, cx + r * 0.38, cy - r * 0.18, r * 0.84, 0.0, 2.0 * M_PI);
+        cairo_fill(cr);
+        cairo_pop_group_to_source(cr);
+        cairo_paint(cr);
+    }
+}
+
+void draw_preview_surface(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer user_data) {
+    auto* ps = static_cast<PreviewImageState*>(user_data);
+    if (width <= 2 || height <= 2) return;
+    if (!ps || !ps->surface) {
+        draw_placeholder_preview(cr, width, height, ps ? ps->online : true);
+        return;
+    }
+    int sw = cairo_image_surface_get_width(ps->surface);
+    int sh = cairo_image_surface_get_height(ps->surface);
+    if (sw <= 0 || sh <= 0) {
+        draw_placeholder_preview(cr, width, height, ps->online);
+        return;
+    }
+    cairo_set_source_rgb(cr, 0.043, 0.055, 0.085);
+    cairo_rectangle(cr, 0, 0, width, height);
+    cairo_fill(cr);
+
+    double scale = std::max(static_cast<double>(width) / static_cast<double>(sw),
+                            static_cast<double>(height) / static_cast<double>(sh));
+    double dx = (static_cast<double>(width) - static_cast<double>(sw) * scale) * 0.5;
+    double dy = (static_cast<double>(height) - static_cast<double>(sh) * scale) * 0.5;
+
+    cairo_save(cr);
+    cairo_translate(cr, dx, dy);
+    cairo_scale(cr, scale, scale);
+    cairo_set_source_surface(cr, ps->surface, 0.0, 0.0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BEST);
+    cairo_paint_with_alpha(cr, ps->alpha);
+    cairo_restore(cr);
+}
+
+void draw_globe_icon(GtkDrawingArea*, cairo_t* cr, int width, int height, gpointer) {
+    double cx = static_cast<double>(width) * 0.5;
+    double cy = static_cast<double>(height) * 0.5;
+    double r = std::min(width, height) * 0.42;
+    if (r <= 1.0) return;
+
+    cairo_set_source_rgba(cr, 0.02, 0.12, 0.165, 0.96); // #051E2A matching .badge-remote ink
+    cairo_set_line_width(cr, 1.15);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+
+    // Outer sphere circle
+    cairo_arc(cr, cx, cy, r, 0.0, 2.0 * M_PI);
+    cairo_stroke(cr);
+
+    // Equator
+    cairo_move_to(cr, cx - r, cy);
+    cairo_line_to(cr, cx + r, cy);
+    cairo_stroke(cr);
+
+    // Central meridian ellipse (restore transform before stroke to preserve uniform line width)
+    cairo_save(cr);
+    cairo_translate(cr, cx, cy);
+    cairo_scale(cr, 0.48, 1.0);
+    cairo_arc(cr, 0.0, 0.0, r, 0.0, 2.0 * M_PI);
+    cairo_restore(cr);
+    cairo_stroke(cr);
+}
+
+cairo_surface_t* load_cairo_surface_from_file(const std::string& path) {
+    if (path.empty()) return nullptr;
+    GError* err = nullptr;
+    GFile* gf = g_file_new_for_path(path.c_str());
+    GdkTexture* tex = gdk_texture_new_from_file(gf, &err);
+    g_object_unref(gf);
+    if (err) g_error_free(err);
+    if (!tex) return nullptr;
+
+    int w = gdk_texture_get_width(tex);
+    int h = gdk_texture_get_height(tex);
+    if (w <= 0 || h <= 0) {
+        g_object_unref(tex);
+        return nullptr;
+    }
+    cairo_surface_t* surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(surf);
+        g_object_unref(tex);
+        return nullptr;
+    }
+    cairo_surface_flush(surf);
+    gdk_texture_download(tex, cairo_image_surface_get_data(surf),
+                         static_cast<gsize>(cairo_image_surface_get_stride(surf)));
+    cairo_surface_mark_dirty(surf);
+    g_object_unref(tex);
+    return surf;
+}
+
+std::string resolve_device_asset_path(const std::string& exe_dir, const std::string& filename) {
+    const char* home = std::getenv("HOME");
+    std::vector<std::string> candidates = {
+        (std::filesystem::path(exe_dir) / "assets" / "devices" / filename).string(),
+        (std::filesystem::path(exe_dir) / ".." / "assets" / "devices" / filename).string(),
+        (std::filesystem::path(exe_dir) / ".." / "share" / "ragudesk" / "devices" / filename).string(),
+        "assets/devices/" + filename,
+    };
+    if (home && *home) {
+        candidates.push_back(std::string(home) + "/.local/share/ragudesk/devices/" + filename);
+    }
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec)) return c;
+    }
+    return {};
 }
 
 void open_path_in_desktop(const std::string& path) {
@@ -658,10 +1302,26 @@ void handle_file_transfer_event(AppState* st, const novadesk::FileTransferEvent&
 
 void spawn_client_process(AppState* st, const std::string& ip, const std::string& port,
                           const std::string& pin) {
-    if (ip.empty() || pin.empty()) {
-        gtk_label_set_text(GTK_LABEL(st->client_status_label), "Enter target IP and 6-digit PIN.");
+    if (ip.empty()) {
+        if (st->client_status_label) {
+            gtk_label_set_text(GTK_LABEL(st->client_status_label), "Enter target IP and 6-digit PIN.");
+        }
         return;
     }
+    novadesk::SavedDevice saved;
+    bool has_saved = novadesk::find_saved_device(ip, saved);
+    if (pin.empty() && !has_saved) {
+        if (st->quick_connect_box) gtk_widget_set_visible(st->quick_connect_box, TRUE);
+        gtk_editable_set_text(GTK_EDITABLE(st->client_ip_entry), ip.c_str());
+        gtk_editable_set_text(GTK_EDITABLE(st->client_port_entry), port.c_str());
+        gtk_widget_grab_focus(st->client_pin_entry);
+        if (st->client_status_label) {
+            gtk_label_set_text(GTK_LABEL(st->client_status_label),
+                               "First connection requires 6-digit PIN from remote Host.");
+        }
+        return;
+    }
+
     std::string client_bin = (std::filesystem::path(st->exe_dir) / "ragudesk-client").string();
     if (!std::filesystem::exists(client_bin)) {
         std::string alt = (std::filesystem::path(st->exe_dir) / "novadesk-client-1.2").string();
@@ -680,9 +1340,13 @@ void spawn_client_process(AppState* st, const std::string& ip, const std::string
     const char* codec_s = (codec_idx == 1) ? "hevc" : "h264";
 
     std::vector<const char*> argv = {
-        client_bin.c_str(), ip.c_str(), "--port", port.c_str(), "--pin", pin.c_str(),
+        client_bin.c_str(), ip.c_str(), "--port", port.c_str(),
         "--fps", fps_s.c_str(), "--bitrate", mbps_s.c_str(), "--codec", codec_s
     };
+    if (!pin.empty()) {
+        argv.push_back("--pin");
+        argv.push_back(pin.c_str());
+    }
     if (!audio) argv.push_back("--no-audio");
     argv.push_back(nullptr);
 
@@ -691,10 +1355,14 @@ void spawn_client_process(AppState* st, const std::string& ip, const std::string
                        G_SPAWN_SEARCH_PATH, nullptr, nullptr, nullptr, &err)) {
         std::string msg = err ? err->message : "Failed to launch ragudesk-client";
         if (err) g_error_free(err);
-        gtk_label_set_text(GTK_LABEL(st->client_status_label), msg.c_str());
+        if (st->client_status_label) {
+            gtk_label_set_text(GTK_LABEL(st->client_status_label), msg.c_str());
+        }
     } else {
         std::string msg = "Launched SDL3 viewer -> " + ip + ":" + port;
-        gtk_label_set_text(GTK_LABEL(st->client_status_label), msg.c_str());
+        if (st->client_status_label) {
+            gtk_label_set_text(GTK_LABEL(st->client_status_label), msg.c_str());
+        }
     }
 }
 
@@ -770,6 +1438,338 @@ void on_host_bitrate_changed(GtkRange* range, gpointer user_data) {
     }
 }
 
+void on_client_bitrate_changed(GtkRange* range, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    int mbps = static_cast<int>(gtk_range_get_value(range) + 0.5);
+    if (st->client_bitrate_label) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Bitrate (%d Mbps)", mbps);
+        gtk_label_set_text(GTK_LABEL(st->client_bitrate_label), buf);
+    }
+}
+
+static const char* kDefaultUhidBannerText =
+    "DualSense Adaptive Triggers & HD Haptics need one-time OS permission";
+
+static const char* kEmbeddedInputSetupScript = R"SH(#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH:-}"
+
+if [[ "${EUID}" -ne 0 ]]; then
+    echo "Please run as root" >&2
+    exit 1
+fi
+
+install -d -m 0755 /etc/modules-load.d
+cat > /etc/modules-load.d/ragudesk.conf <<'EOF'
+# Persist kernel modules required for RaguDesk Wayland input, virtual Xbox 360, and native DualSense/DS4
+uinput
+uhid
+EOF
+chmod 0644 /etc/modules-load.d/ragudesk.conf
+
+install -d -m 0755 /etc/udev/rules.d
+# Remove legacy 85-* rule (ordered after 73-seat-late.rules, which skipped uaccess ACL on /dev/uhid)
+rm -f /etc/udev/rules.d/85-ragudesk-uinput.rules
+cat > /etc/udev/rules.d/65-ragudesk-input.rules <<'EOF'
+# Grant local desktop session users read/write access to /dev/uinput for Wayland gaming input & virtual Xbox 360 gamepads
+KERNEL=="uinput", MODE="0660", TAG+="uaccess"
+# Grant local desktop session users read/write access to /dev/uhid for virtual DualSense (054c:0ce6) & DualShock 4 (054c:09cc)
+KERNEL=="uhid", MODE="0660", TAG+="uaccess"
+# Grant direct raw HID access to Sony DualSense / DualSense Edge / DualShock 4 controllers (USB & Bluetooth)
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0df2", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="09cc", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="05c4", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:0CE6*", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:0DF2*", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:09CC*", MODE="0660", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*054C:05C4*", MODE="0660", TAG+="uaccess"
+# Sunshine/inputtino-style explicit libinput classification for virtual USB keyboard & mouse
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="RaguDesk Keyboard passthrough", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="RaguDesk Mouse passthrough", ENV{ID_INPUT}="1", ENV{ID_INPUT_MOUSE}="1"
+# Prevent joydev from exposing the fallback RaguDesk Virtual Pointer as a phantom gamepad (/dev/input/js*)
+SUBSYSTEM=="input", KERNEL=="js*", ATTRS{name}=="RaguDesk Virtual Pointer", MODE="0000", ENV{ID_INPUT_JOYSTICK}=""
+EOF
+chmod 0644 /etc/udev/rules.d/65-ragudesk-input.rules
+
+if command -v modprobe >/dev/null 2>&1; then
+    modprobe uinput || true
+    modprobe uhid || true
+fi
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm control --reload-rules
+    udevadm trigger --action=change --sysname-match=uinput --sysname-match=uhid || true
+    udevadm trigger --action=change --subsystem-match=hidraw || true
+    udevadm settle --timeout=3 || true
+fi
+
+# Fallback for minimal/non-logind systems where uaccess did not grant an ACL to the invoking user
+TARGET_UID="${PKEXEC_UID:-${SUDO_UID:-}}"
+if [[ "${TARGET_UID}" =~ ^[0-9]+$ ]] && [[ "${TARGET_UID}" != "0" ]] && command -v setfacl >/dev/null 2>&1; then
+    for dev in /dev/uhid /dev/uinput; do
+        if [[ -e "${dev}" ]]; then
+            need_acl=1
+            if command -v getfacl >/dev/null 2>&1; then
+                acl_out="$(getfacl -p -n "${dev}" 2>/dev/null || true)"
+                if grep -Eq "^user:${TARGET_UID}:rw" <<< "${acl_out}"; then
+                    need_acl=0
+                fi
+            fi
+            if [[ "${need_acl}" -eq 1 ]]; then
+                setfacl -m "u:${TARGET_UID}:rw" "${dev}" || true
+            fi
+        fi
+    done
+fi
+)SH";
+
+bool has_native_gamepad_permissions() {
+    return (::access("/dev/uhid", R_OK | W_OK) == 0) &&
+           (::access("/dev/uinput", R_OK | W_OK) == 0);
+}
+
+std::string find_bundled_input_setup_script(const std::string& exe_dir) {
+    std::vector<std::filesystem::path> candidates = {
+        std::filesystem::path(exe_dir) / ".." / "scripts" / "setup_wayland_uinput.sh",
+        std::filesystem::path(exe_dir) / ".." / "libexec" / "setup_wayland_uinput.sh",
+        std::filesystem::path(exe_dir) / "setup_wayland_uinput.sh",
+    };
+    const char* home = std::getenv("HOME");
+    if (home && *home) {
+        candidates.push_back(std::filesystem::path(home) / ".local" / "share" / "ragudesk" /
+                             "setup_wayland_uinput.sh");
+    }
+    std::error_code ec;
+    for (const auto& c : candidates) {
+        if (std::filesystem::is_regular_file(c, ec)) {
+            auto canon = std::filesystem::canonical(c, ec);
+            return ec ? c.string() : canon.string();
+        }
+    }
+    return {};
+}
+
+bool write_temp_input_setup_script(const std::string& path) {
+    ::unlink(path.c_str());
+    int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0755);
+    if (fd < 0) return false;
+    (void)::fchmod(fd, 0755);
+    const char* p = kEmbeddedInputSetupScript;
+    size_t rem = std::strlen(p);
+    while (rem > 0) {
+        ssize_t n = ::write(fd, p, rem);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            ::unlink(path.c_str());
+            return false;
+        }
+        p += n;
+        rem -= static_cast<size_t>(n);
+    }
+    ::close(fd);
+    return true;
+}
+
+void refresh_gamepad_permission_ui(AppState* st) {
+    if (!st) return;
+    bool ready = has_native_gamepad_permissions();
+    bool busy = st->input_setup_running.load();
+    st->last_gamepad_perms_ready = ready;
+
+    if (ready) {
+        st->uhid_status_override.clear();
+    }
+
+    if (st->host_uhid_banner) {
+        gtk_widget_set_visible(st->host_uhid_banner, ready ? FALSE : TRUE);
+    }
+    if (ready && st->host_uhid_banner_label) {
+        gtk_label_set_text(GTK_LABEL(st->host_uhid_banner_label), kDefaultUhidBannerText);
+    }
+    if (st->host_uhid_enable_btn) {
+        gtk_widget_set_sensitive(st->host_uhid_enable_btn, busy ? FALSE : TRUE);
+        gtk_button_set_label(GTK_BUTTON(st->host_uhid_enable_btn), busy ? "Enabling..." : "Enable");
+    }
+    if (st->settings_uhid_label) {
+        if (ready) {
+            gtk_label_set_text(GTK_LABEL(st->settings_uhid_label), "● Ready (DualSense + Xbox)");
+            gtk_widget_set_tooltip_text(st->settings_uhid_label, nullptr);
+            gtk_widget_remove_css_class(st->settings_uhid_label, "status-needed");
+            gtk_widget_add_css_class(st->settings_uhid_label, "status-ready");
+        } else {
+            const char* lbl = st->uhid_status_override.empty() ? "Setup Needed"
+                                                               : st->uhid_status_override.c_str();
+            gtk_label_set_text(GTK_LABEL(st->settings_uhid_label), lbl);
+            gtk_widget_remove_css_class(st->settings_uhid_label, "status-ready");
+            gtk_widget_add_css_class(st->settings_uhid_label, "status-needed");
+        }
+    }
+    if (st->settings_uhid_enable_btn) {
+        gtk_widget_set_visible(st->settings_uhid_enable_btn, ready ? FALSE : TRUE);
+        gtk_widget_set_sensitive(st->settings_uhid_enable_btn, busy ? FALSE : TRUE);
+        gtk_button_set_label(GTK_BUTTON(st->settings_uhid_enable_btn),
+                             busy ? "Enabling..." : "Enable DualSense");
+    }
+}
+
+struct InputSetupIdleCtx {
+    AppState* st = nullptr;
+    std::shared_ptr<std::atomic<bool>> alive;
+    int exit_code = -1;
+};
+
+gboolean on_input_setup_finished(gpointer ud) {
+    std::unique_ptr<InputSetupIdleCtx> ctx(static_cast<InputSetupIdleCtx*>(ud));
+    if (!ctx || !ctx->alive || !ctx->alive->load() || !ctx->st) return G_SOURCE_REMOVE;
+    AppState* st = ctx->st;
+    const int exit_code = ctx->exit_code;
+    st->input_setup_running.store(false);
+
+    const bool uhid_ok = (::access("/dev/uhid", R_OK | W_OK) == 0);
+    const bool uinput_ok = (::access("/dev/uinput", R_OK | W_OK) == 0);
+    const bool ready = uhid_ok && uinput_ok;
+
+    if (ready) {
+        st->uhid_status_override.clear();
+        refresh_gamepad_permission_ui(st);
+        if (st->gamepad_host) {
+            st->gamepad_host->upgrade_fallback_slots();
+        }
+        st->bottom_bar_flash_msg =
+            "● DualSense & Xbox native gamepad enabled (/dev/uhid + /dev/uinput ready)";
+        st->bottom_bar_flash_until = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+        if (st->bottom_bar_label) {
+            gtk_label_set_text(GTK_LABEL(st->bottom_bar_label), st->bottom_bar_flash_msg.c_str());
+            gtk_widget_add_css_class(st->bottom_bar_label, "bottom-bar-ok");
+        }
+        std::fprintf(stderr,
+                     "[RaguDesk] Native gamepad permissions enabled (/dev/uhid + /dev/uinput ready).\n");
+    } else if (exit_code == 126 || exit_code == 127) {
+        st->uhid_status_override = "Prompt cancelled";
+        refresh_gamepad_permission_ui(st);
+        if (st->host_uhid_banner_label) {
+            gtk_label_set_text(GTK_LABEL(st->host_uhid_banner_label),
+                               "Permission prompt cancelled — click Enable to try again.");
+        }
+        if (st->settings_uhid_label) {
+            gtk_widget_set_tooltip_text(
+                st->settings_uhid_label,
+                "Permission prompt cancelled — click Enable DualSense to try again.");
+        }
+    } else if (exit_code == 0) {
+        const char* diag = !uhid_ok
+            ? "udev applied but /dev/uhid still denied — check logind session/ACL"
+            : "udev applied but /dev/uinput still denied — check logind session/ACL";
+        st->uhid_status_override = diag;
+        refresh_gamepad_permission_ui(st);
+        if (st->host_uhid_banner_label) {
+            gtk_label_set_text(GTK_LABEL(st->host_uhid_banner_label), diag);
+        }
+        if (st->settings_uhid_label) {
+            gtk_widget_set_tooltip_text(st->settings_uhid_label, diag);
+        }
+        std::fprintf(stderr, "[RaguDesk] %s (uhid_ok=%d uinput_ok=%d)\n",
+                     diag, uhid_ok ? 1 : 0, uinput_ok ? 1 : 0);
+    } else {
+        std::string diag = (exit_code >= 0)
+            ? ("Permission setup failed (exit " + std::to_string(exit_code) +
+               ") — run sudo bash scripts/setup_wayland_uinput.sh")
+            : "Could not launch Polkit (pkexec) — run sudo bash scripts/setup_wayland_uinput.sh";
+        st->uhid_status_override = (exit_code >= 0) ? "Setup Failed — retry" : "pkexec unavailable";
+        refresh_gamepad_permission_ui(st);
+        if (st->host_uhid_banner_label) {
+            gtk_label_set_text(GTK_LABEL(st->host_uhid_banner_label), diag.c_str());
+        }
+        if (st->settings_uhid_label) {
+            gtk_widget_set_tooltip_text(st->settings_uhid_label, diag.c_str());
+        }
+        std::fprintf(stderr, "[RaguDesk] %s\n", diag.c_str());
+    }
+    return G_SOURCE_REMOVE;
+}
+
+gboolean on_uhid_needed_idle(gpointer ud) {
+    std::unique_ptr<InputSetupIdleCtx> ctx(static_cast<InputSetupIdleCtx*>(ud));
+    if (!ctx || !ctx->alive || !ctx->alive->load() || !ctx->st) return G_SOURCE_REMOVE;
+    AppState* st = ctx->st;
+    refresh_gamepad_permission_ui(st);
+    if (st->host_uhid_banner && !has_native_gamepad_permissions()) {
+        gtk_widget_set_visible(st->host_uhid_banner, TRUE);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+void run_pkexec_input_setup_async(AppState* st) {
+    if (!st) return;
+    if (st->input_setup_running.exchange(true)) return;
+    st->uhid_status_override.clear();
+    if (st->host_uhid_banner_label) {
+        gtk_label_set_text(GTK_LABEL(st->host_uhid_banner_label), kDefaultUhidBannerText);
+    }
+    if (st->settings_uhid_label) {
+        gtk_widget_set_tooltip_text(st->settings_uhid_label, nullptr);
+    }
+    refresh_gamepad_permission_ui(st);
+
+    std::string exe_dir = st->exe_dir;
+    auto alive = st->alive;
+
+    std::thread([st, exe_dir, alive]() {
+        std::string script_path = find_bundled_input_setup_script(exe_dir);
+        bool is_temp_script = false;
+        if (script_path.empty()) {
+            script_path = "/tmp/ragudesk-input-setup-" +
+                          std::to_string(static_cast<long>(::getpid())) + ".sh";
+            if (write_temp_input_setup_script(script_path)) {
+                is_temp_script = true;
+            } else {
+                script_path.clear();
+            }
+        }
+
+        int exit_code = -1;
+        if (!script_path.empty()) {
+            pid_t pid = ::fork();
+            if (pid == 0) {
+                const char* argv[] = {"pkexec", "/bin/bash", script_path.c_str(), nullptr};
+                ::execvp("pkexec", const_cast<char* const*>(argv));
+                ::_exit(127);
+            } else if (pid > 0) {
+                int status = 0;
+                pid_t wp = -1;
+                while ((wp = ::waitpid(pid, &status, 0)) < 0) {
+                    if (errno != EINTR) break;
+                }
+                if (wp == pid && WIFEXITED(status)) {
+                    exit_code = WEXITSTATUS(status);
+                }
+            }
+        }
+
+        if (is_temp_script && !script_path.empty()) {
+            ::unlink(script_path.c_str());
+        }
+
+        if (exit_code == 0) {
+            for (int i = 0; i < 10 && !has_native_gamepad_permissions(); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+        }
+
+        if (alive && alive->load()) {
+            auto* ctx = new InputSetupIdleCtx{st, alive, exit_code};
+            g_idle_add(on_input_setup_finished, ctx);
+        }
+    }).detach();
+}
+
+void on_enable_dualsense_clicked(GtkButton*, gpointer user_data) {
+    run_pkexec_input_setup_async(static_cast<AppState*>(user_data));
+}
+
 void set_status_pill(GtkWidget* lbl, const char* text, bool live) {
     if (!lbl) return;
     gtk_label_set_text(GTK_LABEL(lbl), text);
@@ -779,6 +1779,7 @@ void set_status_pill(GtkWidget* lbl, const char* text, bool live) {
 
 void start_or_stop_host(AppState* st, bool enable) {
     if (!enable) {
+        st->gamepad_host = nullptr;
         if (st->host) st->host->stop();
         st->host.reset();
         set_status_pill(st->host_status_label, "● Offline", false);
@@ -793,6 +1794,7 @@ void start_or_stop_host(AppState* st, bool enable) {
         return;
     }
 
+    st->gamepad_host = nullptr;
     auto backend = novadesk::create_linux_host_backend(false);
     auto enc = std::make_unique<novadesk::FFmpegVideoEncoder>();
     auto aud = std::make_unique<novadesk::PulseAudioCapture>();
@@ -800,6 +1802,16 @@ void start_or_stop_host(AppState* st, bool enable) {
     st->host = std::make_unique<novadesk::HostEngine>(
         std::move(backend.capture), std::move(enc), std::move(backend.input),
         std::move(aud), std::move(backend.clipboard));
+    auto gp_host = std::make_unique<novadesk::LinuxGamepadHost>();
+    st->gamepad_host = gp_host.get();
+    auto alive = st->alive;
+    gp_host->set_uhid_needed_callback([st, alive]() {
+        if (alive && alive->load()) {
+            auto* ctx = new InputSetupIdleCtx{st, alive};
+            g_idle_add(on_uhid_needed_idle, ctx);
+        }
+    });
+    st->host->set_gamepad_host(std::move(gp_host));
     st->host->on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
         handle_file_transfer_event(st, ev);
     };
@@ -843,15 +1855,23 @@ void start_or_stop_host(AppState* st, bool enable) {
     }
 
     if (started) {
+        st->active_host_port = opts.tcp_port;
         auto ips = novadesk::get_local_lan_ips();
         std::string lan = ips.empty() ? std::string("127.0.0.1") : ips[0];
-        std::string sub = lan + " · ~/Downloads/RaguDesk";
-        if (st->ip_label) gtk_label_set_text(GTK_LABEL(st->ip_label), sub.c_str());
-        if (st->host_sub_label) gtk_label_set_text(GTK_LABEL(st->host_sub_label), sub.c_str());
+        std::string hdr_sub = st->local_remote_id_str + " · " + lan;
+        if (st->host_sub_label) gtk_label_set_text(GTK_LABEL(st->host_sub_label), hdr_sub.c_str());
+        if (st->ip_label) gtk_label_set_text(GTK_LABEL(st->ip_label), "Downloads · ~/Downloads/RaguDesk");
 
-        std::string pill = "● Online : " + std::to_string(opts.tcp_port);
+        std::string pill = "● Online · " + std::to_string(opts.tcp_port);
         set_status_pill(st->host_status_label, pill.c_str(), true);
+
+        if (st->relay_transport_label) {
+            std::string tinfo = "LAN Direct UDP · Active (Port " + std::to_string(opts.tcp_port) +
+                                " / Discovery " + std::to_string(novadesk::kDiscoveryPort) + ")";
+            gtk_label_set_text(GTK_LABEL(st->relay_transport_label), tinfo.c_str());
+        }
     } else {
+        st->gamepad_host = nullptr;
         st->host.reset();
         st->sync_switch_guard = true;
         if (st->host_switch) gtk_switch_set_active(GTK_SWITCH(st->host_switch), FALSE);
@@ -907,18 +1927,530 @@ void on_refresh_disc_clicked(GtkButton*, gpointer user_data) {
     static_cast<AppState*>(user_data)->scanner.send_probe();
 }
 
-void on_disc_row_activated(GtkListBox*, GtkListBoxRow* row, gpointer user_data) {
-    auto* st = static_cast<AppState*>(user_data);
-    if (!row) return;
-    const char* ip = static_cast<const char*>(g_object_get_data(G_OBJECT(row), "host-ip"));
-    const char* port = static_cast<const char*>(g_object_get_data(G_OBJECT(row), "host-port"));
-    if (ip) gtk_editable_set_text(GTK_EDITABLE(st->client_ip_entry), ip);
-    if (port) gtk_editable_set_text(GTK_EDITABLE(st->client_port_entry), port);
-    gtk_widget_grab_focus(st->client_pin_entry);
+std::string to_lower_str(std::string s) {
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return s;
+}
+
+std::string format_os_badge(const std::string& raw_os) {
+    std::string lo = to_lower_str(raw_os);
+    if (lo.find("win") != std::string::npos) return "Windows";
+    if (lo.find("mac") != std::string::npos || lo.find("darwin") != std::string::npos) return "macOS";
+    if (lo.find("linux") != std::string::npos) return "Linux";
+    return raw_os.empty() ? "Desktop" : raw_os;
+}
+
+std::string os_asset_key(const std::string& raw_os) {
+    std::string lo = to_lower_str(raw_os);
+    if (lo.find("win") != std::string::npos) return "windows";
+    if (lo.find("mac") != std::string::npos || lo.find("darwin") != std::string::npos) return "macos";
+    if (lo.find("linux") != std::string::npos) return "linux";
+    return "generic";
+}
+
+std::string find_device_thumb(const std::string& host_id, const std::string& ip) {
+    if (!host_id.empty() && novadesk::has_device_thumbnail(host_id)) {
+        return novadesk::device_thumbnail_path(host_id);
+    }
+    if (!ip.empty() && novadesk::has_device_thumbnail(ip)) {
+        return novadesk::device_thumbnail_path(ip);
+    }
+    return {};
+}
+
+bool is_loopback_ip(const std::string& ip) {
+    return ip.rfind("127.", 0) == 0 || ip == "::1" || ip == "localhost";
+}
+
+bool is_self_ip(const std::string& ip, const std::vector<std::string>& local_ips) {
+    if (ip == "127.0.0.1" || ip == "::1") return true;
+    return std::find(local_ips.begin(), local_ips.end(), ip) != local_ips.end();
+}
+
+std::vector<novadesk::DiscoveredHost> deduplicate_discovered_hosts(
+    const std::vector<novadesk::DiscoveredHost>& raw) {
+    std::vector<novadesk::DiscoveredHost> out;
+    std::unordered_map<std::string, size_t> key_to_idx;
+    out.reserve(raw.size());
+
+    for (const auto& h : raw) {
+        std::string key = !h.host_id.empty()
+            ? ("id:" + h.host_id)
+            : ("ep:" + h.hostname + ":" + std::to_string(h.tcp_port));
+        auto it = key_to_idx.find(key);
+        if (it == key_to_idx.end()) {
+            key_to_idx[key] = out.size();
+            out.push_back(h);
+        } else {
+            auto& cur = out[it->second];
+            bool cur_lo = is_loopback_ip(cur.ip);
+            bool new_lo = is_loopback_ip(h.ip);
+            bool prefer_new = false;
+            if (cur_lo && !new_lo) {
+                prefer_new = true;
+            } else if (cur_lo == new_lo) {
+                if (h.rtt_ms > 0.0 && (cur.rtt_ms <= 0.0 || h.rtt_ms < cur.rtt_ms)) {
+                    prefer_new = true;
+                }
+            }
+            if (prefer_new) {
+                novadesk::DiscoveredHost merged = h;
+                if (merged.hostname.empty()) merged.hostname = cur.hostname;
+                if (merged.os_name.empty()) merged.os_name = cur.os_name;
+                if (merged.encoder.empty()) merged.encoder = cur.encoder;
+                if (merged.mac_address.empty()) merged.mac_address = cur.mac_address;
+                if (merged.width == 0 && cur.width > 0) {
+                    merged.width = cur.width;
+                    merged.height = cur.height;
+                }
+                if (merged.rtt_history.size() < cur.rtt_history.size()) {
+                    merged.rtt_history = cur.rtt_history;
+                }
+                cur = std::move(merged);
+            } else {
+                if (cur.hostname.empty()) cur.hostname = h.hostname;
+                if (cur.os_name.empty()) cur.os_name = h.os_name;
+                if (cur.encoder.empty()) cur.encoder = h.encoder;
+                if (cur.mac_address.empty()) cur.mac_address = h.mac_address;
+                if (cur.width == 0 && h.width > 0) {
+                    cur.width = h.width;
+                    cur.height = h.height;
+                }
+                if (cur.rtt_history.size() < h.rtt_history.size()) {
+                    cur.rtt_history = h.rtt_history;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<DeviceCardModel> build_merged_device_cards(AppState* st,
+                                                       const std::vector<novadesk::DiscoveredHost>& hosts_raw,
+                                                       size_t* out_online_peers = nullptr) {
+    auto hosts_copy = deduplicate_discovered_hosts(hosts_raw);
+    auto local_ips = novadesk::get_local_lan_ips();
+
+    std::vector<DeviceCardModel> out;
+    std::vector<bool> matched(hosts_copy.size(), false);
+    auto saved = novadesk::list_saved_devices();
+
+    for (auto d : saved) {
+        DeviceCardModel m;
+        m.key = !d.host_id.empty() ? d.host_id : d.ip;
+        m.host_id = d.host_id;
+        m.display_id = novadesk::format_remote_id(m.key);
+        m.hostname = d.hostname.empty() ? d.ip : d.hostname;
+        m.os_name = d.os_name;
+        m.ip = d.ip;
+        m.port = d.port ? d.port : novadesk::kControlPort;
+        m.encoder = d.encoder;
+        m.width = d.width;
+        m.height = d.height;
+        m.mac_address = d.mac_address;
+        m.route_mode = d.route_mode.empty() ? "lan" : d.route_mode;
+        m.paired = true;
+
+        for (size_t i = 0; i < hosts_copy.size(); ++i) {
+            const auto& h = hosts_copy[i];
+            if ((!h.host_id.empty() && h.host_id == d.host_id) || h.ip == d.ip) {
+                matched[i] = true;
+                m.online = true;
+                // Preserve saved "remote" route_mode if explicitly configured; otherwise default "lan"
+                if (m.route_mode != "remote") {
+                    m.route_mode = "lan";
+                }
+                m.ip = h.ip;
+                m.port = h.tcp_port;
+                m.hostname = h.hostname.empty() ? m.hostname : h.hostname;
+                m.os_name = h.os_name.empty() ? m.os_name : h.os_name;
+                m.encoder = h.encoder.empty() ? m.encoder : h.encoder;
+                if (h.width > 0 && h.height > 0) {
+                    m.width = h.width;
+                    m.height = h.height;
+                }
+                if (!h.mac_address.empty()) m.mac_address = h.mac_address;
+                m.rtt_ms = h.rtt_ms;
+                m.rtt_history = h.rtt_history;
+                if (h.ip != d.ip || h.tcp_port != d.port ||
+                    (!h.mac_address.empty() && h.mac_address != d.mac_address) ||
+                    (!h.encoder.empty() && h.encoder != d.encoder) ||
+                    (h.width > 0 && h.width != d.width) || (h.height > 0 && h.height != d.height)) {
+                    d.ip = h.ip;
+                    d.port = h.tcp_port;
+                    if (!h.mac_address.empty()) d.mac_address = h.mac_address;
+                    if (!h.encoder.empty()) d.encoder = h.encoder;
+                    if (h.width > 0) d.width = h.width;
+                    if (h.height > 0) d.height = h.height;
+                    if (d.route_mode.empty()) d.route_mode = "lan";
+                    novadesk::upsert_saved_device(d);
+                }
+                break;
+            }
+        }
+        m.thumb_path = find_device_thumb(m.host_id, m.ip);
+        out.push_back(std::move(m));
+    }
+
+    for (size_t i = 0; i < hosts_copy.size(); ++i) {
+        if (matched[i]) continue;
+        const auto& h = hosts_copy[i];
+        // Skip unmatched self-beacons from this machine (local host & loopback mirrors)
+        if ((!st->local_host_id.empty() && h.host_id == st->local_host_id) ||
+            is_self_ip(h.ip, local_ips)) {
+            continue;
+        }
+        DeviceCardModel m;
+        m.key = !h.host_id.empty() ? h.host_id : (h.ip + ":" + std::to_string(h.tcp_port));
+        m.host_id = h.host_id;
+        m.display_id = novadesk::format_remote_id(!h.host_id.empty() ? h.host_id : h.ip);
+        m.hostname = h.hostname.empty() ? h.ip : h.hostname;
+        m.os_name = h.os_name;
+        m.ip = h.ip;
+        m.port = h.tcp_port;
+        m.encoder = h.encoder;
+        m.width = h.width;
+        m.height = h.height;
+        m.mac_address = h.mac_address;
+        m.route_mode = "lan";
+        m.online = true;
+        m.paired = false;
+        m.rtt_ms = h.rtt_ms;
+        m.rtt_history = h.rtt_history;
+        m.thumb_path = find_device_thumb(m.host_id, m.ip);
+        out.push_back(std::move(m));
+    }
+
+    if (out_online_peers) {
+        size_t online_cnt = 0;
+        for (const auto& m : out) {
+            if (m.online) ++online_cnt;
+        }
+        *out_online_peers = online_cnt;
+    }
+
+    // Filter + Search
+    std::string q = to_lower_str(st->device_search);
+    std::vector<DeviceCardModel> filtered;
+    filtered.reserve(out.size());
+    for (auto& m : out) {
+        if (st->device_filter == 1 && !m.online) continue;
+        if (st->device_filter == 2 && !(m.online && m.route_mode != "remote")) continue;
+        if (st->device_filter == 3 && m.route_mode != "remote") continue;
+        if (!q.empty()) {
+            std::string hay = to_lower_str(m.hostname + " " + m.os_name + " " +
+                                           m.display_id + " " + m.ip + " " + m.encoder);
+            if (hay.find(q) == std::string::npos) continue;
+        }
+        filtered.push_back(std::move(m));
+    }
+    return filtered;
+}
+
+std::string build_cards_signature(AppState* st, const std::vector<DeviceCardModel>& cards) {
+    std::string sig = std::to_string(st->device_filter) + "|" + st->device_search + "|";
+    std::error_code ec;
+    for (const auto& c : cards) {
+        long long mt = 0;
+        if (!c.thumb_path.empty()) {
+            auto ft = std::filesystem::last_write_time(c.thumb_path, ec);
+            if (!ec) mt = ft.time_since_epoch().count();
+        }
+        sig += c.key + ":" + (c.online ? "1" : "0") + ":" + c.route_mode + ":" +
+               c.encoder + ":" + std::to_string(c.width) + "x" + std::to_string(c.height) +
+               ":" + c.mac_address + ":" + std::to_string(mt) + ";";
+    }
+    return sig;
+}
+
+void on_card_connect_clicked(GtkButton* btn, gpointer ud);
+void on_card_files_clicked(GtkButton* btn, gpointer ud);
+void on_card_wake_clicked(GtkButton* btn, gpointer ud);
+
+size_t rebuild_devices_grid(AppState* st, const std::vector<novadesk::DiscoveredHost>& hosts_copy, bool force) {
+    if (!st->devices_flowbox) return 0;
+    size_t online_peers = 0;
+    auto cards = build_merged_device_cards(st, hosts_copy, &online_peers);
+    std::string sig = build_cards_signature(st, cards);
+
+    if (!force && sig == st->last_cards_sig) {
+        // Update live RTT numbers & sparklines smoothly in-place without rebuilding widgets
+        for (const auto& c : cards) {
+            for (auto& sp : st->card_spark_states) {
+                if (sp->card_key == c.key) {
+                    sp->samples = c.rtt_history;
+                    if (sp->da) gtk_widget_queue_draw(sp->da);
+                    if (sp->rtt_label && c.online) {
+                        char rbuf[32];
+                        if (c.rtt_ms > 0.0) std::snprintf(rbuf, sizeof(rbuf), "%.1f ms", c.rtt_ms);
+                        else std::snprintf(rbuf, sizeof(rbuf), "LAN");
+                        gtk_label_set_text(GTK_LABEL(sp->rtt_label), rbuf);
+                    }
+                    break;
+                }
+            }
+        }
+        return online_peers;
+    }
+
+    st->last_cards_sig = std::move(sig);
+    st->card_spark_states.clear();
+
+    GtkWidget* child = gtk_widget_get_first_child(st->devices_flowbox);
+    while (child) {
+        GtkWidget* next = gtk_widget_get_next_sibling(child);
+        gtk_flow_box_remove(GTK_FLOW_BOX(st->devices_flowbox), child);
+        child = next;
+    }
+
+    if (cards.empty()) {
+        gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 1);
+        gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 1);
+        GtkWidget* empty_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+        gtk_widget_add_css_class(empty_card, "card-surface");
+        GtkWidget* t = gtk_label_new("Scanning local network for RaguDesk devices...");
+        gtk_widget_add_css_class(t, "card-title");
+        gtk_widget_set_halign(t, GTK_ALIGN_START);
+        GtkWidget* sub = gtk_label_new("Make sure RaguDesk Host is running on Mac/Linux or open + Quick Connect to pair via IP + PIN.");
+        gtk_widget_add_css_class(sub, "subtitle");
+        gtk_label_set_wrap(GTK_LABEL(sub), TRUE);
+        gtk_widget_set_halign(sub, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(empty_card), t);
+        gtk_box_append(GTK_BOX(empty_card), sub);
+        gtk_flow_box_append(GTK_FLOW_BOX(st->devices_flowbox), empty_card);
+        return online_peers;
+    }
+
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 2);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 2);
+
+    for (const auto& c : cards) {
+        GtkWidget* card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 7);
+        gtk_widget_add_css_class(card, "device-card");
+
+        std::string tip = c.hostname + " (" + c.display_id + ")";
+        if (!c.ip.empty()) tip += "\nAddress: " + c.ip + ":" + std::to_string(c.port);
+        if (!c.mac_address.empty()) tip += "\nMAC: " + c.mac_address;
+        gtk_widget_set_tooltip_text(card, tip.c_str());
+
+        // 1. Desktop Preview Overlay (strictly 132px high via Cairo DrawingArea)
+        GtkWidget* overlay = gtk_overlay_new();
+        gtk_widget_add_css_class(overlay, "device-preview-wrap");
+        gtk_widget_set_overflow(overlay, GTK_OVERFLOW_HIDDEN);
+        gtk_widget_set_size_request(overlay, -1, 132);
+        gtk_widget_set_vexpand(overlay, FALSE);
+
+        std::string preview_file = c.thumb_path;
+        bool is_fallback_art = false;
+        std::string os_key = os_asset_key(c.os_name);
+        if (preview_file.empty()) {
+            std::string art_name = c.online
+                ? ("preview-" + std::string(os_key == "generic" ? "linux" : os_key) + ".png")
+                : "preview-offline.png";
+            preview_file = resolve_device_asset_path(st->exe_dir, art_name);
+            is_fallback_art = !preview_file.empty();
+        }
+
+        auto* ps = new PreviewImageState();
+        ps->online = c.online;
+        ps->alpha = (!c.online && !is_fallback_art) ? 0.42 : 1.0;
+        ps->surface = load_cairo_surface_from_file(preview_file);
+
+        GtkWidget* preview = gtk_drawing_area_new();
+        gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(preview), 132);
+        gtk_widget_set_hexpand(preview, TRUE);
+        gtk_widget_set_vexpand(preview, FALSE);
+        g_object_set_data_full(G_OBJECT(preview), "preview-state", ps,
+                               [](gpointer p) { delete static_cast<PreviewImageState*>(p); });
+        gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(preview), draw_preview_surface, ps, nullptr);
+        gtk_overlay_set_child(GTK_OVERLAY(overlay), preview);
+
+        GtkWidget* os_badge = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 5);
+        gtk_widget_add_css_class(os_badge, "badge-os");
+        std::string os_icon_path = resolve_device_asset_path(st->exe_dir, "os-" + os_key + ".png");
+        if (!os_icon_path.empty()) {
+            GError* ierr = nullptr;
+            GFile* igf = g_file_new_for_path(os_icon_path.c_str());
+            GdkTexture* itex = gdk_texture_new_from_file(igf, &ierr);
+            g_object_unref(igf);
+            if (ierr) g_error_free(ierr);
+            if (itex) {
+                GtkWidget* os_img = gtk_image_new_from_paintable(GDK_PAINTABLE(itex));
+                gtk_image_set_pixel_size(GTK_IMAGE(os_img), 15);
+                gtk_widget_set_valign(os_img, GTK_ALIGN_CENTER);
+                gtk_box_append(GTK_BOX(os_badge), os_img);
+                g_object_unref(itex);
+            }
+        }
+        GtkWidget* os_lbl = gtk_label_new(format_os_badge(c.os_name).c_str());
+        gtk_widget_set_valign(os_lbl, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(os_badge), os_lbl);
+        gtk_widget_set_halign(os_badge, GTK_ALIGN_START);
+        gtk_widget_set_valign(os_badge, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(os_badge, 8);
+        gtk_widget_set_margin_start(os_badge, 8);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), os_badge);
+
+        bool is_remote = (c.route_mode == "remote");
+        GtkWidget* route_badge = nullptr;
+        if (!c.online) {
+            route_badge = gtk_label_new("Offline");
+            gtk_widget_add_css_class(route_badge, "badge-offline");
+        } else if (is_remote) {
+            route_badge = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+            gtk_widget_add_css_class(route_badge, "badge-remote");
+            GtkWidget* globe = gtk_drawing_area_new();
+            gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(globe), 12);
+            gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(globe), 12);
+            gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(globe), draw_globe_icon, nullptr, nullptr);
+            gtk_widget_set_valign(globe, GTK_ALIGN_CENTER);
+            GtkWidget* rtxt = gtk_label_new("Remote P2P");
+            gtk_widget_set_valign(rtxt, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(route_badge), globe);
+            gtk_box_append(GTK_BOX(route_badge), rtxt);
+        } else {
+            route_badge = gtk_label_new("LAN · Direct");
+            gtk_widget_add_css_class(route_badge, "badge-lan");
+        }
+        gtk_widget_set_halign(route_badge, GTK_ALIGN_END);
+        gtk_widget_set_valign(route_badge, GTK_ALIGN_START);
+        gtk_widget_set_margin_top(route_badge, 8);
+        gtk_widget_set_margin_end(route_badge, 8);
+        gtk_overlay_add_overlay(GTK_OVERLAY(overlay), route_badge);
+
+        gtk_box_append(GTK_BOX(card), overlay);
+
+        // 2. Hostname + Micro-sparkline + Live RTT
+        GtkWidget* r1 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_margin_top(r1, 2);
+        GtkWidget* hname = gtk_label_new(c.hostname.c_str());
+        gtk_widget_add_css_class(hname, "card-title");
+        gtk_label_set_ellipsize(GTK_LABEL(hname), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(hname, TRUE);
+        gtk_widget_set_halign(hname, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(r1), hname);
+
+        if (c.online) {
+            auto sp = std::make_unique<DeviceSparkState>();
+            sp->card_key = c.key;
+            sp->samples = c.rtt_history;
+            sp->is_remote = is_remote;
+
+            GtkWidget* da = gtk_drawing_area_new();
+            gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(da), 42);
+            gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(da), 14);
+            gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(da), draw_device_sparkline, sp.get(), nullptr);
+            gtk_widget_set_valign(da, GTK_ALIGN_CENTER);
+            sp->da = da;
+
+            char rbuf[32];
+            if (c.rtt_ms > 0.0) std::snprintf(rbuf, sizeof(rbuf), "%.1f ms", c.rtt_ms);
+            else std::snprintf(rbuf, sizeof(rbuf), "LAN");
+            GtkWidget* rlbl = gtk_label_new(rbuf);
+            gtk_widget_add_css_class(rlbl, is_remote ? "rtt-cyan" : "rtt-emerald");
+            gtk_widget_set_valign(rlbl, GTK_ALIGN_CENTER);
+            sp->rtt_label = rlbl;
+
+            gtk_box_append(GTK_BOX(r1), da);
+            gtk_box_append(GTK_BOX(r1), rlbl);
+            st->card_spark_states.push_back(std::move(sp));
+        }
+        gtk_box_append(GTK_BOX(card), r1);
+
+        // 3. Concise Stack & Capability Line (full IP shown in card tooltip to prevent mid-octet truncation)
+        std::string stack_str;
+        if (!c.online) {
+            if (!c.encoder.empty()) {
+                stack_str = c.encoder;
+            } else if (!c.mac_address.empty()) {
+                stack_str = "Wake-on-LAN · " + c.mac_address;
+            } else {
+                stack_str = "Offline · Wake-on-LAN";
+            }
+        } else {
+            if (!c.encoder.empty()) stack_str = c.encoder;
+            else stack_str = "Hardware Encode";
+            if (c.width > 0 && c.height > 0) {
+                stack_str += " · " + std::to_string(c.width) + "×" + std::to_string(c.height);
+            }
+        }
+        GtkWidget* slbl = gtk_label_new(stack_str.c_str());
+        gtk_widget_add_css_class(slbl, "card-meta-stack");
+        gtk_label_set_ellipsize(GTK_LABEL(slbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_halign(slbl, GTK_ALIGN_START);
+        gtk_box_append(GTK_BOX(card), slbl);
+
+        // 4. Footer: Device ID (RD-XXXX-XXXX) + Action Buttons
+        GtkWidget* r3 = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        gtk_widget_set_margin_top(r3, 2);
+        GtkWidget* id_lbl = gtk_label_new(c.display_id.c_str());
+        gtk_widget_add_css_class(id_lbl, "card-id-lbl");
+        gtk_label_set_ellipsize(GTK_LABEL(id_lbl), PANGO_ELLIPSIZE_END);
+        gtk_widget_set_hexpand(id_lbl, TRUE);
+        gtk_widget_set_halign(id_lbl, GTK_ALIGN_START);
+        gtk_widget_set_valign(id_lbl, GTK_ALIGN_CENTER);
+        gtk_box_append(GTK_BOX(r3), id_lbl);
+
+        if (c.online) {
+            GtkWidget* conn_btn = gtk_button_new_with_label("Connect");
+            gtk_widget_add_css_class(conn_btn, "card-connect-btn");
+            g_object_set_data_full(G_OBJECT(conn_btn), "host-ip", g_strdup(c.ip.c_str()), g_free);
+            g_object_set_data_full(G_OBJECT(conn_btn), "host-port", g_strdup(std::to_string(c.port).c_str()), g_free);
+            g_signal_connect(conn_btn, "clicked", G_CALLBACK(on_card_connect_clicked), st);
+
+            GtkWidget* files_btn = gtk_button_new_with_label("Files");
+            gtk_widget_add_css_class(files_btn, "card-files-btn");
+            g_object_set_data_full(G_OBJECT(files_btn), "host-ip", g_strdup(c.ip.c_str()), g_free);
+            g_object_set_data_full(G_OBJECT(files_btn), "host-port", g_strdup(std::to_string(c.port).c_str()), g_free);
+            g_signal_connect(files_btn, "clicked", G_CALLBACK(on_card_files_clicked), st);
+
+            gtk_box_append(GTK_BOX(r3), conn_btn);
+            gtk_box_append(GTK_BOX(r3), files_btn);
+        } else {
+            GtkWidget* wake_btn = gtk_button_new_with_label("Wake PC");
+            gtk_widget_add_css_class(wake_btn, "card-wake-btn");
+            g_object_set_data_full(G_OBJECT(wake_btn), "host-mac", g_strdup(c.mac_address.c_str()), g_free);
+            g_object_set_data_full(G_OBJECT(wake_btn), "host-name", g_strdup(c.hostname.c_str()), g_free);
+            g_signal_connect(wake_btn, "clicked", G_CALLBACK(on_card_wake_clicked), st);
+            gtk_box_append(GTK_BOX(r3), wake_btn);
+        }
+        gtk_box_append(GTK_BOX(card), r3);
+        gtk_flow_box_append(GTK_FLOW_BOX(st->devices_flowbox), card);
+    }
+    return online_peers;
+}
+
+void on_filter_clicked(GtkButton* btn, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    int idx = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "filter-idx"));
+    st->device_filter = idx;
+    for (int i = 0; i < 4; ++i) {
+        if (!st->filter_btns[i]) continue;
+        if (i == idx) gtk_widget_add_css_class(st->filter_btns[i], "active");
+        else gtk_widget_remove_css_class(st->filter_btns[i], "active");
+    }
+    std::vector<novadesk::DiscoveredHost> hc;
+    {
+        std::lock_guard<std::mutex> lk(st->disc_mu);
+        hc = st->discovered;
+    }
+    rebuild_devices_grid(st, hc, true);
+}
+
+void on_search_changed(GtkEditable* ed, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    const char* txt = gtk_editable_get_text(ed);
+    st->device_search = txt ? txt : "";
+    std::vector<novadesk::DiscoveredHost> hc;
+    {
+        std::lock_guard<std::mutex> lk(st->disc_mu);
+        hc = st->discovered;
+    }
+    rebuild_devices_grid(st, hc, true);
 }
 
 void set_active_nav(AppState* st, GtkWidget* active_btn) {
-    GtkWidget* btns[3] = {st->nav_devices_btn, st->nav_host_btn, st->nav_settings_btn};
+    GtkWidget* btns[4] = {st->nav_devices_btn, st->nav_host_btn, st->nav_relay_btn, st->nav_settings_btn};
     for (GtkWidget* b : btns) {
         if (!b) continue;
         if (b == active_btn) gtk_widget_add_css_class(b, "nav-active");
@@ -938,6 +2470,12 @@ void on_nav_host(GtkButton*, gpointer ud) {
     set_active_nav(st, st->nav_host_btn);
 }
 
+void on_nav_relay(GtkButton*, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "relay");
+    set_active_nav(st, st->nav_relay_btn);
+}
+
 void on_nav_transfers(GtkButton*, gpointer ud) {
     auto* st = static_cast<AppState*>(ud);
     if (!st->file_drawer) return;
@@ -949,6 +2487,70 @@ void on_nav_settings(GtkButton*, gpointer ud) {
     auto* st = static_cast<AppState*>(ud);
     gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "settings");
     set_active_nav(st, st->nav_settings_btn);
+}
+
+gboolean on_copy_label_reset(gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    st->copy_reset_timer = 0;
+    if (st->drawer_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(st->drawer_rid_copy_btn), "Copy");
+    if (st->relay_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(st->relay_rid_copy_btn), "Copy ID");
+    return G_SOURCE_REMOVE;
+}
+
+void on_copy_remote_id_clicked(GtkButton* btn, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    GdkClipboard* cb = gdk_display_get_clipboard(gdk_display_get_default());
+    gdk_clipboard_set_text(cb, st->local_remote_id_str.c_str());
+    if (st->relay_status_label) {
+        std::string msg = "Copied " + st->local_remote_id_str + " to clipboard.";
+        gtk_label_set_text(GTK_LABEL(st->relay_status_label), msg.c_str());
+    }
+    gtk_button_set_label(btn, "Copied!");
+    if (st->copy_reset_timer) g_source_remove(st->copy_reset_timer);
+    st->copy_reset_timer = g_timeout_add_seconds(2, on_copy_label_reset, st);
+}
+
+void on_toggle_quick_connect_clicked(GtkButton*, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    if (!st->quick_connect_box) return;
+    bool vis = gtk_widget_get_visible(st->quick_connect_box);
+    gtk_widget_set_visible(st->quick_connect_box, vis ? FALSE : TRUE);
+}
+
+void on_card_connect_clicked(GtkButton* btn, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    const char* ip = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-ip"));
+    const char* port = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-port"));
+    if (!ip) return;
+    spawn_client_process(st, ip, port ? port : "47989", "");
+}
+
+void on_card_files_clicked(GtkButton* btn, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    if (st->file_drawer) gtk_widget_set_visible(st->file_drawer, TRUE);
+    const char* ip = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-ip"));
+    const char* port = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-port"));
+    if (ip && (!st->host || !st->host->stats().client_connected)) {
+        spawn_client_process(st, ip, port ? port : "47989", "");
+    }
+}
+
+void on_card_wake_clicked(GtkButton* btn, gpointer ud) {
+    auto* st = static_cast<AppState*>(ud);
+    const char* mac = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-mac"));
+    const char* name = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "host-name"));
+    bool sent = (mac && *mac) ? novadesk::send_wake_on_lan(mac) : false;
+    if (sent) {
+        gtk_button_set_label(btn, "WoL Sent");
+        if (st->client_status_label) {
+            std::string msg = std::string("Sent Wake-on-LAN magic packet to ") + (name ? name : mac);
+            gtk_label_set_text(GTK_LABEL(st->client_status_label), msg.c_str());
+        }
+    } else if (st->client_status_label) {
+        if (st->quick_connect_box) gtk_widget_set_visible(st->quick_connect_box, TRUE);
+        gtk_label_set_text(GTK_LABEL(st->client_status_label),
+                           "No saved MAC address yet — connect once on LAN to capture MAC.");
+    }
 }
 
 void on_close_drawer_clicked(GtkButton*, gpointer ud) {
@@ -1045,6 +2647,14 @@ std::string format_bytes(uint64_t b) {
 }
 
 void rebuild_transfers_list(AppState* st, const std::vector<TransferRecord>& list) {
+    if (st->nav_transfers_badge) {
+        if (list.empty()) {
+            gtk_widget_set_visible(st->nav_transfers_badge, FALSE);
+        } else {
+            gtk_label_set_text(GTK_LABEL(st->nav_transfers_badge), std::to_string(list.size()).c_str());
+            gtk_widget_set_visible(st->nav_transfers_badge, TRUE);
+        }
+    }
     if (!st->transfers_box) return;
     GtkWidget* child = gtk_widget_get_first_child(st->transfers_box);
     while (child) {
@@ -1066,16 +2676,14 @@ void rebuild_transfers_list(AppState* st, const std::vector<TransferRecord>& lis
         GtkWidget* row = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         gtk_widget_add_css_class(row, "transfer-row");
 
-        // Top line: arrow + filename + size/speed
+        // Top line: filename + right-aligned size/speed
         GtkWidget* top = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-        GtkWidget* arr = gtk_label_new(t.incoming ? "↓" : "↑");
-        gtk_widget_add_css_class(arr, t.incoming ? "t-arrow-in" : "t-arrow-out");
-
         GtkWidget* fname = gtk_label_new(t.filename.c_str());
         gtk_widget_add_css_class(fname, "t-name");
         gtk_label_set_ellipsize(GTK_LABEL(fname), PANGO_ELLIPSIZE_MIDDLE);
         gtk_widget_set_hexpand(fname, TRUE);
         gtk_widget_set_halign(fname, GTK_ALIGN_START);
+        gtk_widget_set_valign(fname, GTK_ALIGN_CENTER);
 
         char sp_buf[32];
         if (!t.completed && !t.failed && t.speed_mbps > 0.05) {
@@ -1085,45 +2693,71 @@ void rebuild_transfers_list(AppState* st, const std::vector<TransferRecord>& lis
         }
         GtkWidget* speed = gtk_label_new(sp_buf);
         gtk_widget_add_css_class(speed, "t-speed");
+        gtk_widget_set_valign(speed, GTK_ALIGN_CENTER);
 
-        gtk_box_append(GTK_BOX(top), arr);
         gtk_box_append(GTK_BOX(top), fname);
         gtk_box_append(GTK_BOX(top), speed);
         gtk_box_append(GTK_BOX(row), top);
 
-        // Progress bar
+        // Progress bar (shown prominently when actively transferring)
         double frac = t.completed ? 1.0 : ((t.total_bytes > 0) ? static_cast<double>(t.bytes_done) / static_cast<double>(t.total_bytes) : 0.0);
         frac = std::clamp(frac, 0.0, 1.0);
-        GtkWidget* pb = gtk_progress_bar_new();
-        gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(pb), frac);
-        gtk_box_append(GTK_BOX(row), pb);
-
-        // Bottom status + Open Folder button
-        GtkWidget* bot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-        GtkWidget* status = nullptr;
-        if (t.failed) {
-            status = gtk_label_new("Transfer failed");
-            gtk_widget_add_css_class(status, "t-fail");
-        } else if (t.completed) {
-            status = gtk_label_new("✓ 100% Completed");
-            gtk_widget_add_css_class(status, "t-ok");
-        } else {
-            char pbuf[32];
-            std::snprintf(pbuf, sizeof(pbuf), "%.0f%% transferring", frac * 100.0);
-            status = gtk_label_new(pbuf);
-            gtk_widget_add_css_class(status, "subtitle");
+        if (!t.completed && !t.failed) {
+            GtkWidget* pb = gtk_progress_bar_new();
+            gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(pb), frac);
+            gtk_box_append(GTK_BOX(row), pb);
         }
-        gtk_widget_set_hexpand(status, TRUE);
-        gtk_widget_set_halign(status, GTK_ALIGN_START);
-        gtk_box_append(GTK_BOX(bot), status);
 
-        if (t.completed) {
-            GtkWidget* open_btn = gtk_button_new_with_label("Open Folder");
-            gtk_widget_add_css_class(open_btn, "action-btn");
+        // Bottom status + compact Open button
+        GtkWidget* bot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+        if (t.failed) {
+            GtkWidget* status = gtk_label_new("Transfer failed");
+            gtk_widget_add_css_class(status, "t-fail");
+            gtk_widget_set_hexpand(status, TRUE);
+            gtk_widget_set_halign(status, GTK_ALIGN_START);
+            gtk_widget_set_valign(status, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(bot), status);
+        } else if (t.completed) {
+            GtkWidget* chk_wrap = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+            gtk_widget_add_css_class(chk_wrap, "t-check-badge");
+            gtk_widget_set_valign(chk_wrap, GTK_ALIGN_CENTER);
+            gtk_widget_set_halign(chk_wrap, GTK_ALIGN_CENTER);
+            GtkWidget* chk_ico = gtk_image_new_from_icon_name("object-select-symbolic");
+            gtk_image_set_pixel_size(GTK_IMAGE(chk_ico), 11);
+            gtk_widget_set_halign(chk_ico, GTK_ALIGN_CENTER);
+            gtk_widget_set_valign(chk_ico, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(chk_wrap), chk_ico);
+
+            GtkWidget* status = gtk_label_new("100% Verified");
+            gtk_widget_add_css_class(status, "t-ok");
+            gtk_widget_set_hexpand(status, TRUE);
+            gtk_widget_set_halign(status, GTK_ALIGN_START);
+            gtk_widget_set_valign(status, GTK_ALIGN_CENTER);
+
+            GtkWidget* open_btn = gtk_button_new_with_label("Open");
+            gtk_widget_add_css_class(open_btn, "t-mini-btn");
+            gtk_widget_set_tooltip_text(open_btn, "Open Downloads Folder");
+            gtk_widget_set_valign(open_btn, GTK_ALIGN_CENTER);
             g_object_set_data_full(G_OBJECT(open_btn), "folder-path",
                                    g_strdup(t.full_path.c_str()), g_free);
             g_signal_connect(open_btn, "clicked", G_CALLBACK(on_open_transfer_folder_clicked), st);
+
+            gtk_box_append(GTK_BOX(bot), chk_wrap);
+            gtk_box_append(GTK_BOX(bot), status);
             gtk_box_append(GTK_BOX(bot), open_btn);
+        } else {
+            char pbuf[64];
+            if (t.speed_mbps > 0.05) {
+                std::snprintf(pbuf, sizeof(pbuf), "%.0f%% · %.1f MB/s · SHA-256", frac * 100.0, t.speed_mbps);
+            } else {
+                std::snprintf(pbuf, sizeof(pbuf), "%.0f%% · SHA-256", frac * 100.0);
+            }
+            GtkWidget* status = gtk_label_new(pbuf);
+            gtk_widget_add_css_class(status, "subtitle");
+            gtk_widget_set_hexpand(status, TRUE);
+            gtk_widget_set_halign(status, GTK_ALIGN_START);
+            gtk_widget_set_valign(status, GTK_ALIGN_CENTER);
+            gtk_box_append(GTK_BOX(bot), status);
         }
         gtk_box_append(GTK_BOX(row), bot);
         gtk_box_append(GTK_BOX(st->transfers_box), row);
@@ -1192,38 +2826,62 @@ gboolean on_ui_tick(gpointer user_data) {
         }
     }
 
-    // Discovered LAN hosts
-    std::vector<novadesk::DiscoveredHost> hosts_copy;
-    bool d_dirty = false;
-    {
-        std::lock_guard<std::mutex> lk(st->disc_mu);
-        if (st->disc_dirty) {
-            hosts_copy = st->discovered;
-            st->disc_dirty = false;
-            d_dirty = true;
+    bool gamepad_perms_now = has_native_gamepad_permissions();
+    if (gamepad_perms_now != st->last_gamepad_perms_ready) {
+        refresh_gamepad_permission_ui(st);
+        if (gamepad_perms_now && st->gamepad_host) {
+            st->gamepad_host->upgrade_fallback_slots();
         }
     }
-    if (d_dirty && st->disc_list) {
-        GtkWidget* child = gtk_widget_get_first_child(st->disc_list);
-        while (child) {
-            GtkWidget* next = gtk_widget_get_next_sibling(child);
-            gtk_list_box_remove(GTK_LIST_BOX(st->disc_list), child);
-            child = next;
-        }
-        for (const auto& h : hosts_copy) {
-            GtkWidget* row = gtk_list_box_row_new();
-            char line[256];
-            std::snprintf(line, sizeof(line), "%s (%s)   ·   %s:%u   ·   %ux%u   ·   %s",
-                          h.hostname.c_str(), h.os_name.c_str(),
-                          h.ip.c_str(), h.tcp_port, h.width, h.height, h.encoder.c_str());
-            GtkWidget* lbl = gtk_label_new(line);
-            gtk_widget_add_css_class(lbl, "mono-info");
-            gtk_widget_set_halign(lbl, GTK_ALIGN_START);
-            gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), lbl);
-            g_object_set_data_full(G_OBJECT(row), "host-ip", g_strdup(h.ip.c_str()), g_free);
-            g_object_set_data_full(G_OBJECT(row), "host-port",
-                                   g_strdup(std::to_string(h.tcp_port).c_str()), g_free);
-            gtk_list_box_append(GTK_LIST_BOX(st->disc_list), row);
+
+    // Discovered LAN hosts & Device Grid
+    std::vector<novadesk::DiscoveredHost> hosts_copy;
+    {
+        std::lock_guard<std::mutex> lk(st->disc_mu);
+        hosts_copy = st->discovered;
+        st->disc_dirty = false;
+    }
+    size_t online_peers = rebuild_devices_grid(st, hosts_copy, false);
+
+    // Local Node Card + Bottom Telemetry Strip
+    bool host_live = (st->host && st->host->is_running());
+    bool cli_conn = host_live && st->host->stats().client_connected;
+    if (st->local_node_dot) {
+        gtk_widget_remove_css_class(st->local_node_dot, host_live ? "status-dot-idle" : "status-dot-live");
+        gtk_widget_add_css_class(st->local_node_dot, host_live ? "status-dot-live" : "status-dot-idle");
+    }
+    if (st->local_node_title) {
+        gtk_label_set_text(GTK_LABEL(st->local_node_title),
+                           cli_conn ? "This Linux · Streaming"
+                                    : (host_live ? "This Linux · Host Live" : "This Linux · Standby"));
+    }
+    if (st->bottom_bar_label) {
+        if (!st->bottom_bar_flash_msg.empty() &&
+            std::chrono::steady_clock::now() < st->bottom_bar_flash_until) {
+            gtk_label_set_text(GTK_LABEL(st->bottom_bar_label), st->bottom_bar_flash_msg.c_str());
+            gtk_widget_add_css_class(st->bottom_bar_label, "bottom-bar-ok");
+        } else {
+            if (!st->bottom_bar_flash_msg.empty()) {
+                st->bottom_bar_flash_msg.clear();
+                gtk_widget_remove_css_class(st->bottom_bar_label, "bottom-bar-ok");
+            }
+            char bbuf[160];
+            if (cli_conn) {
+                auto hs = st->host->stats();
+                std::snprintf(bbuf, sizeof(bbuf),
+                              "LAN Direct: Active (%s)  ·  NAT: Direct UDP  ·  ChaCha20-Poly1305  ·  %u FPS",
+                              hs.client_addr.c_str(), hs.current_fps);
+            } else if (host_live) {
+                std::snprintf(bbuf, sizeof(bbuf),
+                              "LAN Direct: Ready (%zu %s)  ·  NAT: Direct UDP  ·  ChaCha20-Poly1305  ·  Port %u",
+                              online_peers, (online_peers == 1 ? "peer" : "peers"),
+                              static_cast<unsigned>(st->active_host_port));
+            } else {
+                std::snprintf(bbuf, sizeof(bbuf),
+                              "LAN Discovery: %zu %s  ·  NAT: Direct UDP  ·  ChaCha20-Poly1305  ·  Host Standby",
+                              online_peers, (online_peers == 1 ? "peer" : "peers"));
+            }
+            gtk_label_set_text(GTK_LABEL(st->bottom_bar_label), bbuf);
         }
     }
 
@@ -1288,7 +2946,8 @@ GtkWidget* make_telemetry_col(const char* title, const char* init_val,
     return col;
 }
 
-GtkWidget* make_nav_button(const char* label, const char* icon_name, GCallback cb, AppState* st) {
+GtkWidget* make_nav_button(const char* label, const char* icon_name, GCallback cb, AppState* st,
+                           GtkWidget** out_badge = nullptr) {
     GtkWidget* btn = gtk_button_new();
     gtk_widget_add_css_class(btn, "nav-btn");
     GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
@@ -1296,8 +2955,16 @@ GtkWidget* make_nav_button(const char* label, const char* icon_name, GCallback c
     gtk_image_set_pixel_size(GTK_IMAGE(ico), 15);
     GtkWidget* lbl = gtk_label_new(label);
     gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(lbl, TRUE);
     gtk_box_append(GTK_BOX(row), ico);
     gtk_box_append(GTK_BOX(row), lbl);
+    if (out_badge) {
+        GtkWidget* b = gtk_label_new("0");
+        gtk_widget_add_css_class(b, "nav-count-badge");
+        gtk_widget_set_visible(b, FALSE);
+        gtk_box_append(GTK_BOX(row), b);
+        *out_badge = b;
+    }
     gtk_button_set_child(GTK_BUTTON(btn), row);
     g_signal_connect(btn, "clicked", cb, st);
     return btn;
@@ -1306,7 +2973,7 @@ GtkWidget* make_nav_button(const char* label, const char* icon_name, GCallback c
 void send_background_notification() {
     const char* argv[] = {
         "notify-send",
-        "-a", "RaguDesk 1.2",
+        "-a", "RaguDesk 1.3",
         "RaguDesk sigue en segundo plano",
         "Tu sesión remota sigue activa. Haz clic en RD en la barra superior para reabrir la ventana.",
         nullptr
@@ -1369,9 +3036,20 @@ void on_window_destroy(GtkWidget*, gpointer user_data) {
         g_source_remove(st->quit_confirm_timer);
         st->quit_confirm_timer = 0;
     }
+    if (st->copy_reset_timer) {
+        g_source_remove(st->copy_reset_timer);
+        st->copy_reset_timer = 0;
+    }
     st->main_window = nullptr;
     st->quit_btn = nullptr;
     st->quit_confirm_box = nullptr;
+    st->drawer_rid_copy_btn = nullptr;
+    st->relay_rid_copy_btn = nullptr;
+    st->host_uhid_banner = nullptr;
+    st->host_uhid_banner_label = nullptr;
+    st->host_uhid_enable_btn = nullptr;
+    st->settings_uhid_label = nullptr;
+    st->settings_uhid_enable_btn = nullptr;
 }
 
 gboolean on_window_close_request(GtkWindow* win, gpointer user_data) {
@@ -1387,9 +3065,21 @@ gboolean on_window_close_request(GtkWindow* win, gpointer user_data) {
     return FALSE;
 }
 
+GtkWidget* wrap_vertical_scroll(GtkWidget* child) {
+    GtkWidget* sc = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_hexpand(sc, TRUE);
+    gtk_widget_set_vexpand(sc, TRUE);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), child);
+    return sc;
+}
+
 void on_activate(GtkApplication* app, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     st->app = app;
+
+    // Keep decimal telemetry formatting (ms, MB, Mbps) consistent across system locales
+    std::setlocale(LC_NUMERIC, "C");
 
     if (st->main_window != nullptr) {
         reset_quit_confirm(st);
@@ -1404,48 +3094,99 @@ void on_activate(GtkApplication* app, gpointer user_data) {
         gdk_display_get_default(), GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
 
+    gtk_window_set_default_icon_name("ragudesk");
+    st->local_host_id = novadesk::load_or_create_host_id();
+    st->local_remote_id_str = novadesk::local_remote_id();
+
     GtkWidget* win = gtk_application_window_new(app);
     st->main_window = GTK_WINDOW(win);
-    gtk_window_set_title(GTK_WINDOW(win), "RaguDesk 1.2");
-    gtk_window_set_default_size(GTK_WINDOW(win), 1120, 645);
+    gtk_window_set_title(GTK_WINDOW(win), "RaguDesk 1.3");
+    gtk_window_set_default_size(GTK_WINDOW(win), 1240, 720);
     g_signal_connect(win, "close-request", G_CALLBACK(on_window_close_request), st);
     g_signal_connect(win, "destroy", G_CALLBACK(on_window_destroy), st);
 
+    GtkWidget* outer_vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     GtkWidget* shell = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_vexpand(shell, TRUE);
 
-    // ================= 1. LEFT SIDEBAR (214px) =================
-    GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    // ================= 1. LEFT SIDEBAR (220px) =================
+    GtkWidget* sidebar = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
     gtk_widget_add_css_class(sidebar, "sidebar");
-    gtk_widget_set_size_request(sidebar, 214, -1);
+    gtk_widget_set_size_request(sidebar, 220, -1);
 
-    GtkWidget* brand_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
-    GtkWidget* badge = gtk_label_new("RD");
-    gtk_widget_add_css_class(badge, "brand-badge");
-    gtk_label_set_xalign(GTK_LABEL(badge), 0.5f);
-    GtkWidget* brand_nm = gtk_label_new("ragudesk");
+    // Brand Header: [38x38 glowing coral RD badge] | [RaguDesk 1.3 / Native Remote Desktop]
+    GtkWidget* brand_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_margin_bottom(brand_row, 12);
+
+    GtkWidget* brand_icon = gtk_label_new("RD");
+    gtk_widget_add_css_class(brand_icon, "brand-badge");
+    gtk_label_set_xalign(GTK_LABEL(brand_icon), 0.5f);
+    gtk_label_set_yalign(GTK_LABEL(brand_icon), 0.5f);
+    gtk_widget_set_size_request(brand_icon, 38, 38);
+    gtk_widget_set_halign(brand_icon, GTK_ALIGN_START);
+    gtk_widget_set_valign(brand_icon, GTK_ALIGN_CENTER);
+
+    GtkWidget* brand_txt_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_valign(brand_txt_col, GTK_ALIGN_CENTER);
+    GtkWidget* brand_title_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget* brand_nm = gtk_label_new("RaguDesk");
     gtk_widget_add_css_class(brand_nm, "brand-name");
-    GtkWidget* ver_tag = gtk_label_new("1.2");
+    gtk_widget_set_valign(brand_nm, GTK_ALIGN_CENTER);
+    GtkWidget* ver_tag = gtk_label_new("1.3");
     gtk_widget_add_css_class(ver_tag, "brand-ver");
-    gtk_box_append(GTK_BOX(brand_row), badge);
-    gtk_box_append(GTK_BOX(brand_row), brand_nm);
-    gtk_box_append(GTK_BOX(brand_row), ver_tag);
+    gtk_widget_set_valign(ver_tag, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(brand_title_row), brand_nm);
+    gtk_box_append(GTK_BOX(brand_title_row), ver_tag);
 
     GtkWidget* bsub = gtk_label_new("Native Remote Desktop");
     gtk_widget_add_css_class(bsub, "brand-sub");
     gtk_widget_set_halign(bsub, GTK_ALIGN_START);
-    gtk_widget_set_margin_bottom(bsub, 8);
+    gtk_box_append(GTK_BOX(brand_txt_col), brand_title_row);
+    gtk_box_append(GTK_BOX(brand_txt_col), bsub);
+
+    gtk_box_append(GTK_BOX(brand_row), brand_icon);
+    gtk_box_append(GTK_BOX(brand_row), brand_txt_col);
 
     st->nav_devices_btn = make_nav_button("Devices", "computer-symbolic", G_CALLBACK(on_nav_devices), st);
-    st->nav_host_btn = make_nav_button("Host", "video-display-symbolic", G_CALLBACK(on_nav_host), st);
-    gtk_widget_add_css_class(st->nav_host_btn, "nav-active");
-    st->nav_transfers_btn = make_nav_button("File Transfers", "folder-symbolic", G_CALLBACK(on_nav_transfers), st);
+    gtk_widget_add_css_class(st->nav_devices_btn, "nav-active");
+    st->nav_host_btn = make_nav_button("Host", "utilities-terminal-symbolic", G_CALLBACK(on_nav_host), st);
+    st->nav_relay_btn = make_nav_button("Remote Relay", "network-transmit-receive-symbolic", G_CALLBACK(on_nav_relay), st);
+    st->nav_transfers_btn = make_nav_button("File Transfers", "folder-symbolic",
+                                            G_CALLBACK(on_nav_transfers), st, &st->nav_transfers_badge);
     st->nav_settings_btn = make_nav_button("Settings", "emblem-system-symbolic", G_CALLBACK(on_nav_settings), st);
 
     GtkWidget* nav_spacer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_vexpand(nav_spacer, TRUE);
 
+    // Local Node Status Card (left text stack + right glowing emerald dot matching mockup)
+    GtkWidget* node_card = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(node_card, "local-node-card");
+    GtkWidget* node_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(node_col, TRUE);
+    st->local_node_title = gtk_label_new("This Linux · Standby");
+    gtk_widget_add_css_class(st->local_node_title, "t-name");
+    gtk_label_set_ellipsize(GTK_LABEL(st->local_node_title), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(st->local_node_title, GTK_ALIGN_START);
+    const char* stack_cap = (novadesk::detect_linux_display_backend() == novadesk::LinuxDisplayBackend::Wayland)
+                                ? "X25519 · VAAPI · Wayland"
+                                : "X25519 · VAAPI · X11 VKMS";
+    st->local_node_sub = gtk_label_new(stack_cap);
+    gtk_widget_add_css_class(st->local_node_sub, "card-id-lbl");
+    gtk_label_set_ellipsize(GTK_LABEL(st->local_node_sub), PANGO_ELLIPSIZE_END);
+    gtk_widget_set_halign(st->local_node_sub, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(node_col), st->local_node_title);
+    gtk_box_append(GTK_BOX(node_col), st->local_node_sub);
+
+    st->local_node_dot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(st->local_node_dot, "status-dot-idle");
+    gtk_widget_set_valign(st->local_node_dot, GTK_ALIGN_CENTER);
+    gtk_widget_set_halign(st->local_node_dot, GTK_ALIGN_END);
+    gtk_box_append(GTK_BOX(node_card), node_col);
+    gtk_box_append(GTK_BOX(node_card), st->local_node_dot);
+
     st->quit_btn = gtk_button_new_with_label("Stop Server & Exit");
     gtk_widget_add_css_class(st->quit_btn, "quit-btn");
+    gtk_widget_set_margin_top(st->quit_btn, 4);
     g_signal_connect(st->quit_btn, "clicked", G_CALLBACK(on_quit_btn_clicked), st);
 
     st->quit_confirm_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
@@ -1468,20 +3209,16 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(st->quit_confirm_box), qc_btns);
     gtk_widget_set_visible(st->quit_confirm_box, FALSE);
 
-    GtkWidget* footer = gtk_label_new("ChaCha20 · VAAPI · X11 / Wayland");
-    gtk_widget_add_css_class(footer, "footer-cap");
-    gtk_widget_set_halign(footer, GTK_ALIGN_START);
-
     gtk_box_append(GTK_BOX(sidebar), brand_row);
-    gtk_box_append(GTK_BOX(sidebar), bsub);
     gtk_box_append(GTK_BOX(sidebar), st->nav_devices_btn);
     gtk_box_append(GTK_BOX(sidebar), st->nav_host_btn);
+    gtk_box_append(GTK_BOX(sidebar), st->nav_relay_btn);
     gtk_box_append(GTK_BOX(sidebar), st->nav_transfers_btn);
     gtk_box_append(GTK_BOX(sidebar), st->nav_settings_btn);
     gtk_box_append(GTK_BOX(sidebar), nav_spacer);
+    gtk_box_append(GTK_BOX(sidebar), node_card);
     gtk_box_append(GTK_BOX(sidebar), st->quit_btn);
     gtk_box_append(GTK_BOX(sidebar), st->quit_confirm_box);
-    gtk_box_append(GTK_BOX(sidebar), footer);
 
     // ================= 2. CENTER WORKSPACE =================
     st->stack = gtk_stack_new();
@@ -1496,7 +3233,8 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_set_margin_end(host_page, 22);
 
     auto ips = novadesk::get_local_lan_ips();
-    std::string ip_str = (ips.empty() ? std::string("127.0.0.1") : ips[0]) + " · ~/Downloads/RaguDesk";
+    std::string hdr_ip_str = st->local_remote_id_str + " · " +
+                             (ips.empty() ? std::string("127.0.0.1") : ips[0]);
 
     // Header
     GtkWidget* hp_hdr_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 3);
@@ -1505,10 +3243,11 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_add_css_class(hp_title, "page-title");
     st->host_status_label = gtk_label_new("● Offline");
     gtk_widget_add_css_class(st->host_status_label, "pill-idle");
+    gtk_widget_set_valign(st->host_status_label, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(hp_top), hp_title);
     gtk_box_append(GTK_BOX(hp_top), st->host_status_label);
 
-    st->host_sub_label = gtk_label_new(ip_str.c_str());
+    st->host_sub_label = gtk_label_new(hdr_ip_str.c_str());
     gtk_widget_add_css_class(st->host_sub_label, "mono-info");
     gtk_widget_set_halign(st->host_sub_label, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(hp_hdr_box), hp_top);
@@ -1541,10 +3280,12 @@ void on_activate(GtkApplication* app, gpointer user_data) {
 
     GtkWidget* copy_btn = gtk_button_new_with_label("Copy");
     gtk_widget_add_css_class(copy_btn, "action-btn");
+    gtk_widget_set_valign(copy_btn, GTK_ALIGN_CENTER);
     g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_copy_pin_clicked), st);
 
     GtkWidget* regen_btn = gtk_button_new_with_label("New PIN");
     gtk_widget_add_css_class(regen_btn, "action-btn");
+    gtk_widget_set_valign(regen_btn, GTK_ALIGN_CENTER);
     g_signal_connect(regen_btn, "clicked", G_CALLBACK(on_regen_pin_clicked), st);
 
     gtk_box_append(GTK_BOX(pin_mid), keycaps_box);
@@ -1556,15 +3297,18 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(pin_card), gtk_separator_new(GTK_ORIENTATION_HORIZONTAL));
 
     GtkWidget* pin_foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    st->ip_label = gtk_label_new(ip_str.c_str());
+    st->ip_label = gtk_label_new("Downloads · ~/Downloads/RaguDesk");
     gtk_widget_add_css_class(st->ip_label, "mono-info");
     gtk_widget_set_halign(st->ip_label, GTK_ALIGN_START);
+    gtk_widget_set_valign(st->ip_label, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(st->ip_label, TRUE);
 
     st->trusted_label = gtk_label_new("0 paired devices");
     gtk_widget_add_css_class(st->trusted_label, "subtitle");
+    gtk_widget_set_valign(st->trusted_label, GTK_ALIGN_CENTER);
     GtkWidget* rev_btn = gtk_button_new_with_label("Revoke");
     gtk_widget_add_css_class(rev_btn, "action-btn");
+    gtk_widget_set_valign(rev_btn, GTK_ALIGN_CENTER);
     g_signal_connect(rev_btn, "clicked", G_CALLBACK(on_revoke_paired_clicked), st);
 
     gtk_box_append(GTK_BOX(pin_foot), st->ip_label);
@@ -1612,6 +3356,31 @@ void on_activate(GtkApplication* app, gpointer user_data) {
                    make_telemetry_col("BITRATE", "—", &st->bw_hist, &st->metric_bw_val, &st->spark_bw));
     gtk_box_append(GTK_BOX(client_card), tel_row);
     gtk_box_append(GTK_BOX(host_page), client_card);
+
+    // Compact 1-Click Native DualSense / Wayland Input Permission Banner (auto-hidden once rw)
+    st->host_uhid_banner = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_add_css_class(st->host_uhid_banner, "uhid-banner");
+    GtkWidget* uhid_ico = gtk_image_new_from_icon_name("input-gaming-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(uhid_ico), 16);
+    gtk_widget_add_css_class(uhid_ico, "uhid-banner-ico");
+    gtk_widget_set_valign(uhid_ico, GTK_ALIGN_CENTER);
+
+    st->host_uhid_banner_label = gtk_label_new(kDefaultUhidBannerText);
+    gtk_widget_add_css_class(st->host_uhid_banner_label, "uhid-banner-lbl");
+    gtk_label_set_xalign(GTK_LABEL(st->host_uhid_banner_label), 0.0f);
+    gtk_label_set_wrap(GTK_LABEL(st->host_uhid_banner_label), TRUE);
+    gtk_widget_set_hexpand(st->host_uhid_banner_label, TRUE);
+    gtk_widget_set_valign(st->host_uhid_banner_label, GTK_ALIGN_CENTER);
+
+    st->host_uhid_enable_btn = gtk_button_new_with_label("Enable");
+    gtk_widget_add_css_class(st->host_uhid_enable_btn, "compact-coral-btn");
+    gtk_widget_set_valign(st->host_uhid_enable_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(st->host_uhid_enable_btn, "clicked", G_CALLBACK(on_enable_dualsense_clicked), st);
+
+    gtk_box_append(GTK_BOX(st->host_uhid_banner), uhid_ico);
+    gtk_box_append(GTK_BOX(st->host_uhid_banner), st->host_uhid_banner_label);
+    gtk_box_append(GTK_BOX(st->host_uhid_banner), st->host_uhid_enable_btn);
+    gtk_box_append(GTK_BOX(host_page), st->host_uhid_banner);
 
     // Bottom 2-Column Configuration Cards (DISPLAY | STREAM)
     GtkWidget* cfg_grid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
@@ -1708,42 +3477,66 @@ void on_activate(GtkApplication* app, gpointer user_data) {
 
     st->host_audio_switch = gtk_switch_new();
     gtk_widget_add_css_class(st->host_audio_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_audio_switch, GTK_ALIGN_CENTER);
     gtk_switch_set_active(GTK_SWITCH(st->host_audio_switch), TRUE);
     gtk_box_append(GTK_BOX(stream_card), make_labeled_row("System Audio", st->host_audio_switch));
 
     gtk_box_append(GTK_BOX(cfg_grid), disp_card);
     gtk_box_append(GTK_BOX(cfg_grid), stream_card);
     gtk_box_append(GTK_BOX(host_page), cfg_grid);
-    gtk_stack_add_named(GTK_STACK(st->stack), host_page, "host");
+    gtk_stack_add_named(GTK_STACK(st->stack), wrap_vertical_scroll(host_page), "host");
 
-    // ---------- DEVICES PAGE ----------
+    // ---------- DEVICES PAGE (RaguDesk 1.3 Cards + Filters + Quick Connect) ----------
     GtkWidget* dev_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
     gtk_widget_set_margin_top(dev_page, 18);
-    gtk_widget_set_margin_bottom(dev_page, 16);
-    gtk_widget_set_margin_start(dev_page, 22);
-    gtk_widget_set_margin_end(dev_page, 22);
+    gtk_widget_set_margin_bottom(dev_page, 12);
+    gtk_widget_set_margin_start(dev_page, 20);
+    gtk_widget_set_margin_end(dev_page, 20);
 
     GtkWidget* cp_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    GtkWidget* cp_title = gtk_label_new("Devices & Quick Connect");
+    GtkWidget* cp_title = gtk_label_new("Devices");
     gtk_widget_add_css_class(cp_title, "page-title");
-    gtk_widget_set_hexpand(cp_title, TRUE);
     gtk_widget_set_halign(cp_title, GTK_ALIGN_START);
-    GtkWidget* ref_btn = gtk_button_new_with_label("Scan LAN");
-    gtk_widget_add_css_class(ref_btn, "action-btn");
-    g_signal_connect(ref_btn, "clicked", G_CALLBACK(on_refresh_disc_clicked), st);
+    gtk_widget_set_valign(cp_title, GTK_ALIGN_CENTER);
     gtk_box_append(GTK_BOX(cp_hdr), cp_title);
-    gtk_box_append(GTK_BOX(cp_hdr), ref_btn);
+
+    GtkWidget* filter_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_add_css_class(filter_box, "filter-group");
+    gtk_widget_set_valign(filter_box, GTK_ALIGN_CENTER);
+    const char* filter_names[4] = {"All", "Online", "LAN", "Remote"};
+    for (int i = 0; i < 4; ++i) {
+        GtkWidget* fb = gtk_button_new_with_label(filter_names[i]);
+        gtk_widget_add_css_class(fb, "filter-pill");
+        if (i == 0) gtk_widget_add_css_class(fb, "active");
+        g_object_set_data(G_OBJECT(fb), "filter-idx", GINT_TO_POINTER(i));
+        g_signal_connect(fb, "clicked", G_CALLBACK(on_filter_clicked), st);
+        st->filter_btns[i] = fb;
+        gtk_box_append(GTK_BOX(filter_box), fb);
+    }
+    gtk_box_append(GTK_BOX(cp_hdr), filter_box);
+
+    st->search_entry = gtk_entry_new();
+    gtk_widget_add_css_class(st->search_entry, "search-entry");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(st->search_entry), "Search");
+    gtk_entry_set_icon_from_icon_name(GTK_ENTRY(st->search_entry), GTK_ENTRY_ICON_PRIMARY, "system-search-symbolic");
+    gtk_entry_set_icon_activatable(GTK_ENTRY(st->search_entry), GTK_ENTRY_ICON_PRIMARY, FALSE);
+    gtk_widget_set_size_request(st->search_entry, 140, -1);
+    gtk_widget_set_hexpand(st->search_entry, TRUE);
+    gtk_widget_set_valign(st->search_entry, GTK_ALIGN_CENTER);
+    g_signal_connect(st->search_entry, "changed", G_CALLBACK(on_search_changed), st);
+    gtk_box_append(GTK_BOX(cp_hdr), st->search_entry);
+
+    GtkWidget* qc_toggle_btn = gtk_button_new_with_label("+ Quick Connect");
+    gtk_widget_add_css_class(qc_toggle_btn, "top-qc-btn");
+    gtk_widget_set_valign(qc_toggle_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(qc_toggle_btn, "clicked", G_CALLBACK(on_toggle_quick_connect_clicked), st);
+    gtk_box_append(GTK_BOX(cp_hdr), qc_toggle_btn);
     gtk_box_append(GTK_BOX(dev_page), cp_hdr);
 
-    GtkWidget* disc_scroll = gtk_scrolled_window_new();
-    gtk_widget_set_size_request(disc_scroll, -1, 150);
-    st->disc_list = gtk_list_box_new();
-    g_signal_connect(st->disc_list, "row-activated", G_CALLBACK(on_disc_row_activated), st);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(disc_scroll), st->disc_list);
-    gtk_box_append(GTK_BOX(dev_page), disc_scroll);
-
-    GtkWidget* ccard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+    // Collapsible Quick Connect Drawer Card (balanced 4x4 grid)
+    GtkWidget* ccard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(ccard, "card-surface");
+    st->quick_connect_box = ccard;
     GtkWidget* ccols = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 16);
     gtk_box_set_homogeneous(GTK_BOX(ccols), TRUE);
 
@@ -1760,6 +3553,12 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_entry_set_placeholder_text(GTK_ENTRY(st->client_pin_entry), "6-digit PIN");
     gtk_box_append(GTK_BOX(cleft), make_labeled_row("Access PIN", st->client_pin_entry));
 
+    st->client_audio_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_audio_switch, "audio-switch");
+    gtk_widget_set_valign(st->client_audio_switch, GTK_ALIGN_CENTER);
+    gtk_switch_set_active(GTK_SWITCH(st->client_audio_switch), TRUE);
+    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Receive Audio", st->client_audio_switch));
+
     GtkWidget* cright = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     const char* cli_codecs[] = {"H.264", "HEVC (H.265)", nullptr};
     st->client_codec_dd = gtk_drop_down_new_from_strings(cli_codecs);
@@ -1772,33 +3571,110 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->client_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 5, 60, 5);
     gtk_range_set_value(GTK_RANGE(st->client_bitrate_scale), 15);
     gtk_widget_set_size_request(st->client_bitrate_scale, 130, -1);
-    gtk_scale_set_draw_value(GTK_SCALE(st->client_bitrate_scale), TRUE);
-    gtk_scale_set_value_pos(GTK_SCALE(st->client_bitrate_scale), GTK_POS_RIGHT);
-    gtk_box_append(GTK_BOX(cright), make_labeled_row("Bitrate (Mbps)", st->client_bitrate_scale));
+    gtk_scale_set_draw_value(GTK_SCALE(st->client_bitrate_scale), FALSE);
+    g_signal_connect(st->client_bitrate_scale, "value-changed", G_CALLBACK(on_client_bitrate_changed), st);
+    gtk_box_append(GTK_BOX(cright),
+                   make_labeled_row("Bitrate (15 Mbps)", st->client_bitrate_scale, &st->client_bitrate_label));
 
-    st->client_audio_switch = gtk_switch_new();
-    gtk_widget_add_css_class(st->client_audio_switch, "audio-switch");
-    gtk_switch_set_active(GTK_SWITCH(st->client_audio_switch), TRUE);
-    gtk_box_append(GTK_BOX(cright), make_labeled_row("Receive Audio", st->client_audio_switch));
+    GtkWidget* proto_lbl = gtk_label_new("Direct UDP · ChaCha20");
+    gtk_widget_add_css_class(proto_lbl, "mono-info");
+    gtk_widget_set_valign(proto_lbl, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(cright), make_labeled_row("Transport", proto_lbl));
 
     gtk_box_append(GTK_BOX(ccols), cleft);
     gtk_box_append(GTK_BOX(ccols), cright);
     gtk_box_append(GTK_BOX(ccard), ccols);
 
-    GtkWidget* cfoot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    st->client_status_label = gtk_label_new("Select a LAN host or enter IP + PIN.");
+    GtkWidget* cfoot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    st->client_status_label = gtk_label_new("Enter IP + 6-digit PIN for first pairing.");
     gtk_widget_add_css_class(st->client_status_label, "subtitle");
     gtk_widget_set_halign(st->client_status_label, GTK_ALIGN_START);
+    gtk_widget_set_valign(st->client_status_label, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(st->client_status_label, TRUE);
-    GtkWidget* conn_btn = gtk_button_new_with_label("Connect (SDL3)");
+    GtkWidget* ref_btn = gtk_button_new_with_label("Scan LAN");
+    gtk_widget_add_css_class(ref_btn, "action-btn");
+    g_signal_connect(ref_btn, "clicked", G_CALLBACK(on_refresh_disc_clicked), st);
+    GtkWidget* conn_btn = gtk_button_new_with_label("Connect Desktop");
     gtk_widget_add_css_class(conn_btn, "primary-btn");
     g_signal_connect(conn_btn, "clicked", G_CALLBACK(on_connect_clicked), st);
     gtk_box_append(GTK_BOX(cfoot), st->client_status_label);
+    gtk_box_append(GTK_BOX(cfoot), ref_btn);
     gtk_box_append(GTK_BOX(cfoot), conn_btn);
     gtk_box_append(GTK_BOX(ccard), cfoot);
-
+    gtk_widget_set_visible(ccard, FALSE);
     gtk_box_append(GTK_BOX(dev_page), ccard);
+
+    // 2-Column Scrolled Device Card Grid
+    GtkWidget* cards_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(cards_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    gtk_widget_set_vexpand(cards_scroll, TRUE);
+    st->devices_flowbox = gtk_flow_box_new();
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 2);
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(st->devices_flowbox), 2);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(st->devices_flowbox), 14);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(st->devices_flowbox), 14);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(st->devices_flowbox), TRUE);
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(st->devices_flowbox), GTK_SELECTION_NONE);
+    gtk_widget_set_valign(st->devices_flowbox, GTK_ALIGN_START);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cards_scroll), st->devices_flowbox);
+    gtk_box_append(GTK_BOX(dev_page), cards_scroll);
     gtk_stack_add_named(GTK_STACK(st->stack), dev_page, "devices");
+
+    // ---------- REMOTE RELAY PAGE (Phase 1) ----------
+    GtkWidget* relay_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 14);
+    gtk_widget_set_margin_top(relay_page, 18);
+    gtk_widget_set_margin_bottom(relay_page, 16);
+    gtk_widget_set_margin_start(relay_page, 22);
+    gtk_widget_set_margin_end(relay_page, 22);
+
+    GtkWidget* rp_title = gtk_label_new("Remote Relay");
+    gtk_widget_add_css_class(rp_title, "page-title");
+    gtk_widget_set_halign(rp_title, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(relay_page), rp_title);
+
+    GtkWidget* rid_hero = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(rid_hero, "pin-hero-card");
+    GtkWidget* rid_k = gtk_label_new("YOUR REMOTE ID");
+    gtk_widget_add_css_class(rid_k, "section-k");
+    gtk_widget_set_halign(rid_k, GTK_ALIGN_START);
+    GtkWidget* rid_mid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    GtkWidget* rid_val = gtk_label_new(st->local_remote_id_str.c_str());
+    gtk_widget_add_css_class(rid_val, "metric-v");
+    gtk_widget_set_hexpand(rid_val, TRUE);
+    gtk_widget_set_halign(rid_val, GTK_ALIGN_START);
+    GtkWidget* rid_copy = gtk_button_new_with_label("Copy ID");
+    gtk_widget_add_css_class(rid_copy, "primary-btn");
+    st->relay_rid_copy_btn = rid_copy;
+    g_signal_connect(rid_copy, "clicked", G_CALLBACK(on_copy_remote_id_clicked), st);
+    gtk_box_append(GTK_BOX(rid_mid), rid_val);
+    gtk_box_append(GTK_BOX(rid_mid), rid_copy);
+    st->relay_status_label = gtk_label_new("LAN Direct UDP active. Internet P2P Relay arrives in Phase 2.");
+    gtk_widget_add_css_class(st->relay_status_label, "subtitle");
+    gtk_widget_set_halign(st->relay_status_label, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(rid_hero), rid_k);
+    gtk_box_append(GTK_BOX(rid_hero), rid_mid);
+    gtk_box_append(GTK_BOX(rid_hero), st->relay_status_label);
+    gtk_box_append(GTK_BOX(relay_page), rid_hero);
+
+    GtkWidget* nat_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(nat_card, "card-surface");
+    GtkWidget* nat_k = gtk_label_new("NETWORK & NAT TELEMETRY");
+    gtk_widget_add_css_class(nat_k, "section-k");
+    gtk_widget_set_halign(nat_k, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(nat_card), nat_k);
+    st->relay_transport_label = gtk_label_new("LAN Direct UDP · Active (Port 47989 / Discovery 47988)");
+    gtk_widget_add_css_class(st->relay_transport_label, "mono-info");
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Direct Transport", st->relay_transport_label));
+    GtkWidget* nat2 = gtk_label_new("X25519 Ephemeral + ChaCha20-Poly1305 AEAD");
+    gtk_widget_add_css_class(nat2, "mono-info");
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Encryption", nat2));
+    st->relay_server_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(st->relay_server_entry), "relay.ragudesk.net (Phase 2)");
+    gtk_editable_set_width_chars(GTK_EDITABLE(st->relay_server_entry), 28);
+    gtk_widget_set_size_request(st->relay_server_entry, 250, -1);
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Relay Endpoint (Phase 2)", st->relay_server_entry));
+    gtk_box_append(GTK_BOX(relay_page), nat_card);
+    gtk_stack_add_named(GTK_STACK(st->stack), wrap_vertical_scroll(relay_page), "relay");
 
     // ---------- SETTINGS PAGE ----------
     GtkWidget* set_page = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
@@ -1821,12 +3697,37 @@ void on_activate(GtkApplication* app, gpointer user_data) {
 
     st->host_switch = gtk_switch_new();
     gtk_widget_add_css_class(st->host_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_switch, GTK_ALIGN_CENTER);
     g_signal_connect(st->host_switch, "state-set", G_CALLBACK(on_host_switch_state), st);
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Enable Linux Host Server", st->host_switch));
+
+    GtkWidget* s_rid = gtk_label_new(st->local_remote_id_str.c_str());
+    gtk_widget_add_css_class(s_rid, "mono-info");
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Device Remote ID", s_rid));
+
+    std::string mac_s = novadesk::get_local_primary_mac();
+    GtkWidget* s_mac = gtk_label_new(mac_s.empty() ? "Unavailable" : mac_s.c_str());
+    gtk_widget_add_css_class(s_mac, "mono-info");
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Wake-on-LAN MAC", s_mac));
 
     st->settings_vdisp_label = gtk_label_new("Checking VKMS...");
     gtk_widget_add_css_class(st->settings_vdisp_label, "mono-info");
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Virtual Display Backend", st->settings_vdisp_label));
+
+    GtkWidget* uhid_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    st->settings_uhid_label = gtk_label_new("Checking...");
+    gtk_widget_add_css_class(st->settings_uhid_label, "status-needed");
+    gtk_label_set_wrap(GTK_LABEL(st->settings_uhid_label), TRUE);
+    gtk_label_set_max_width_chars(GTK_LABEL(st->settings_uhid_label), 38);
+    gtk_label_set_xalign(GTK_LABEL(st->settings_uhid_label), 1.0f);
+    gtk_widget_set_valign(st->settings_uhid_label, GTK_ALIGN_CENTER);
+    st->settings_uhid_enable_btn = gtk_button_new_with_label("Enable DualSense");
+    gtk_widget_add_css_class(st->settings_uhid_enable_btn, "compact-coral-btn");
+    gtk_widget_set_valign(st->settings_uhid_enable_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(st->settings_uhid_enable_btn, "clicked", G_CALLBACK(on_enable_dualsense_clicked), st);
+    gtk_box_append(GTK_BOX(uhid_ctrl), st->settings_uhid_label);
+    gtk_box_append(GTK_BOX(uhid_ctrl), st->settings_uhid_enable_btn);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Native Gamepad & DualSense (/dev/uhid)", uhid_ctrl));
 
     GtkWidget* dl_btn = gtk_button_new_with_label("Open ~/Downloads/RaguDesk");
     gtk_widget_add_css_class(dl_btn, "action-btn");
@@ -1836,6 +3737,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     GtkWidget* trust_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
     st->settings_trusted_label = gtk_label_new("0 paired devices");
     gtk_widget_add_css_class(st->settings_trusted_label, "mono-info");
+    gtk_widget_set_valign(st->settings_trusted_label, GTK_ALIGN_CENTER);
     GtkWidget* s_rev = gtk_button_new_with_label("Revoke All");
     gtk_widget_add_css_class(s_rev, "action-btn");
     g_signal_connect(s_rev, "clicked", G_CALLBACK(on_revoke_paired_clicked), st);
@@ -1844,25 +3746,25 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Trusted Client Pairing", trust_ctrl));
 
     gtk_box_append(GTK_BOX(set_page), scard);
-    gtk_stack_add_named(GTK_STACK(st->stack), set_page, "settings");
-    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "host");
+    gtk_stack_add_named(GTK_STACK(st->stack), wrap_vertical_scroll(set_page), "settings");
+    gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "devices");
 
-    // ================= 3. RIGHT FILE TRANSFERS DRAWER (288px) =================
+    // ================= 3. RIGHT FILE TRANSFERS & REMOTE ID DRAWER (292px) =================
     st->file_drawer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(st->file_drawer, "drawer");
-    gtk_widget_set_size_request(st->file_drawer, 288, -1);
+    gtk_widget_set_size_request(st->file_drawer, 292, -1);
 
-    GtkWidget* fd_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
-    GtkWidget* fd_titles = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
-    gtk_widget_set_hexpand(fd_titles, TRUE);
+    GtkWidget* fd_hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 7);
+    GtkWidget* fd_ico = gtk_image_new_from_icon_name("folder-download-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(fd_ico), 15);
+    gtk_widget_add_css_class(fd_ico, "drawer-hdr-icon");
+    gtk_widget_set_valign(fd_ico, GTK_ALIGN_CENTER);
+
     GtkWidget* fd_title = gtk_label_new("File Transfers");
     gtk_widget_add_css_class(fd_title, "drawer-title");
     gtk_widget_set_halign(fd_title, GTK_ALIGN_START);
-    GtkWidget* fd_sub = gtk_label_new("Historial y progreso");
-    gtk_widget_add_css_class(fd_sub, "subtitle");
-    gtk_widget_set_halign(fd_sub, GTK_ALIGN_START);
-    gtk_box_append(GTK_BOX(fd_titles), fd_title);
-    gtk_box_append(GTK_BOX(fd_titles), fd_sub);
+    gtk_widget_set_valign(fd_title, GTK_ALIGN_CENTER);
+    gtk_widget_set_hexpand(fd_title, TRUE);
 
     GtkWidget* fd_folder = gtk_button_new_from_icon_name("folder-open-symbolic");
     gtk_widget_add_css_class(fd_folder, "icon-btn");
@@ -1874,24 +3776,36 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_set_tooltip_text(fd_close, "Hide File Transfers");
     g_signal_connect(fd_close, "clicked", G_CALLBACK(on_close_drawer_clicked), st);
 
-    gtk_box_append(GTK_BOX(fd_hdr), fd_titles);
+    gtk_box_append(GTK_BOX(fd_hdr), fd_ico);
+    gtk_box_append(GTK_BOX(fd_hdr), fd_title);
     gtk_box_append(GTK_BOX(fd_hdr), fd_folder);
     gtk_box_append(GTK_BOX(fd_hdr), fd_close);
     gtk_box_append(GTK_BOX(st->file_drawer), fd_hdr);
 
     GtkWidget* tr_scroll = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(tr_scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
     gtk_widget_set_vexpand(tr_scroll, TRUE);
     st->transfers_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(tr_scroll), st->transfers_box);
     gtk_box_append(GTK_BOX(st->file_drawer), tr_scroll);
 
-    st->drawer_hint_label = gtk_label_new("E2EE SHA-256 verified transfers");
-    gtk_widget_add_css_class(st->drawer_hint_label, "subtitle");
-    gtk_widget_set_halign(st->drawer_hint_label, GTK_ALIGN_START);
-    gtk_box_append(GTK_BOX(st->file_drawer), st->drawer_hint_label);
-
-    st->drop_btn = gtk_button_new_with_label("Drag & Drop files to send...");
+    // Tall warm coral-dashed Drop Zone with centered upload icon + subtitle inside
+    st->drop_btn = gtk_button_new();
     gtk_widget_add_css_class(st->drop_btn, "drop-zone");
+    GtkWidget* drop_inner = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
+    gtk_widget_set_halign(drop_inner, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(drop_inner, GTK_ALIGN_CENTER);
+    GtkWidget* drop_ico = gtk_image_new_from_icon_name("document-send-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(drop_ico), 20);
+    gtk_widget_add_css_class(drop_ico, "drop-icon");
+    GtkWidget* drop_title = gtk_label_new("Drop files here to send");
+    gtk_widget_add_css_class(drop_title, "drop-title");
+    st->drawer_hint_label = gtk_label_new("E2EE · SHA-256 verified");
+    gtk_widget_add_css_class(st->drawer_hint_label, "drop-sub");
+    gtk_box_append(GTK_BOX(drop_inner), drop_ico);
+    gtk_box_append(GTK_BOX(drop_inner), drop_title);
+    gtk_box_append(GTK_BOX(drop_inner), st->drawer_hint_label);
+    gtk_button_set_child(GTK_BUTTON(st->drop_btn), drop_inner);
     g_signal_connect(st->drop_btn, "clicked", G_CALLBACK(on_drop_zone_clicked), st);
 
     GtkDropTarget* drop = gtk_drop_target_new(GDK_TYPE_FILE_LIST, GDK_ACTION_COPY);
@@ -1901,12 +3815,47 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_add_controller(st->drop_btn, GTK_EVENT_CONTROLLER(drop));
     gtk_box_append(GTK_BOX(st->file_drawer), st->drop_btn);
 
+    // Pinned Your Remote ID Card at bottom of Right Drawer
+    GtkWidget* drawer_rid = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_add_css_class(drawer_rid, "remote-id-card");
+    GtkWidget* drid_col = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+    gtk_widget_set_hexpand(drid_col, TRUE);
+    GtkWidget* drid_k = gtk_label_new("Your Remote ID");
+    gtk_widget_add_css_class(drid_k, "subtitle");
+    gtk_widget_set_halign(drid_k, GTK_ALIGN_START);
+    GtkWidget* drid_v = gtk_label_new(st->local_remote_id_str.c_str());
+    gtk_widget_add_css_class(drid_v, "remote-id-val");
+    gtk_widget_set_halign(drid_v, GTK_ALIGN_START);
+    gtk_box_append(GTK_BOX(drid_col), drid_k);
+    gtk_box_append(GTK_BOX(drid_col), drid_v);
+    GtkWidget* drid_copy = gtk_button_new_with_label("Copy");
+    gtk_widget_add_css_class(drid_copy, "action-btn");
+    gtk_widget_set_valign(drid_copy, GTK_ALIGN_CENTER);
+    st->drawer_rid_copy_btn = drid_copy;
+    g_signal_connect(drid_copy, "clicked", G_CALLBACK(on_copy_remote_id_clicked), st);
+    gtk_box_append(GTK_BOX(drawer_rid), drid_col);
+    gtk_box_append(GTK_BOX(drawer_rid), drid_copy);
+    gtk_box_append(GTK_BOX(st->file_drawer), drawer_rid);
+
+    // ================= 4. BOTTOM FIXED TELEMETRY STRIP (28px) =================
+    GtkWidget* bottom_bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_add_css_class(bottom_bar, "bottom-bar");
+    gtk_widget_set_size_request(bottom_bar, -1, 28);
+    st->bottom_bar_label = gtk_label_new("LAN Direct: Ready  ·  NAT: Direct UDP  ·  ChaCha20-Poly1305  ·  Port 47989");
+    gtk_widget_add_css_class(st->bottom_bar_label, "bottom-bar-lbl");
+    gtk_widget_set_hexpand(st->bottom_bar_label, TRUE);
+    gtk_widget_set_halign(st->bottom_bar_label, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(bottom_bar), st->bottom_bar_label);
+
     gtk_box_append(GTK_BOX(shell), sidebar);
     gtk_box_append(GTK_BOX(shell), st->stack);
     gtk_box_append(GTK_BOX(shell), st->file_drawer);
-    gtk_window_set_child(GTK_WINDOW(win), shell);
+    gtk_box_append(GTK_BOX(outer_vbox), shell);
+    gtk_box_append(GTK_BOX(outer_vbox), bottom_bar);
+    gtk_window_set_child(GTK_WINDOW(win), outer_vbox);
 
     seed_recent_downloads(st);
+    refresh_gamepad_permission_ui(st);
     gtk_switch_set_active(GTK_SWITCH(st->host_switch), TRUE);
     st->scanner.start([st](const std::vector<novadesk::DiscoveredHost>& list) {
         std::lock_guard<std::mutex> lk(st->disc_mu);
@@ -1941,11 +3890,17 @@ int main(int argc, char** argv) {
     g_unix_signal_add(SIGINT, on_unix_quit, &state);
     g_unix_signal_add(SIGTERM, on_unix_quit, &state);
     int rc = g_application_run(G_APPLICATION(app), argc, argv);
+    state.alive->store(false);
     if (state.quit_confirm_timer) {
         g_source_remove(state.quit_confirm_timer);
         state.quit_confirm_timer = 0;
     }
+    if (state.copy_reset_timer) {
+        g_source_remove(state.copy_reset_timer);
+        state.copy_reset_timer = 0;
+    }
     state.scanner.stop();
+    state.gamepad_host = nullptr;
     if (state.host) state.host->stop();
     g_object_unref(app);
     return rc;

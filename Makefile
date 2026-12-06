@@ -11,6 +11,7 @@ CORE_SRCS := \
 	core/video_transport.cpp \
 	core/session.cpp \
 	core/trust_store.cpp \
+	core/usbip_tunnel.cpp \
 	core/host_engine.cpp
 
 CORE_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(CORE_SRCS))
@@ -23,6 +24,7 @@ LINUX_HOST_SRCS := \
 	platform/linux/wayland_capture.cpp \
 	platform/linux/wayland_input.cpp \
 	platform/linux/linux_backend.cpp \
+	platform/linux/linux_gamepad_host.cpp \
 	platform/linux/ffmpeg_encoder.cpp \
 	platform/linux/pulse_audio.cpp
 
@@ -31,6 +33,7 @@ LINUX_HOST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_HOST_SRCS))
 LINUX_CLIENT_SRCS := \
 	platform/linux/ffmpeg_decoder.cpp \
 	platform/linux/pulse_audio.cpp \
+	platform/linux/linux_gamepad_client.cpp \
 	platform/linux/sdl3_client.cpp
 
 LINUX_CLIENT_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_CLIENT_SRCS))
@@ -70,6 +73,14 @@ $(OBJ)/platform/linux/linux_backend.o: platform/linux/linux_backend.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) -c $< -o $@
 
+$(OBJ)/platform/linux/linux_gamepad_host.o: platform/linux/linux_gamepad_host.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(OBJ)/platform/linux/linux_gamepad_client.o: platform/linux/linux_gamepad_client.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) -c $< -o $@
+
 $(OBJ)/platform/linux/ffmpeg_%.o: platform/linux/ffmpeg_%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
@@ -94,6 +105,10 @@ $(OBJ)/platform/linux/gtk4_app.o: platform/linux/gtk4_app.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(GTK4_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
 
+$(OBJ)/platform/windows/win_usbip_dualsense.o: platform/windows/win_usbip_dualsense.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
 $(BUILD)/ragudesk-host: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/linux_host_main.o
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
@@ -106,6 +121,10 @@ $(BUILD)/ragudesk: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/gtk4_ap
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
 
+$(BUILD)/ragudesk-test-dualsense: tests/test_dualsense_live.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@ $(PULSE_LIBS)
+
 $(BUILD)/test_crypto: $(CORE_OBJS) tests/test_crypto.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
@@ -114,18 +133,33 @@ $(BUILD)/test_transport: $(CORE_OBJS) tests/test_transport.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(BUILD)/test_gamepad: $(CORE_OBJS) tests/test_gamepad.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
 $(BUILD)/test_wayland_backend: $(CORE_OBJS) $(LINUX_HOST_OBJS) tests/test_wayland_backend.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+
+$(BUILD)/test_linux_gamepad: $(CORE_OBJS) $(OBJ)/platform/linux/linux_gamepad_host.o $(OBJ)/platform/linux/linux_gamepad_client.o tests/test_linux_gamepad.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $^ -o $@ $(SDL3_LIBS) $(PULSE_LIBS)
 
 $(BUILD)/test_loopback_bench: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_loopback_bench.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
 
-tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
+$(BUILD)/test_usbip_dualsense: $(CORE_OBJS) $(OBJ)/platform/windows/win_usbip_dualsense.o tests/test_usbip_dualsense.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_wayland_backend $(BUILD)/test_linux_gamepad $(BUILD)/test_loopback_bench
 	./$(BUILD)/test_crypto
 	./$(BUILD)/test_transport
+	./$(BUILD)/test_gamepad
+	./$(BUILD)/test_usbip_dualsense
 	./$(BUILD)/test_wayland_backend
+	./$(BUILD)/test_linux_gamepad
 	./$(BUILD)/test_loopback_bench
 
 macos:

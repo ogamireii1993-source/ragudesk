@@ -1,15 +1,31 @@
 #include "../core/audio_codec.hpp"
 #include "../core/keycodes.hpp"
+#include "../core/net_socket.hpp"
 #include "../core/session.hpp"
 #include "../core/trust_store.hpp"
 #include "../core/video_transport.hpp"
 
 #include <cassert>
+#ifndef _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
+#endif
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 using namespace novadesk;
@@ -85,7 +101,14 @@ int main() {
     assert(hid_to_linux_evdev(ND_KEY_LCTRL) == 29);
     assert(macos_vk_to_hid(0x00) == ND_KEY_A);
     assert(hid_to_macos_vk(ND_KEY_RETURN) == 0x24);
-    std::cout << "[PASS] HID <-> Linux evdev / macOS CGKeyCode mappings\n";
+    assert(hid_to_windows_scancode(ND_KEY_A).scan == 0x1E && !hid_to_windows_scancode(ND_KEY_A).extended);
+    assert(hid_to_windows_scancode(ND_KEY_UP).scan == 0x48 && hid_to_windows_scancode(ND_KEY_UP).extended);
+    assert(hid_to_windows_scancode(ND_KEY_RCTRL).scan == 0x1D && hid_to_windows_scancode(ND_KEY_RCTRL).extended);
+    assert(windows_scancode_to_hid(0x1E, false) == ND_KEY_A);
+    assert(windows_scancode_to_hid(0x48, true) == ND_KEY_UP);
+    assert(windows_scancode_to_hid(0x1D, true) == ND_KEY_RCTRL);
+    assert(windows_scancode_to_hid(0x1D, false) == ND_KEY_LCTRL);
+    std::cout << "[PASS] HID <-> Linux evdev / macOS CGKeyCode / Windows scancode mappings\n";
 
     // 4. Test directory listing for Remote File Manager
     std::string resolved, fs_err;
@@ -96,8 +119,15 @@ int main() {
 
     // 5. Test TrustStore persistence (host PIN, trusted clients, saved devices)
     {
-        std::string tmp_dir = "/tmp/novadesk_test_trust_" + std::to_string(static_cast<unsigned long>(::getpid()));
-        std::filesystem::remove_all(tmp_dir);
+#ifdef _WIN32
+        const unsigned long pid = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+        const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+        std::filesystem::path tmp_dir_path = std::filesystem::temp_directory_path() /
+            ("novadesk_test_trust_" + std::to_string(pid));
+        std::string tmp_dir = tmp_dir_path.string();
+        std::filesystem::remove_all(tmp_dir_path);
         set_config_dir_override(tmp_dir);
 
         std::string hid1 = load_or_create_host_id();
@@ -173,6 +203,94 @@ int main() {
             assert(mc.vdisplay < mc.vsync_start && mc.vsync_start < mc.vsync_end && mc.vsync_end < mc.vtotal);
         }
         std::cout << "[PASS] CVT-RBv2 exact even-pixel modelines (1636x1024, 1470x956, 1512x982, 2816x1762, 3840x2160)\n";
+    }
+
+    // 8. RaguDesk 1.3 Remote ID, MAC parser, SavedDevice v1.3 + legacy 7-col TSV, BMP thumbnails
+    {
+        std::string rid1 = format_remote_id("abc123def456");
+        std::string rid2 = format_remote_id("abc123def456");
+        std::string rid_empty = format_remote_id("");
+        assert(rid1 == rid2);
+        assert(rid1.size() == 12);
+        assert(rid1.rfind("RD-", 0) == 0 && rid1[7] == '-');
+        assert(rid_empty.size() == 12 && rid_empty.rfind("RD-", 0) == 0);
+
+        uint8_t mac[6] = {};
+        assert(parse_mac_address("AA:BB:CC:DD:EE:FF", mac));
+        assert(mac[0] == 0xAA && mac[1] == 0xBB && mac[2] == 0xCC &&
+               mac[3] == 0xDD && mac[4] == 0xEE && mac[5] == 0xFF);
+        assert(parse_mac_address("01-23-45-67-89-ab", mac));
+        assert(mac[0] == 0x01 && mac[5] == 0xAB);
+        assert(!parse_mac_address("ZZ:00:11:22:33:44", mac));
+        assert(!parse_mac_address("12:34", mac));
+        assert(!parse_mac_address("", mac));
+
+#ifdef _WIN32
+        const unsigned long pid_v13 = static_cast<unsigned long>(::GetCurrentProcessId());
+#else
+        const unsigned long pid_v13 = static_cast<unsigned long>(::getpid());
+#endif
+        std::filesystem::path tmp_cfg = std::filesystem::temp_directory_path() /
+            ("novadesk_test_v13_" + std::to_string(pid_v13));
+        std::filesystem::remove_all(tmp_cfg);
+        std::filesystem::create_directories(tmp_cfg);
+        set_config_dir_override(tmp_cfg.string());
+
+        // Legacy 7-column saved_devices.conf backward compatibility
+        {
+            std::ofstream ofs(tmp_cfg / "saved_devices.conf", std::ios::trunc);
+            ofs << "legacy-host-1\tLegacyBox\tLinux\t192.168.1.50\t47989\t1700000000\tdeadbeef00\n";
+        }
+        auto legacy_list = list_saved_devices();
+        assert(legacy_list.size() == 1);
+        assert(legacy_list[0].host_id == "legacy-host-1");
+        assert(legacy_list[0].port == 47989);
+        assert(legacy_list[0].token == "deadbeef00");
+        assert(legacy_list[0].route_mode == "lan");
+
+        // Extended 12-column round-trip
+        SavedDevice d;
+        d.host_id = "__test_v13_device__";
+        d.hostname = "RaguWorkstation";
+        d.os_name = "Linux";
+        d.ip = "192.168.1.77";
+        d.token = "tok123456";
+        d.port = 47989;
+        d.last_connected = 1796500000ULL;
+        d.mac_address = "10:20:30:40:50:60";
+        d.encoder = "VAAPI HEVC";
+        d.width = 2560;
+        d.height = 1440;
+        d.route_mode = "lan";
+        upsert_saved_device(d);
+
+        SavedDevice loaded;
+        assert(find_saved_device("__test_v13_device__", loaded));
+        assert(loaded.mac_address == "10:20:30:40:50:60");
+        assert(loaded.encoder == "VAAPI HEVC");
+        assert(loaded.width == 2560 && loaded.height == 1440);
+        assert(loaded.route_mode == "lan");
+        remove_saved_device("__test_v13_device__");
+        assert(!find_saved_device("__test_v13_device__", loaded));
+
+        // 320x180 24-bit BMP thumbnail generation
+        std::vector<uint8_t> bgra(16 * 16 * 4, 0x7F);
+        assert(save_device_thumbnail_bmp("__test_v13_thumb__", bgra.data(), 16, 16, 16 * 4, 320, 180));
+        assert(has_device_thumbnail("__test_v13_thumb__"));
+        std::string tp = device_thumbnail_path("__test_v13_thumb__");
+        std::ifstream tif(tp, std::ios::binary | std::ios::ate);
+        assert(tif.good());
+        auto sz = tif.tellg();
+        assert(sz == 54 + 320 * 180 * 3);
+        tif.seekg(0);
+        char magic[2] = {};
+        tif.read(magic, 2);
+        assert(magic[0] == 'B' && magic[1] == 'M');
+
+        set_config_dir_override("");
+        std::filesystem::remove_all(tmp_cfg);
+
+        std::cout << "[PASS] v1.3 Remote ID, MAC parser, SavedDevice round-trip + legacy 7-col TSV, 320x180 BMP thumbnail\n";
     }
 
     std::cout << "ALL TRANSPORT TESTS PASSED\n";

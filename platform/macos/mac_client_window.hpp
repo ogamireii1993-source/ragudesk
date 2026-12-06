@@ -20,6 +20,7 @@ struct MacConnectOptions {
 @interface NDStreamWindowController : NSWindowController <NSWindowDelegate>
 
 @property(nonatomic, copy) void (^onDevicePaired)(void);
+@property(nonatomic, copy) void (^onThumbnailSaved)(void);
 @property(nonatomic, copy) void (^onTransferProgress)(uint32_t transferId,
                                                      NSString* filename,
                                                      NSString* fullPath,

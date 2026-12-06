@@ -1,0 +1,186 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include "../../core/host_engine.hpp"
+#include "../../core/net_socket.hpp"
+#include "win_clipboard.hpp"
+#include "win_dxgi_capture.hpp"
+#include "win_gamepad_host.hpp"
+#include "win_input.hpp"
+#include "win_mf_encoder.hpp"
+#include "win_wasapi_audio.hpp"
+
+#include <windows.h>
+#include <objbase.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace {
+
+std::atomic<bool> g_quit{false};
+
+BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+        case CTRL_SHUTDOWN_EVENT:
+            g_quit = true;
+            return TRUE;
+        default:
+            return FALSE;
+    }
+}
+
+void print_help() {
+    std::cout << "RaguDesk 1.3 Windows Native Host (DXGI + Media Foundation + WASAPI)\n"
+              << "Usage: ragudesk-host [options]\n"
+              << "  --pin <6digits|random>  Set host PIN (default: persistent saved PIN)\n"
+              << "  --port <port>           Control TCP port (default 47989, UDP = port+1)\n"
+              << "  --fps <30..144>         Target FPS (default 60)\n"
+              << "  --bitrate <Mbps>        Target bitrate in Mbps (default 15)\n"
+              << "  --codec <h264|hevc|sw>  Video codec (default h264; sw forces software MFT)\n"
+              << "  --display <idx>         Monitor index (default 0)\n"
+              << "  --res <WxH>             Override capture resolution (e.g. 1920x1080)\n"
+              << "  --no-audio              Disable WASAPI loopback audio\n"
+              << "  --no-encrypt            Disable X25519 + ChaCha20-Poly1305 encryption\n"
+              << "  -h, --help              Show this help\n";
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    SetConsoleOutputCP(CP_UTF8);
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool com_init = SUCCEEDED(com_hr);
+
+    novadesk::HostOptions opts;
+    opts.os_name = "windows";
+    opts.virtual_display_mode = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--pin" && i + 1 < argc) {
+            std::string p = argv[++i];
+            if (p != "random") opts.pin = p;
+        } else if (arg == "--port" && i + 1 < argc) {
+            opts.tcp_port = static_cast<uint16_t>(std::atoi(argv[++i]));
+            opts.udp_port = static_cast<uint16_t>(opts.tcp_port + 1);
+        } else if (arg == "--fps" && i + 1 < argc) {
+            opts.default_fps = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (arg == "--bitrate" && i + 1 < argc) {
+            opts.default_bitrate_kbps = static_cast<uint32_t>(std::atoi(argv[++i]) * 1000);
+        } else if (arg == "--display" && i + 1 < argc) {
+            opts.display_index = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (arg == "--res" && i + 1 < argc) {
+            std::string rs = argv[++i];
+            size_t x = rs.find('x');
+            if (x != std::string::npos) {
+                int w = std::atoi(rs.substr(0, x).c_str());
+                int h = std::atoi(rs.substr(x + 1).c_str());
+                if (w > 0 && h > 0) {
+                    opts.override_width = static_cast<uint16_t>(w);
+                    opts.override_height = static_cast<uint16_t>(h);
+                    novadesk::sanitize_stream_resolution(opts.override_width, opts.override_height);
+                }
+            }
+        } else if (arg == "--codec" && i + 1 < argc) {
+            std::string c = argv[++i];
+            if (c == "hevc") {
+                opts.default_codec = novadesk::VideoCodec::HEVC;
+            } else if (c == "sw" || c == "x264") {
+                opts.default_codec = novadesk::VideoCodec::H264;
+                opts.prefer_hw = false;
+            } else {
+                opts.default_codec = novadesk::VideoCodec::H264;
+            }
+        } else if (arg == "--no-audio") {
+            opts.enable_audio = false;
+        } else if (arg == "--no-encrypt") {
+            opts.encrypt = false;
+        } else if (arg == "-h" || arg == "--help") {
+            print_help();
+            if (com_init) CoUninitialize();
+            return 0;
+        }
+    }
+
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+
+    auto cap = std::make_unique<novadesk::WinDxgiCapture>();
+    auto enc = std::make_unique<novadesk::WinMfEncoder>();
+    auto inp = std::make_unique<novadesk::WinInputInjector>();
+    auto aud = std::make_unique<novadesk::WinWasapiCapture>();
+    auto clip = std::make_unique<novadesk::WinClipboard>();
+
+    auto disps = cap->list_displays();
+    novadesk::HostEngine engine(std::move(cap), std::move(enc),
+                                std::move(inp), std::move(aud),
+                                std::move(clip));
+    engine.on_log = [](const std::string& m) {
+        std::cout << "[RaguDesk-Host] " << m << std::endl;
+    };
+
+    auto gamepad = std::make_unique<novadesk::WinGamepadHost>();
+    gamepad->set_log_callback([](const std::string& m) {
+        std::cout << "[RaguDesk-Gamepad] " << m << std::endl;
+    });
+    engine.set_gamepad_host(std::move(gamepad));
+
+    if (!engine.start(opts)) {
+        std::cerr << "Failed to start RaguDesk Windows Host\n";
+        if (com_init) CoUninitialize();
+        return 1;
+    }
+
+    auto ips = novadesk::get_local_lan_ips();
+    auto drv = novadesk::WinGamepadHost::query_driver_status();
+    std::cout << "\n=============================================\n"
+              << "  RaguDesk 1.3 Windows Host Ready (Native)\n"
+              << "=============================================\n"
+              << "  Hostname : " << novadesk::get_local_hostname() << "\n"
+              << "  LAN IP   : " << (ips.empty() ? "127.0.0.1" : ips[0]) << "\n"
+              << "  TCP/UDP  : " << opts.tcp_port << " / " << opts.udp_port << "\n"
+              << "  PIN      : " << engine.pin() << "\n"
+              << "  Displays : " << disps.size() << " ("
+              << (disps.empty() ? 0 : disps[0].width) << "x"
+              << (disps.empty() ? 0 : disps[0].height) << ")\n"
+              << "  Gamepad  : usbip-win2=" << (drv.usbip_win2_installed ? "Installed" : "Missing")
+              << " | ViGEmBus=" << (drv.vigem_installed ? "Installed" : "Missing") << "\n"
+              << "  Security : " << (opts.encrypt ? "X25519 + ChaCha20-Poly1305" : "Disabled") << "\n"
+              << "=============================================\n"
+              << "Press Ctrl+C to stop.\n" << std::endl;
+
+    auto last_stat = std::chrono::steady_clock::now();
+    while (!g_quit.load()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_stat >= std::chrono::seconds(5)) {
+            last_stat = now;
+            auto st = engine.stats();
+            if (st.client_connected) {
+                std::cout << "[Stats] client=" << st.client_addr
+                          << " fps=" << st.current_fps
+                          << " cap=" << (st.capture_us / 1000.0) << "ms"
+                          << " enc=" << (st.encode_us / 1000.0) << "ms"
+                          << " bitrate=" << (st.bitrate_kbps / 1000.0) << "Mbps"
+                          << " retr=" << st.packet_retransmits
+                          << " (" << st.encoder_name << ")" << std::endl;
+            }
+        }
+    }
+
+    engine.stop();
+    if (com_init) CoUninitialize();
+    return 0;
+}

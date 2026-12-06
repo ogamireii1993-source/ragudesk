@@ -20,9 +20,12 @@ struct DiscoveredHost {
     std::string os_name;
     std::string encoder;
     std::string host_id;
+    std::string mac_address;
     uint16_t tcp_port = kControlPort;
     uint16_t width = 0;
     uint16_t height = 0;
+    double rtt_ms = 0.0;
+    std::vector<double> rtt_history;
     std::chrono::steady_clock::time_point last_seen;
 };
 
@@ -42,9 +45,10 @@ public:
 
 private:
     void run();
-    std::vector<uint8_t> build_announce_packet();
+    std::vector<uint8_t> build_announce_packet(uint64_t echo_probe_ts_us = 0);
 
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> last_probe_ts_us_{0};
     std::thread thread_;
     UdpSocket sock_;
 
@@ -54,6 +58,7 @@ private:
     std::string os_name_;
     std::string encoder_;
     std::string host_id_;
+    std::string mac_address_;
     uint16_t width_ = 0;
     uint16_t height_ = 0;
 };
@@ -72,6 +77,7 @@ private:
     void run();
 
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> last_probe_ts_us_{0};
     std::thread thread_;
     UdpSocket sock_;
     std::mutex mu_;
