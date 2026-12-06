@@ -34,11 +34,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -56,18 +59,23 @@ using Microsoft::WRL::ComPtr;
 constexpr UINT kMsgTrayIcon = WM_APP + 200;
 constexpr UINT kMsgUiWakeup = WM_APP + 201;
 constexpr UINT_PTR kRefreshTimerId = 1;
+constexpr UINT_PTR kCaretTimerId = 2;
 
 constexpr UINT kTrayCmdShow = 1001;
 constexpr UINT kTrayCmdExit = 1002;
 
-constexpr int kEditSearchId = 2001;
-constexpr int kEditQcHostId = 2002;
-constexpr int kEditQcPortId = 2003;
-constexpr int kEditQcPinId = 2004;
-constexpr int kEditModalPinId = 2005;
-constexpr int kEditRelayHostId = 2006;
-constexpr int kEditRelayPortId = 2007;
-constexpr int kEditRelayPinId = 2008;
+enum class TextFieldId : int {
+    None = 0,
+    Search,
+    QcHost,
+    QcPort,
+    QcPin,
+    ModalPin,
+    RelayHost,
+    RelayPort,
+    RelayPin,
+    Count
+};
 
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 
@@ -216,20 +224,19 @@ void copy_text_to_clipboard(HWND hwnd, const std::string& text) {
     CloseClipboard();
 }
 
-std::string get_edit_text_utf8(HWND h) {
-    if (!h) return {};
-    int len = GetWindowTextLengthW(h);
-    if (len <= 0) return {};
-    std::wstring w(static_cast<size_t>(len) + 1, L'\0');
-    GetWindowTextW(h, w.data(), len + 1);
-    w.resize(static_cast<size_t>(len));
-    return wide_to_utf8(w);
-}
-
-void set_edit_text_utf8(HWND h, const std::string& s) {
-    if (!h) return;
-    std::wstring w = utf8_to_wide(s);
-    SetWindowTextW(h, w.c_str());
+std::wstring read_text_from_clipboard(HWND hwnd) {
+    if (!OpenClipboard(hwnd)) return {};
+    std::wstring out;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const auto* p = static_cast<const wchar_t*>(GlobalLock(h));
+        if (p) {
+            out = p;
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
 }
 
 enum class NavPage {
@@ -321,6 +328,7 @@ enum class ActionId {
     ToggleAudio,
     ToggleEncrypt,
     ToggleAutostart,
+    FocusField,
 };
 
 struct HitTarget {
@@ -385,17 +393,12 @@ struct AppState {
     bool relay_usbip_listening = false;
     uint16_t relay_usbip_port = 0;
 
-    // Child EDIT controls
-    HWND edit_search = nullptr;
-    HWND edit_qc_host = nullptr;
-    HWND edit_qc_port = nullptr;
-    HWND edit_qc_pin = nullptr;
-    HWND edit_modal_pin = nullptr;
-    HWND edit_relay_host = nullptr;
-    HWND edit_relay_port = nullptr;
-    HWND edit_relay_pin = nullptr;
-    HBRUSH edit_bg_brush = nullptr;
-    HFONT edit_font = nullptr;
+    // Pure Direct2D text fields
+    std::array<std::wstring, static_cast<size_t>(TextFieldId::Count)> field_text{};
+    TextFieldId focused_field = TextFieldId::None;
+    size_t caret_pos = 0;
+    bool select_all = false;
+    bool caret_visible = true;
 
     // Tray icon
     NOTIFYICONDATAW nid{};
@@ -414,6 +417,7 @@ struct AppState {
     ComPtr<IDWriteTextFormat> fmt_small;
     ComPtr<IDWriteTextFormat> fmt_mono;
     ComPtr<IDWriteTextFormat> fmt_pin;
+    ComPtr<IDWriteTextFormat> fmt_modal_pin;
     ComPtr<IDWriteTextFormat> fmt_btn;
     ComPtr<IDWriteTextFormat> fmt_kicker;
 
@@ -761,62 +765,44 @@ void send_file_to_active_peer(AppState* st, const std::string& path) {
     }
 }
 
-void create_edit_controls(AppState* st) {
-    auto make_edit = [&](int id, const wchar_t* init_txt, bool password = false) -> HWND {
-        DWORD style = WS_CHILD | ES_AUTOHSCROLL | (password ? ES_PASSWORD : 0);
-        HWND h = CreateWindowExW(
-            0, L"EDIT", init_txt, style,
-            0, 0, 100, 24, st->hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-            st->hinst, nullptr);
-        if (st->edit_font) {
-            SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(st->edit_font), TRUE);
-        }
-        return h;
-    };
-
-    st->edit_search = make_edit(kEditSearchId, L"");
-    SendMessageW(st->edit_search, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Search devices or IP..."));
-
-    st->edit_qc_host = make_edit(kEditQcHostId, L"");
-    SendMessageW(st->edit_qc_host, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Host IP (e.g. 192.168.1.50)"));
-
-    st->edit_qc_port = make_edit(kEditQcPortId, L"47989");
-    st->edit_qc_pin = make_edit(kEditQcPinId, L"", true);
-    SendMessageW(st->edit_qc_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6-digit PIN"));
-
-    st->edit_modal_pin = make_edit(kEditModalPinId, L"", true);
-    SendMessageW(st->edit_modal_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"Enter 6-digit PIN"));
-
-    st->edit_relay_host = make_edit(kEditRelayHostId, L"");
-    SendMessageW(st->edit_relay_host, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"WAN IP / Relay Host"));
-
-    st->edit_relay_port = make_edit(kEditRelayPortId, L"47989");
-    st->edit_relay_pin = make_edit(kEditRelayPinId, L"", true);
-    SendMessageW(st->edit_relay_pin, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"6-digit PIN"));
+std::string get_field_utf8(const AppState* st, TextFieldId id) {
+    if (!st) return {};
+    size_t idx = static_cast<size_t>(id);
+    if (idx == 0 || idx >= st->field_text.size()) return {};
+    return wide_to_utf8(st->field_text[idx]);
 }
 
-void place_edit_dip(AppState* st, HWND h, float x, float y, float w, float h_dip, bool show) {
-    if (!h) return;
-    if (!show) {
-        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-        return;
-    }
-    int px = static_cast<int>(std::lround(x * st->scale));
-    int py = static_cast<int>(std::lround(y * st->scale));
-    int pw = std::max(10, static_cast<int>(std::lround(w * st->scale)));
-    int ph = std::max(16, static_cast<int>(std::lround(h_dip * st->scale)));
-    MoveWindow(h, px, py, pw, ph, TRUE);
-    if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOW);
+bool is_digit_only_field(TextFieldId id) {
+    return id == TextFieldId::QcPort || id == TextFieldId::RelayPort;
 }
 
-void hide_all_edits(AppState* st) {
-    HWND edits[] = {
-        st->edit_search, st->edit_qc_host, st->edit_qc_port, st->edit_qc_pin,
-        st->edit_modal_pin, st->edit_relay_host, st->edit_relay_port, st->edit_relay_pin,
-    };
-    for (HWND h : edits) {
-        if (h && IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+bool is_pin_field(TextFieldId id) {
+    return id == TextFieldId::ModalPin || id == TextFieldId::QcPin || id == TextFieldId::RelayPin;
+}
+
+size_t max_len_for_field(TextFieldId id) {
+    if (is_digit_only_field(id)) return 5;
+    if (is_pin_field(id)) return 32;
+    return 128;
+}
+
+void sync_field_side_effects(AppState* st, TextFieldId id) {
+    if (!st) return;
+    if (id == TextFieldId::Search) {
+        st->search_query = wide_to_utf8(st->field_text[static_cast<size_t>(TextFieldId::Search)]);
+        st->center_scroll_y = 0.0f;
+    } else if (id == TextFieldId::ModalPin) {
+        st->pin_modal_error.clear();
     }
+}
+
+void focus_text_field(AppState* st, TextFieldId id) {
+    if (!st) return;
+    st->focused_field = id;
+    size_t idx = static_cast<size_t>(id);
+    st->caret_pos = (idx > 0 && idx < st->field_text.size()) ? st->field_text[idx].size() : 0;
+    st->select_all = false;
+    st->caret_visible = true;
 }
 
 bool ensure_d2d_resources(AppState* st) {
@@ -852,6 +838,7 @@ bool ensure_d2d_resources(AppState* st) {
         mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_small);
         mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_mono);
         mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_BOLD, 20.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_pin);
+        mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_BOLD, 17.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_modal_pin);
         mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_btn);
         mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 10.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_kicker);
     }
@@ -920,18 +907,92 @@ void draw_button(AppState* st, const D2D1_RECT_F& r, const std::wstring& text,
     }
 }
 
-void draw_edit_box_chrome(AppState* st, float x, float y, float w, float h, const wchar_t* label = nullptr) {
-    ComPtr<ID2D1SolidColorBrush> br_bg, br_bdr, br_lbl;
+void draw_text_field(AppState* st, TextFieldId id, float x, float y, float w, float h,
+                     const wchar_t* placeholder, const wchar_t* label = nullptr,
+                     bool large_pin = false) {
+    D2D1_RECT_F box = D2D1::RectF(x, y, x + w, y + h);
+    int hit_idx = static_cast<int>(st->hits.size());
+    st->hits.push_back({box, ActionId::FocusField, static_cast<int>(id)});
+
+    bool focused = (st->focused_field == id);
+    bool hovered = (st->hovered_hit == hit_idx);
+
+    ComPtr<ID2D1SolidColorBrush> br_bg, br_bdr, br_lbl, br_txt, br_ph, br_sel, br_caret;
     st->rt->CreateSolidColorBrush(col(0x0E131C, 1.0f), &br_bg);
-    st->rt->CreateSolidColorBrush(col(0xFFFFFF, 0.14f), &br_bdr);
+    st->rt->CreateSolidColorBrush(
+        focused ? col(0xF47A60, 0.92f) : col(0xFFFFFF, hovered ? 0.24f : 0.14f), &br_bdr);
     st->rt->CreateSolidColorBrush(col(0x94A3B8, 1.0f), &br_lbl);
+    st->rt->CreateSolidColorBrush(col(0xF8FAFC, 1.0f), &br_txt);
+    st->rt->CreateSolidColorBrush(col(0x64748B, 1.0f), &br_ph);
+    st->rt->CreateSolidColorBrush(col(0xF47A60, 0.28f), &br_sel);
+    st->rt->CreateSolidColorBrush(col(0xF47A60, 1.0f), &br_caret);
+
     if (label && *label && st->fmt_small) {
         st->rt->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)),
                           st->fmt_small.Get(), D2D1::RectF(x, y - 16.0f, x + w, y), br_lbl.Get());
     }
-    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), 7.0f, 7.0f);
+
+    D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(box, 7.0f, 7.0f);
     st->rt->FillRoundedRectangle(rr, br_bg.Get());
-    st->rt->DrawRoundedRectangle(rr, br_bdr.Get(), 1.0f);
+    st->rt->DrawRoundedRectangle(rr, br_bdr.Get(), focused ? 1.5f : 1.0f);
+
+    const std::wstring& val = st->field_text[static_cast<size_t>(id)];
+    IDWriteTextFormat* fmt = large_pin ? st->fmt_modal_pin.Get() : st->fmt_body.Get();
+    if (!fmt || !st->dwrite) return;
+
+    float pad_l = 10.0f;
+    float inner_w = std::max(8.0f, w - pad_l * 2.0f);
+    D2D1_RECT_F clip_r = D2D1::RectF(x + pad_l - 2.0f, y + 2.0f, x + w - pad_l + 2.0f, y + h - 2.0f);
+    st->rt->PushAxisAlignedClip(clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    ComPtr<IDWriteTextLayout> layout;
+    st->dwrite->CreateTextLayout(val.c_str(), static_cast<UINT32>(val.size()),
+                                 fmt, inner_w, h, &layout);
+    if (layout) {
+        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        layout->SetTrimming(nullptr, nullptr);
+    }
+
+    if (focused && st->select_all && !val.empty() && layout) {
+        DWRITE_TEXT_METRICS tm{};
+        if (SUCCEEDED(layout->GetMetrics(&tm))) {
+            D2D1_RECT_F sel_r = D2D1::RectF(x + pad_l, y + 5.0f,
+                                            std::min(x + w - pad_l, x + pad_l + tm.widthIncludingTrailingWhitespace),
+                                            y + h - 5.0f);
+            st->rt->FillRectangle(sel_r, br_sel.Get());
+        }
+    }
+
+    if (val.empty()) {
+        if (placeholder && *placeholder) {
+            D2D1_RECT_F tr = D2D1::RectF(x + pad_l, y, x + w - pad_l, y + h);
+            st->rt->DrawTextW(placeholder, static_cast<UINT32>(std::wcslen(placeholder)),
+                              st->fmt_body.Get(), tr, br_ph.Get());
+        }
+    } else if (layout) {
+        st->rt->DrawTextLayout(D2D1::Point2F(x + pad_l, y), layout.Get(), br_txt.Get());
+    }
+
+    if (focused && st->caret_visible) {
+        float cx = x + pad_l;
+        if (layout && !val.empty()) {
+            size_t pos = std::min(st->caret_pos, val.size());
+            FLOAT hx = 0.0f, hy = 0.0f;
+            DWRITE_HIT_TEST_METRICS htm{};
+            if (pos > 0 && pos == val.size()) {
+                if (SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(pos - 1), TRUE, &hx, &hy, &htm))) {
+                    cx += hx;
+                }
+            } else if (SUCCEEDED(layout->HitTestTextPosition(static_cast<UINT32>(pos), FALSE, &hx, &hy, &htm))) {
+                cx += hx;
+            }
+        }
+        cx = std::clamp(cx, x + pad_l, x + w - pad_l);
+        st->rt->DrawLine(D2D1::Point2F(cx, y + 6.0f), D2D1::Point2F(cx, y + h - 6.0f),
+                         br_caret.Get(), 1.5f);
+    }
+
+    st->rt->PopAxisAlignedClip();
 }
 
 void render_ui(AppState* st) {
@@ -1148,7 +1209,6 @@ void render_ui(AppState* st) {
     // =========================================================================
     // 3. CENTER PANE
     // =========================================================================
-    hide_all_edits(st);
     st->rt->PushAxisAlignedClip(D2D1::RectF(center_x, 0, center_x + center_w, body_h),
                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
@@ -1181,9 +1241,7 @@ void render_ui(AppState* st) {
         }
         float search_x = fx + 8.0f;
         float search_w = std::max(120.0f, cx0 + cw - search_x);
-        draw_edit_box_chrome(st, search_x, y, search_w, 28.0f);
-        place_edit_dip(st, st->edit_search, search_x + 8.0f, y + 4.0f, search_w - 16.0f, 20.0f,
-                       !st->pin_modal_open && y >= -10.0f);
+        draw_text_field(st, TextFieldId::Search, search_x, y, search_w, 28.0f, L"Search devices or IP...");
         y += 40.0f;
 
         // Inline Quick Connect panel
@@ -1201,16 +1259,16 @@ void render_ui(AppState* st) {
             float btn_w = 104.0f;
             float host_w = std::max(120.0f, cw - 28.0f - pin_w - port_w - btn_w - 30.0f);
 
-            draw_edit_box_chrome(st, qx, qy, host_w, 32.0f, L"Host / IP");
-            place_edit_dip(st, st->edit_qc_host, qx + 8.0f, qy + 6.0f, host_w - 16.0f, 20.0f, !st->pin_modal_open);
+            draw_text_field(st, TextFieldId::QcHost, qx, qy, host_w, 32.0f,
+                            L"Host IP (e.g. 192.168.1.50)", L"Host / IP");
 
             float px2 = qx + host_w + 10.0f;
-            draw_edit_box_chrome(st, px2, qy, port_w, 32.0f, L"Port");
-            place_edit_dip(st, st->edit_qc_port, px2 + 8.0f, qy + 6.0f, port_w - 16.0f, 20.0f, !st->pin_modal_open);
+            draw_text_field(st, TextFieldId::QcPort, px2, qy, port_w, 32.0f,
+                            L"47989", L"Port");
 
             float px3 = px2 + port_w + 10.0f;
-            draw_edit_box_chrome(st, px3, qy, pin_w, 32.0f, L"PIN");
-            place_edit_dip(st, st->edit_qc_pin, px3 + 8.0f, qy + 6.0f, pin_w - 16.0f, 20.0f, !st->pin_modal_open);
+            draw_text_field(st, TextFieldId::QcPin, px3, qy, pin_w, 32.0f,
+                            L"6-digit PIN", L"PIN");
 
             draw_button(st, D2D1::RectF(px3 + pin_w + 10.0f, qy, px3 + pin_w + 10.0f + btn_w, qy + 32.0f),
                         L"Connect", ActionId::QuickConnectGo, -1, 1);
@@ -1516,14 +1574,14 @@ void render_ui(AppState* st) {
         float r_btn_w = 114.0f;
         float r_host_w = std::max(120.0f, cw - 32.0f - r_pin_w - r_port_w - r_btn_w - 30.0f);
 
-        draw_edit_box_chrome(st, rx0, ry0, r_host_w, 32.0f, L"Target IP / Relay Endpoint");
-        place_edit_dip(st, st->edit_relay_host, rx0 + 8.0f, ry0 + 6.0f, r_host_w - 16.0f, 20.0f, !st->pin_modal_open);
+        draw_text_field(st, TextFieldId::RelayHost, rx0, ry0, r_host_w, 32.0f,
+                        L"WAN IP / Relay Host", L"Target IP / Relay Endpoint");
         float rx1 = rx0 + r_host_w + 10.0f;
-        draw_edit_box_chrome(st, rx1, ry0, r_port_w, 32.0f, L"Port");
-        place_edit_dip(st, st->edit_relay_port, rx1 + 8.0f, ry0 + 6.0f, r_port_w - 16.0f, 20.0f, !st->pin_modal_open);
+        draw_text_field(st, TextFieldId::RelayPort, rx1, ry0, r_port_w, 32.0f,
+                        L"47989", L"Port");
         float rx2 = rx1 + r_port_w + 10.0f;
-        draw_edit_box_chrome(st, rx2, ry0, r_pin_w, 32.0f, L"PIN");
-        place_edit_dip(st, st->edit_relay_pin, rx2 + 8.0f, ry0 + 6.0f, r_pin_w - 16.0f, 20.0f, !st->pin_modal_open);
+        draw_text_field(st, TextFieldId::RelayPin, rx2, ry0, r_pin_w, 32.0f,
+                        L"6-digit PIN", L"PIN");
         draw_button(st, D2D1::RectF(rx2 + r_pin_w + 10.0f, ry0, rx2 + r_pin_w + 10.0f + r_btn_w, ry0 + 32.0f),
                     L"Connect", ActionId::RelayConnect, -1, 1);
         y += 126.0f;
@@ -1653,15 +1711,19 @@ void render_ui(AppState* st) {
     // 4. OPTIONAL PIN MODAL OVERLAY (when connecting to unpaired device)
     // =========================================================================
     if (st->pin_modal_open) {
+        // Block background hits while the modal is open
+        st->hits.clear();
+
         ComPtr<ID2D1SolidColorBrush> br_scrim;
         st->rt->CreateSolidColorBrush(col(0x05070B, 0.72f), &br_scrim);
         st->rt->FillRectangle(D2D1::RectF(0, 0, W, H), br_scrim.Get());
 
-        D2D1_RECT_F mr = D2D1::RectF((W - 360.0f) * 0.5f, (H - 186.0f) * 0.5f,
-                                     (W + 360.0f) * 0.5f, (H + 186.0f) * 0.5f);
+        D2D1_RECT_F mr = D2D1::RectF((W - 360.0f) * 0.5f, (H - 204.0f) * 0.5f,
+                                     (W + 360.0f) * 0.5f, (H + 204.0f) * 0.5f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_surface.Get());
-        ComPtr<ID2D1SolidColorBrush> br_mbdr;
+        ComPtr<ID2D1SolidColorBrush> br_mbdr, br_err;
         st->rt->CreateSolidColorBrush(col(0xF47A60, 0.55f), &br_mbdr);
+        st->rt->CreateSolidColorBrush(col(0xF87171, 1.0f), &br_err);
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_mbdr.Get(), 1.2f);
 
         std::wstring mtitle = utf8_to_wide("Pair with " + st->pin_modal_target.hostname);
@@ -1673,8 +1735,19 @@ void render_ui(AppState* st) {
                           D2D1::RectF(mr.left + 20.0f, mr.top + 42.0f, mr.right - 20.0f, mr.top + 60.0f),
                           br_sec.Get());
 
-        draw_edit_box_chrome(st, mr.left + 20.0f, mr.top + 74.0f, 320.0f, 34.0f);
-        place_edit_dip(st, st->edit_modal_pin, mr.left + 30.0f, mr.top + 81.0f, 300.0f, 20.0f, true);
+        draw_text_field(st, TextFieldId::ModalPin, mr.left + 20.0f, mr.top + 74.0f, 320.0f, 38.0f,
+                        L"Enter 6-digit PIN", nullptr, true);
+
+        if (!st->pin_modal_error.empty()) {
+            std::wstring werr = utf8_to_wide(st->pin_modal_error);
+            st->rt->DrawTextW(werr.c_str(), static_cast<UINT32>(werr.size()), st->fmt_small.Get(),
+                              D2D1::RectF(mr.left + 20.0f, mr.top + 118.0f, mr.right - 20.0f, mr.top + 140.0f),
+                              br_err.Get());
+        } else {
+            st->rt->DrawTextW(L"Type the 6-digit code shown on the remote host", 46, st->fmt_small.Get(),
+                              D2D1::RectF(mr.left + 20.0f, mr.top + 118.0f, mr.right - 20.0f, mr.top + 140.0f),
+                              br_muted.Get());
+        }
 
         draw_button(st, D2D1::RectF(mr.left + 20.0f, mr.bottom - 50.0f, mr.left + 172.0f, mr.bottom - 18.0f),
                     L"Cancel", ActionId::PinModalCancel, -1, 0);
@@ -1715,10 +1788,12 @@ void trigger_card_connect(AppState* st, const DeviceCardModel& card, const std::
     }
     st->pin_modal_open = true;
     st->pin_modal_target = card;
+    st->pin_modal_error.clear();
     st->pending_send_file = send_file;
-    set_edit_text_utf8(st->edit_modal_pin, "");
+    st->field_text[static_cast<size_t>(TextFieldId::ModalPin)].clear();
+    focus_text_field(st, TextFieldId::ModalPin);
+    SetFocus(st->hwnd);
     InvalidateRect(st->hwnd, nullptr, FALSE);
-    SetFocus(st->edit_modal_pin);
 }
 
 void execute_hit(AppState* st, const HitTarget& hit) {
@@ -1738,9 +1813,9 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             st->quick_connect_open = !st->quick_connect_open;
             break;
         case ActionId::QuickConnectGo: {
-            std::string h = get_edit_text_utf8(st->edit_qc_host);
-            std::string p_str = get_edit_text_utf8(st->edit_qc_port);
-            std::string pin = get_edit_text_utf8(st->edit_qc_pin);
+            std::string h = get_field_utf8(st, TextFieldId::QcHost);
+            std::string p_str = get_field_utf8(st, TextFieldId::QcPort);
+            std::string pin = get_field_utf8(st, TextFieldId::QcPin);
             uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
             if (h.empty()) {
                 set_bottom_status(st, "Enter host IP address to connect");
@@ -1784,17 +1859,26 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             break;
         case ActionId::PinModalCancel:
             st->pin_modal_open = false;
+            st->pin_modal_error.clear();
             st->pending_send_file.clear();
+            st->focused_field = TextFieldId::None;
             break;
         case ActionId::PinModalConnect: {
-            std::string pin = get_edit_text_utf8(st->edit_modal_pin);
-            if (!pin.empty()) {
-                auto target = st->pin_modal_target;
-                auto send_f = st->pending_send_file;
-                st->pin_modal_open = false;
-                st->pending_send_file.clear();
-                start_client_connection(st, target.ip, target.port, pin, "", target.host_id, target.hostname, send_f);
+            std::string pin = get_field_utf8(st, TextFieldId::ModalPin);
+            while (!pin.empty() && std::isspace(static_cast<unsigned char>(pin.back()))) pin.pop_back();
+            while (!pin.empty() && std::isspace(static_cast<unsigned char>(pin.front()))) pin.erase(pin.begin());
+            if (pin.empty()) {
+                st->pin_modal_error = "Enter the 6-digit PIN shown on the host";
+                focus_text_field(st, TextFieldId::ModalPin);
+                break;
             }
+            auto target = st->pin_modal_target;
+            auto send_f = st->pending_send_file;
+            st->pin_modal_open = false;
+            st->pin_modal_error.clear();
+            st->pending_send_file.clear();
+            st->focused_field = TextFieldId::None;
+            start_client_connection(st, target.ip, target.port, pin, "", target.host_id, target.hostname, send_f);
             break;
         }
         case ActionId::HostToggleStart:
@@ -1833,9 +1917,9 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             set_bottom_status(st, "Remote ID copied to clipboard");
             break;
         case ActionId::RelayConnect: {
-            std::string h = get_edit_text_utf8(st->edit_relay_host);
-            std::string p_str = get_edit_text_utf8(st->edit_relay_port);
-            std::string pin = get_edit_text_utf8(st->edit_relay_pin);
+            std::string h = get_field_utf8(st, TextFieldId::RelayHost);
+            std::string p_str = get_field_utf8(st, TextFieldId::RelayPort);
+            std::string pin = get_field_utf8(st, TextFieldId::RelayPin);
             uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
             if (!h.empty()) {
                 start_client_connection(st, h, port, pin, "", "", h);
@@ -1970,14 +2054,9 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
             DragAcceptFiles(hwnd, TRUE);
 
-            st->edit_bg_brush = CreateSolidBrush(RGB(0x0E, 0x13, 0x1C));
-            int font_h = -MulDiv(10, static_cast<int>(st->dpi), 72);
-            st->edit_font = CreateFontW(font_h, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                                        CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
-            create_edit_controls(st);
             add_tray_icon(st);
             SetTimer(hwnd, kRefreshTimerId, 1000, nullptr);
+            SetTimer(hwnd, kCaretTimerId, 500, nullptr);
             return 0;
         }
         case WM_GETMINMAXINFO: {
@@ -2011,22 +2090,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             return 0;
         }
-        case WM_CTLCOLOREDIT: {
-            HDC hdc = reinterpret_cast<HDC>(wp);
-            SetTextColor(hdc, RGB(0xF8, 0xFA, 0xFC));
-            SetBkColor(hdc, RGB(0x0E, 0x13, 0x1C));
-            return reinterpret_cast<LRESULT>(st->edit_bg_brush);
-        }
-        case WM_COMMAND: {
-            int cid = LOWORD(wp);
-            int code = HIWORD(wp);
-            if (cid == kEditSearchId && code == EN_CHANGE) {
-                st->search_query = get_edit_text_utf8(st->edit_search);
-                st->center_scroll_y = 0.0f;
-                InvalidateRect(hwnd, nullptr, FALSE);
-            }
-            return 0;
-        }
         case WM_MOUSEMOVE: {
             float dx = static_cast<float>(GET_X_LPARAM(lp)) / st->scale;
             float dy = static_cast<float>(GET_Y_LPARAM(lp)) / st->scale;
@@ -2045,23 +2108,218 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_SETCURSOR: {
-            if (LOWORD(lp) == HTCLIENT && st->hovered_hit >= 0) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            if (LOWORD(lp) == HTCLIENT && st->hovered_hit >= 0 &&
+                static_cast<size_t>(st->hovered_hit) < st->hits.size()) {
+                bool is_input = (st->hits[static_cast<size_t>(st->hovered_hit)].action == ActionId::FocusField);
+                SetCursor(LoadCursorW(nullptr, is_input ? IDC_IBEAM : IDC_HAND));
                 return TRUE;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
             float dx = static_cast<float>(GET_X_LPARAM(lp)) / st->scale;
             float dy = static_cast<float>(GET_Y_LPARAM(lp)) / st->scale;
             for (int i = static_cast<int>(st->hits.size()) - 1; i >= 0; --i) {
                 const auto& hit = st->hits[static_cast<size_t>(i)];
                 if (dx >= hit.rect.left && dx <= hit.rect.right &&
                     dy >= hit.rect.top && dy <= hit.rect.bottom) {
-                    execute_hit(st, hit);
+                    if (hit.action == ActionId::FocusField) {
+                        focus_text_field(st, static_cast<TextFieldId>(hit.index));
+                        InvalidateRect(hwnd, nullptr, FALSE);
+                    } else {
+                        if (hit.action != ActionId::PinModalCancel &&
+                            hit.action != ActionId::PinModalConnect) {
+                            st->focused_field = TextFieldId::None;
+                        }
+                        execute_hit(st, hit);
+                    }
                     return 0;
                 }
             }
+            if (st->pin_modal_open) {
+                focus_text_field(st, TextFieldId::ModalPin);
+            } else {
+                st->focused_field = TextFieldId::None;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_KEYDOWN: {
+            if (st->pin_modal_open) {
+                if (wp == VK_ESCAPE) {
+                    execute_hit(st, {D2D1_RECT_F{}, ActionId::PinModalCancel, -1});
+                    return 0;
+                }
+                if (wp == VK_RETURN) {
+                    execute_hit(st, {D2D1_RECT_F{}, ActionId::PinModalConnect, -1});
+                    return 0;
+                }
+                if (st->focused_field != TextFieldId::ModalPin) {
+                    focus_text_field(st, TextFieldId::ModalPin);
+                }
+            }
+
+            if (st->focused_field == TextFieldId::None) {
+                return 0;
+            }
+
+            if (wp == VK_RETURN) {
+                if (st->focused_field == TextFieldId::QcHost ||
+                    st->focused_field == TextFieldId::QcPort ||
+                    st->focused_field == TextFieldId::QcPin) {
+                    execute_hit(st, {D2D1_RECT_F{}, ActionId::QuickConnectGo, -1});
+                    return 0;
+                }
+                if (st->focused_field == TextFieldId::RelayHost ||
+                    st->focused_field == TextFieldId::RelayPort ||
+                    st->focused_field == TextFieldId::RelayPin) {
+                    execute_hit(st, {D2D1_RECT_F{}, ActionId::RelayConnect, -1});
+                    return 0;
+                }
+                return 0;
+            }
+            if (wp == VK_TAB) {
+                if (st->focused_field == TextFieldId::QcHost) focus_text_field(st, TextFieldId::QcPort);
+                else if (st->focused_field == TextFieldId::QcPort) focus_text_field(st, TextFieldId::QcPin);
+                else if (st->focused_field == TextFieldId::QcPin) focus_text_field(st, TextFieldId::QcHost);
+                else if (st->focused_field == TextFieldId::RelayHost) focus_text_field(st, TextFieldId::RelayPort);
+                else if (st->focused_field == TextFieldId::RelayPort) focus_text_field(st, TextFieldId::RelayPin);
+                else if (st->focused_field == TextFieldId::RelayPin) focus_text_field(st, TextFieldId::RelayHost);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            auto& val = st->field_text[static_cast<size_t>(st->focused_field)];
+            st->caret_pos = std::min(st->caret_pos, val.size());
+            bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+
+            if (ctrl && (wp == 'A' || wp == 'a')) {
+                st->select_all = !val.empty();
+                st->caret_pos = val.size();
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (ctrl && (wp == 'C' || wp == 'c')) {
+                if (!val.empty()) copy_text_to_clipboard(hwnd, wide_to_utf8(val));
+                return 0;
+            }
+            if (ctrl && (wp == 'V' || wp == 'v')) {
+                std::wstring clip = read_text_from_clipboard(hwnd);
+                std::wstring filtered;
+                size_t limit = max_len_for_field(st->focused_field);
+                for (wchar_t ch : clip) {
+                    if (ch == L'\r' || ch == L'\n') continue;
+                    if (is_digit_only_field(st->focused_field) && !std::iswdigit(ch)) continue;
+                    if (is_pin_field(st->focused_field) && std::iswspace(ch)) continue;
+                    filtered.push_back(ch);
+                }
+                if (st->select_all) {
+                    val.clear();
+                    st->caret_pos = 0;
+                    st->select_all = false;
+                }
+                for (wchar_t ch : filtered) {
+                    if (val.size() >= limit) break;
+                    val.insert(st->caret_pos, 1, ch);
+                    ++st->caret_pos;
+                }
+                sync_field_side_effects(st, st->focused_field);
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+
+            if (wp == VK_BACK) {
+                if (st->select_all) {
+                    val.clear();
+                    st->caret_pos = 0;
+                    st->select_all = false;
+                } else if (st->caret_pos > 0 && !val.empty()) {
+                    val.erase(st->caret_pos - 1, 1);
+                    --st->caret_pos;
+                }
+                sync_field_side_effects(st, st->focused_field);
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_DELETE) {
+                if (st->select_all) {
+                    val.clear();
+                    st->caret_pos = 0;
+                    st->select_all = false;
+                } else if (st->caret_pos < val.size()) {
+                    val.erase(st->caret_pos, 1);
+                }
+                sync_field_side_effects(st, st->focused_field);
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_LEFT) {
+                if (st->select_all) {
+                    st->caret_pos = 0;
+                    st->select_all = false;
+                } else if (st->caret_pos > 0) {
+                    --st->caret_pos;
+                }
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_RIGHT) {
+                if (st->select_all) {
+                    st->caret_pos = val.size();
+                    st->select_all = false;
+                } else if (st->caret_pos < val.size()) {
+                    ++st->caret_pos;
+                }
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_HOME) {
+                st->caret_pos = 0;
+                st->select_all = false;
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == VK_END) {
+                st->caret_pos = val.size();
+                st->select_all = false;
+                st->caret_visible = true;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            return 0;
+        }
+        case WM_CHAR: {
+            wchar_t ch = static_cast<wchar_t>(wp);
+            if (ch < 0x20) return 0; // Control chars handled in WM_KEYDOWN
+            if (st->pin_modal_open && st->focused_field != TextFieldId::ModalPin) {
+                focus_text_field(st, TextFieldId::ModalPin);
+            }
+            if (st->focused_field == TextFieldId::None) return 0;
+            if (is_digit_only_field(st->focused_field) && !std::iswdigit(ch)) return 0;
+            if (is_pin_field(st->focused_field) && std::iswspace(ch)) return 0;
+
+            auto& val = st->field_text[static_cast<size_t>(st->focused_field)];
+            st->caret_pos = std::min(st->caret_pos, val.size());
+            if (st->select_all) {
+                val.clear();
+                st->caret_pos = 0;
+                st->select_all = false;
+            }
+            if (val.size() < max_len_for_field(st->focused_field)) {
+                val.insert(st->caret_pos, 1, ch);
+                ++st->caret_pos;
+                sync_field_side_effects(st, st->focused_field);
+            }
+            st->caret_visible = true;
+            InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         case WM_MOUSEWHEEL: {
@@ -2098,6 +2356,12 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kMsgUiWakeup:
         case WM_TIMER: {
+            if (msg == WM_TIMER && wp == kCaretTimerId) {
+                if (st->focused_field == TextFieldId::None) return 0;
+                st->caret_visible = !st->caret_visible;
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
             if (msg == WM_TIMER && wp == kRefreshTimerId) {
                 st->drv_status = novadesk::WinGamepadHost::query_driver_status();
             }
@@ -2121,6 +2385,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY: {
             KillTimer(hwnd, kRefreshTimerId);
+            KillTimer(hwnd, kCaretTimerId);
             remove_tray_icon(st);
             st->scanner.stop();
             if (st->active_client) {
@@ -2146,14 +2411,6 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->wic.Reset();
             st->dwrite.Reset();
             st->d2d_factory.Reset();
-            if (st->edit_bg_brush) {
-                DeleteObject(st->edit_bg_brush);
-                st->edit_bg_brush = nullptr;
-            }
-            if (st->edit_font) {
-                DeleteObject(st->edit_font);
-                st->edit_font = nullptr;
-            }
             PostQuitMessage(0);
             return 0;
         }
@@ -2173,6 +2430,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     AppState state;
     state.hinst = hInstance;
+    state.field_text[static_cast<size_t>(TextFieldId::QcPort)] = L"47989";
+    state.field_text[static_cast<size_t>(TextFieldId::RelayPort)] = L"47989";
     state.host_pin = novadesk::load_or_create_host_pin();
     state.local_rid = novadesk::local_remote_id();
     state.pref_autostart = query_autostart_enabled();
@@ -2208,7 +2467,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     HWND hwnd = CreateWindowExW(
         0, kWndClass, L"RaguDesk 1.3",
-        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
         nullptr, nullptr, hInstance, &state);
@@ -2227,14 +2486,6 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (state.pin_modal_open && msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
-            execute_hit(&state, {D2D1_RECT_F{}, ActionId::PinModalConnect, -1});
-            continue;
-        }
-        if (state.pin_modal_open && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
-            execute_hit(&state, {D2D1_RECT_F{}, ActionId::PinModalCancel, -1});
-            continue;
-        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
