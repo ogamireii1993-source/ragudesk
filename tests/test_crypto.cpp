@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../core/crypto.hpp"
 
 #include <cassert>

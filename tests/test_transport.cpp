@@ -162,8 +162,9 @@ int main() {
         assert(list_trusted_clients().empty());
 
         set_config_dir_override("");
-        std::filesystem::remove_all(tmp_dir);
-        std::cout << "[PASS] TrustStore persistent pairing & device registration\n";
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_dir_path, rm_ec);
+        std::cout << "[PASS] TrustStore persistent pairing & device registration" << std::endl;
     }
 
     // 6. Test stream resolution sanitization bounds & even alignment
@@ -287,11 +288,13 @@ int main() {
         char magic[2] = {};
         tif.read(magic, 2);
         assert(magic[0] == 'B' && magic[1] == 'M');
+        tif.close();
 
         set_config_dir_override("");
-        std::filesystem::remove_all(tmp_cfg);
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_cfg, rm_ec);
 
-        std::cout << "[PASS] v1.3 Remote ID, MAC parser, SavedDevice round-trip + legacy 7-col TSV, 320x180 BMP thumbnail\n";
+        std::cout << "[PASS] v1.3 Remote ID, MAC parser, SavedDevice round-trip + legacy 7-col TSV, 320x180 BMP thumbnail" << std::endl;
     }
 
     std::cout << "ALL TRANSPORT TESTS PASSED\n";
