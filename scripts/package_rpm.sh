@@ -89,11 +89,11 @@ if [ -f "%{_srcdir}/scripts/novadesk-vdisplay-helper" ]; then
 fi
 if [ -f "%{_srcdir}/LICENSE" ]; then
     install -m 0644 "%{_srcdir}/LICENSE" "%{buildroot}%{_datadir}/licenses/ragudesk/LICENSE"
-    echo "%license %{_datadir}/licenses/ragudesk/LICENSE" >> %{_builddir}/files.lst
+    echo "%{_datadir}/licenses/ragudesk/LICENSE" >> %{_builddir}/files.lst
 fi
 if [ -f "%{_srcdir}/README.md" ]; then
     install -m 0644 "%{_srcdir}/README.md" "%{buildroot}%{_datadir}/doc/ragudesk/README.md"
-    echo "%doc %{_datadir}/doc/ragudesk/README.md" >> %{_builddir}/files.lst
+    echo "%{_datadir}/doc/ragudesk/README.md" >> %{_builddir}/files.lst
 fi
 
 %post
