@@ -108,7 +108,7 @@ $(OBJ)/platform/linux/pulse_audio.o: platform/linux/pulse_audio.cpp
 
 $(OBJ)/platform/linux/sdl3_client.o: platform/linux/sdl3_client.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/linux_host_main.o: platform/linux/linux_host_main.cpp
 	@mkdir -p $(dir $@)
@@ -116,7 +116,7 @@ $(OBJ)/platform/linux/linux_host_main.o: platform/linux/linux_host_main.cpp
 
 $(OBJ)/platform/linux/linux_client_main.o: platform/linux/linux_client_main.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/gtk4_app.o: platform/linux/gtk4_app.cpp
 	@mkdir -p $(dir $@)
