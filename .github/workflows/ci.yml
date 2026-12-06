@@ -21,6 +21,20 @@ jobs:
           ./build/test_gamepad
           ./build/test_usbip_dualsense
 
+  linux-ubuntu-host:
+    name: Linux Host & Cascade Tests (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ubuntu 24.04 dependencies
+        run: sudo bash scripts/install_linux_deps.sh
+      - name: Build RaguDesk Linux Host, GTK4 App & Headless Tests
+        run: |
+          make -j"$(nproc)" all build/test_wayland_backend build/test_encoder_cascade
+          ./build/test_wayland_backend
+          ./build/test_encoder_cascade
+          ./build/ragudesk-host --probe
+
   macos-build:
     name: macOS Universal App Build (arm64 + x86_64)
     runs-on: macos-latest

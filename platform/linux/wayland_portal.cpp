@@ -4,6 +4,7 @@
 #include <gio/gunixfdlist.h>
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -265,7 +266,129 @@ bool error_looks_unsupported(const std::string& err) {
            err.find("NotSupported") != std::string::npos;
 }
 
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
+}
+
+uint32_t query_dbus_u32_prop(GDBusConnection* conn, const char* iface,
+                             const char* prop_name, uint32_t fallback_val,
+                             bool* out_ok = nullptr) {
+    if (!conn) {
+        if (out_ok) *out_ok = false;
+        return fallback_val;
+    }
+    GError* err = nullptr;
+    GVariant* reply = g_dbus_connection_call_sync(
+        conn,
+        kPortalBusName,
+        kPortalObjPath,
+        "org.freedesktop.DBus.Properties",
+        "Get",
+        g_variant_new("(ss)", iface, prop_name),
+        G_VARIANT_TYPE("(v)"),
+        G_DBUS_CALL_FLAGS_NONE,
+        1500,
+        nullptr,
+        &err);
+    if (!reply) {
+        if (err) g_error_free(err);
+        if (out_ok) *out_ok = false;
+        return fallback_val;
+    }
+    GVariant* inner = nullptr;
+    g_variant_get(reply, "(v)", &inner);
+    uint32_t val = fallback_val;
+    bool ok = false;
+    if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
+        val = g_variant_get_uint32(inner);
+        ok = true;
+    }
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(reply);
+    if (out_ok) *out_ok = ok;
+    return val;
+}
+
+uint32_t pick_portal_cursor_mode(uint32_t avail_cursors, const std::string& desktop_family) {
+    if (const char* ov = std::getenv("RAGUDESK_WAYLAND_CURSOR_MODE"); ov && *ov) {
+        std::string v = to_lower_ascii(ov);
+        if (v == "embedded" && (avail_cursors & 2u)) return 2u;
+        if (v == "hidden" && (avail_cursors & 1u)) return 1u;
+    }
+    // On native Wayland GNOME/KDE, XFixes cannot inspect non-XWayland cursors,
+    // so embedding the cursor keeps the pointer visible everywhere.
+    if (desktop_family == "gnome" || desktop_family == "kde") {
+        if (avail_cursors & 2u) return 2u;
+        if (avail_cursors & 1u) return 1u;
+        return 2u;
+    }
+    if (avail_cursors & 1u) return 1u;
+    if (avail_cursors & 2u) return 2u;
+    return 1u;
+}
+
 } // namespace
+
+std::string detect_wayland_desktop_family() {
+    std::string combined;
+    if (const char* d = std::getenv("XDG_CURRENT_DESKTOP")) combined += d;
+    combined.push_back(':');
+    if (const char* s = std::getenv("XDG_SESSION_DESKTOP")) combined += s;
+    std::string lower = to_lower_ascii(combined);
+
+    if (lower.find("gnome") != std::string::npos ||
+        lower.find("ubuntu") != std::string::npos ||
+        lower.find("pop") != std::string::npos ||
+        lower.find("unity") != std::string::npos ||
+        lower.find("zorin") != std::string::npos) {
+        return "gnome";
+    }
+    if (lower.find("kde") != std::string::npos ||
+        lower.find("plasma") != std::string::npos) {
+        return "kde";
+    }
+    if (lower.find("hyprland") != std::string::npos ||
+        lower.find("sway") != std::string::npos ||
+        lower.find("labwc") != std::string::npos ||
+        lower.find("wlroots") != std::string::npos ||
+        lower.find("wayfire") != std::string::npos ||
+        lower.find("river") != std::string::npos ||
+        lower.find("niri") != std::string::npos) {
+        return "wlroots";
+    }
+    return "other";
+}
+
+PortalProbeInfo probe_wayland_portal_info() {
+    PortalProbeInfo info;
+    info.has_restore_token = !load_wayland_restore_token().empty();
+
+    GError* err = nullptr;
+    GDBusConnection* conn = g_bus_get_sync(G_BUS_TYPE_SESSION, nullptr, &err);
+    if (!conn) {
+        info.error = err ? err->message : "D-Bus session bus unavailable";
+        if (err) g_error_free(err);
+        return info;
+    }
+    info.dbus_connected = true;
+
+    bool rd_ok = false;
+    bool sc_ok = false;
+    info.remotedesktop_version = query_dbus_u32_prop(conn, kRemoteDesktopIface, "version", 0u, &rd_ok);
+    info.screencast_version = query_dbus_u32_prop(conn, kScreenCastIface, "version", 0u, &sc_ok);
+    info.portal_present = rd_ok || sc_ok;
+    if (sc_ok) {
+        info.available_source_types = query_dbus_u32_prop(conn, kScreenCastIface, "AvailableSourceTypes", 0u);
+        info.available_cursor_modes = query_dbus_u32_prop(conn, kScreenCastIface, "AvailableCursorModes", 0u);
+    } else {
+        info.error = "org.freedesktop.portal.Desktop not responding on session bus";
+    }
+    g_object_unref(conn);
+    return info;
+}
 
 std::string wayland_restore_token_path() {
     return config_dir_path() + "/wayland_restore_token";
@@ -312,35 +435,15 @@ WaylandPortalSession::~WaylandPortalSession() {
     close();
 }
 
+uint32_t WaylandPortalSession::query_portal_u32_prop_locked(const char* iface,
+                                                                const char* prop_name,
+                                                                uint32_t fallback_val) {
+    return query_dbus_u32_prop(conn_, iface, prop_name, fallback_val);
+}
+
 uint32_t WaylandPortalSession::query_screencast_u32_prop_locked(const char* prop_name,
                                                                   uint32_t fallback_val) {
-    if (!conn_) return fallback_val;
-    GError* err = nullptr;
-    GVariant* reply = g_dbus_connection_call_sync(
-        conn_,
-        kPortalBusName,
-        kPortalObjPath,
-        "org.freedesktop.DBus.Properties",
-        "Get",
-        g_variant_new("(ss)", kScreenCastIface, prop_name),
-        G_VARIANT_TYPE("(v)"),
-        G_DBUS_CALL_FLAGS_NONE,
-        2000,
-        nullptr,
-        &err);
-    if (!reply) {
-        if (err) g_error_free(err);
-        return fallback_val;
-    }
-    GVariant* inner = nullptr;
-    g_variant_get(reply, "(v)", &inner);
-    uint32_t val = fallback_val;
-    if (inner && g_variant_is_of_type(inner, G_VARIANT_TYPE_UINT32)) {
-        val = g_variant_get_uint32(inner);
-    }
-    if (inner) g_variant_unref(inner);
-    g_variant_unref(reply);
-    return val;
+    return query_portal_u32_prop_locked(kScreenCastIface, prop_name, fallback_val);
 }
 
 bool WaylandPortalSession::start_combined_locked(bool prefer_virtual,
@@ -350,6 +453,8 @@ bool WaylandPortalSession::start_combined_locked(bool prefer_virtual,
     user_cancelled = false;
     invalid_token_suspected = false;
 
+    const std::string desktop_family = detect_wayland_desktop_family();
+    const uint32_t rd_ver = query_portal_u32_prop_locked(kRemoteDesktopIface, "version", 1u);
     uint32_t avail_sources = query_screencast_u32_prop_locked("AvailableSourceTypes", 1u);
     uint32_t avail_cursors = query_screencast_u32_prop_locked("AvailableCursorModes", 2u);
 
@@ -383,15 +488,17 @@ bool WaylandPortalSession::start_combined_locked(bool prefer_virtual,
         return false;
     }
 
-    // 2. RemoteDesktop.SelectDevices (persist_mode & restore_token go ONLY here!)
+    // 2. RemoteDesktop.SelectDevices (persist_mode & restore_token go ONLY here, when version >= 2)
     h_tok = make_token("ragu_rd_dev");
     GVariantBuilder b2;
     g_variant_builder_init(&b2, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b2, "{sv}", "handle_token", g_variant_new_string(h_tok.c_str()));
     g_variant_builder_add(&b2, "{sv}", "types", g_variant_new_uint32(1u | 2u)); // Keyboard | Pointer
-    g_variant_builder_add(&b2, "{sv}", "persist_mode", g_variant_new_uint32(2u));
-    if (!restore_token.empty()) {
-        g_variant_builder_add(&b2, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
+    if (rd_ver >= 2u) {
+        g_variant_builder_add(&b2, "{sv}", "persist_mode", g_variant_new_uint32(2u));
+        if (!restore_token.empty()) {
+            g_variant_builder_add(&b2, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
+        }
     }
 
     if (!call_portal_request(conn_, kRemoteDesktopIface, "SelectDevices",
@@ -414,15 +521,16 @@ bool WaylandPortalSession::start_combined_locked(bool prefer_virtual,
     if (prefer_virtual && (avail_sources & 4u)) {
         src_types = 1u | 4u; // MONITOR | VIRTUAL
     }
-    uint32_t cursor_mode = (avail_cursors & 1u) ? 1u : ((avail_cursors & 2u) ? 2u : 1u); // Hidden preferred
+    uint32_t cursor_mode = pick_portal_cursor_mode(avail_cursors, desktop_family);
     cursor_embedded_ = (cursor_mode == 2u);
+    const gboolean allow_multiple = (desktop_family == "gnome" || desktop_family == "kde") ? TRUE : FALSE;
 
     h_tok = make_token("ragu_sc_src");
     GVariantBuilder b3;
     g_variant_builder_init(&b3, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b3, "{sv}", "handle_token", g_variant_new_string(h_tok.c_str()));
     g_variant_builder_add(&b3, "{sv}", "types", g_variant_new_uint32(src_types));
-    g_variant_builder_add(&b3, "{sv}", "multiple", g_variant_new_boolean(FALSE));
+    g_variant_builder_add(&b3, "{sv}", "multiple", g_variant_new_boolean(allow_multiple));
     g_variant_builder_add(&b3, "{sv}", "cursor_mode", g_variant_new_uint32(cursor_mode));
 
     if (!call_portal_request(conn_, kScreenCastIface, "SelectSources",
@@ -531,6 +639,8 @@ bool WaylandPortalSession::start_screencast_only_locked(bool prefer_virtual,
     invalid_token_suspected = false;
     portal_devices_ = 0;
 
+    const std::string desktop_family = detect_wayland_desktop_family();
+    const uint32_t sc_ver = query_screencast_u32_prop_locked("version", 1u);
     uint32_t avail_sources = query_screencast_u32_prop_locked("AvailableSourceTypes", 1u);
     uint32_t avail_cursors = query_screencast_u32_prop_locked("AvailableCursorModes", 2u);
 
@@ -564,19 +674,22 @@ bool WaylandPortalSession::start_screencast_only_locked(bool prefer_virtual,
     }
 
     uint32_t src_types = (prefer_virtual && (avail_sources & 4u)) ? (1u | 4u) : 1u;
-    uint32_t cursor_mode = (avail_cursors & 1u) ? 1u : ((avail_cursors & 2u) ? 2u : 1u);
+    uint32_t cursor_mode = pick_portal_cursor_mode(avail_cursors, desktop_family);
     cursor_embedded_ = (cursor_mode == 2u);
+    const gboolean allow_multiple = (desktop_family == "gnome" || desktop_family == "kde") ? TRUE : FALSE;
 
     h_tok = make_token("ragu_sc_src2");
     GVariantBuilder b2;
     g_variant_builder_init(&b2, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&b2, "{sv}", "handle_token", g_variant_new_string(h_tok.c_str()));
     g_variant_builder_add(&b2, "{sv}", "types", g_variant_new_uint32(src_types));
-    g_variant_builder_add(&b2, "{sv}", "multiple", g_variant_new_boolean(FALSE));
+    g_variant_builder_add(&b2, "{sv}", "multiple", g_variant_new_boolean(allow_multiple));
     g_variant_builder_add(&b2, "{sv}", "cursor_mode", g_variant_new_uint32(cursor_mode));
-    g_variant_builder_add(&b2, "{sv}", "persist_mode", g_variant_new_uint32(2u));
-    if (!restore_token.empty()) {
-        g_variant_builder_add(&b2, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
+    if (sc_ver >= 4u) {
+        g_variant_builder_add(&b2, "{sv}", "persist_mode", g_variant_new_uint32(2u));
+        if (!restore_token.empty()) {
+            g_variant_builder_add(&b2, "{sv}", "restore_token", g_variant_new_string(restore_token.c_str()));
+        }
     }
 
     if (!call_portal_request(conn_, kScreenCastIface, "SelectSources",
@@ -757,6 +870,7 @@ void WaylandPortalSession::close_locked() {
     streams_.clear();
     portal_devices_ = 0;
     cursor_embedded_ = false;
+    selected_stream_idx_ = 0;
     if (conn_) {
         g_object_unref(conn_);
         conn_ = nullptr;
@@ -783,6 +897,23 @@ PortalStreamInfo WaylandPortalSession::active_stream(uint16_t idx) const {
     std::lock_guard<std::mutex> lk(mu_);
     if (streams_.empty()) return PortalStreamInfo{};
     return streams_[idx < streams_.size() ? idx : 0];
+}
+
+void WaylandPortalSession::set_selected_stream_index(uint16_t idx) {
+    std::lock_guard<std::mutex> lk(mu_);
+    selected_stream_idx_ = idx;
+}
+
+uint16_t WaylandPortalSession::selected_stream_index() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return selected_stream_idx_;
+}
+
+PortalStreamInfo WaylandPortalSession::active_selected_stream() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (streams_.empty()) return PortalStreamInfo{};
+    uint16_t idx = (selected_stream_idx_ < streams_.size()) ? selected_stream_idx_ : 0;
+    return streams_[idx];
 }
 
 bool WaylandPortalSession::has_portal_pointer() const {

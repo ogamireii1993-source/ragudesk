@@ -1,4 +1,5 @@
 #include "wayland_input.hpp"
+#include "wayland_capture.hpp"
 #include "../../core/keycodes.hpp"
 #include "x11_capture.hpp"
 
@@ -282,6 +283,25 @@ bool is_xwayland_wine_class(const char* res_name, const char* res_class) {
            match_wine_token(to_lower_ascii(res_class));
 }
 
+void map_display_norm_to_desktop(float norm_x, float norm_y,
+                                 const DesktopRect& target,
+                                 const DesktopRect& desktop_union,
+                                 float& out_desktop_nx, float& out_desktop_ny) {
+    float nx = std::clamp(norm_x, 0.0f, 1.0f);
+    float ny = std::clamp(norm_y, 0.0f, 1.0f);
+    if (target.w == 0 || target.h == 0 || desktop_union.w == 0 || desktop_union.h == 0) {
+        out_desktop_nx = nx;
+        out_desktop_ny = ny;
+        return;
+    }
+    double lx = static_cast<double>(target.x) + static_cast<double>(nx) * static_cast<double>(target.w);
+    double ly = static_cast<double>(target.y) + static_cast<double>(ny) * static_cast<double>(target.h);
+    double udx = (lx - static_cast<double>(desktop_union.x)) / static_cast<double>(desktop_union.w);
+    double udy = (ly - static_cast<double>(desktop_union.y)) / static_cast<double>(desktop_union.h);
+    out_desktop_nx = static_cast<float>(std::clamp(udx, 0.0, 1.0));
+    out_desktop_ny = static_cast<float>(std::clamp(udy, 0.0, 1.0));
+}
+
 WaylandInputInjector::WaylandInputInjector(std::shared_ptr<WaylandPortalSession> portal)
     : portal_(portal ? std::move(portal) : std::make_shared<WaylandPortalSession>()) {}
 
@@ -328,11 +348,52 @@ void WaylandInputInjector::on_wlr_global(uint32_t name, const char* interface, u
 }
 
 void WaylandInputInjector::set_display_bounds(int32_t x, int32_t y, uint32_t w, uint32_t h) {
+    auto outputs = probe_wayland_output_details();
+    DesktopRect target{x, y, std::max<uint32_t>(1, w), std::max<uint32_t>(1, h)};
+    DesktopRect union_rect = target;
+    if (!outputs.empty()) {
+        bool any = false;
+        int64_t min_x = 0, min_y = 0, max_x = 0, max_y = 0;
+        bool matched_target = false;
+        for (const auto& o : outputs) {
+            uint32_t ow = o.logical_w ? o.logical_w : o.physical_w;
+            uint32_t oh = o.logical_h ? o.logical_h : o.physical_h;
+            if (ow == 0 || oh == 0) continue;
+            if (!matched_target &&
+                ((o.x == x && o.y == y) || (o.physical_w == w && o.physical_h == h) ||
+                 (ow == w && oh == h))) {
+                target = DesktopRect{o.x, o.y, ow, oh};
+                matched_target = true;
+            }
+            int64_t ox0 = o.x;
+            int64_t oy0 = o.y;
+            int64_t ox1 = ox0 + static_cast<int64_t>(ow);
+            int64_t oy1 = oy0 + static_cast<int64_t>(oh);
+            if (!any) {
+                min_x = ox0; min_y = oy0; max_x = ox1; max_y = oy1;
+                any = true;
+            } else {
+                min_x = std::min(min_x, ox0);
+                min_y = std::min(min_y, oy0);
+                max_x = std::max(max_x, ox1);
+                max_y = std::max(max_y, oy1);
+            }
+        }
+        if (any && max_x > min_x && max_y > min_y) {
+            union_rect.x = static_cast<int32_t>(min_x);
+            union_rect.y = static_cast<int32_t>(min_y);
+            union_rect.w = static_cast<uint32_t>(max_x - min_x);
+            union_rect.h = static_cast<uint32_t>(max_y - min_y);
+        }
+    }
+
     std::lock_guard<std::mutex> lk(mu_);
-    bounds_x_ = x;
-    bounds_y_ = y;
-    bounds_w_ = std::max<uint32_t>(1, w);
-    bounds_h_ = std::max<uint32_t>(1, h);
+    bounds_x_ = target.x;
+    bounds_y_ = target.y;
+    bounds_w_ = target.w;
+    bounds_h_ = target.h;
+    desktop_union_ = union_rect;
+    has_desktop_union_ = true;
 }
 
 void WaylandInputInjector::emit_event(int fd, uint16_t type, uint16_t code, int32_t value) {
@@ -928,7 +989,7 @@ void WaylandInputInjector::inject_mouse_move(float x, float y, bool relative) {
         if (relative) {
             portal_->notify_pointer_motion(static_cast<double>(x), static_cast<double>(y));
         } else {
-            auto st = portal_->active_stream(0);
+            auto st = portal_->active_selected_stream();
             uint32_t w = 1920, h = 1080;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -973,12 +1034,15 @@ void WaylandInputInjector::inject_mouse_move(float x, float y, bool relative) {
     }
 
     // Desktop absolute move: compositor-native zwlr_virtual_pointer_v1 (zero js0!)
+    DesktopRect target_rect{bounds_x_, bounds_y_, bounds_w_, bounds_h_};
+    DesktopRect union_rect = has_desktop_union_ ? desktop_union_ : target_rect;
+    float dnx = 0.0f, dny = 0.0f;
+    map_display_norm_to_desktop(x, y, target_rect, union_rect, dnx, dny);
+
     if (ensure_wlr_pointer_locked()) {
         uint32_t t = monotonic_ms();
-        float nx = std::clamp(x, 0.0f, 1.0f);
-        float ny = std::clamp(y, 0.0f, 1.0f);
-        uint32_t ax = static_cast<uint32_t>(std::lround(nx * 65535.0f));
-        uint32_t ay = static_cast<uint32_t>(std::lround(ny * 65535.0f));
+        uint32_t ax = static_cast<uint32_t>(std::lround(dnx * 65535.0f));
+        uint32_t ay = static_cast<uint32_t>(std::lround(dny * 65535.0f));
         wl_proxy_marshal_flags(wlr_vp_, 1 /* motion_absolute */, nullptr,
                                wlr_vp_mgr_ver_, 0, t, ax, ay, 65535u, 65535u);
         wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
@@ -988,10 +1052,8 @@ void WaylandInputInjector::inject_mouse_move(float x, float y, bool relative) {
     }
 
     if (!ensure_uinput_abs_locked()) return;
-    float nx = std::clamp(x, 0.0f, 1.0f);
-    float ny = std::clamp(y, 0.0f, 1.0f);
-    int32_t ax = static_cast<int32_t>(std::lround(nx * 65535.0f));
-    int32_t ay = static_cast<int32_t>(std::lround(ny * 65535.0f));
+    int32_t ax = static_cast<int32_t>(std::lround(dnx * 65535.0f));
+    int32_t ay = static_cast<int32_t>(std::lround(dny * 65535.0f));
     emit_event(uinput_abs_fd_, EV_ABS, ABS_X, ax);
     emit_event(uinput_abs_fd_, EV_ABS, ABS_Y, ay);
     emit_event(uinput_abs_fd_, EV_SYN, SYN_REPORT, 0);
@@ -1002,7 +1064,7 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
 
     if (portal_ && portal_->has_portal_pointer()) {
         if (norm_x >= 0.0f && norm_y >= 0.0f) {
-            auto st = portal_->active_stream(0);
+            auto st = portal_->active_selected_stream();
             uint32_t w = 1920, h = 1080;
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -1025,18 +1087,22 @@ void WaylandInputInjector::inject_mouse_button(uint8_t button, bool down, float 
     std::lock_guard<std::mutex> lk(mu_);
     // Position desktop cursor only when norm_x >= 0 (never warp in relative Game Mode!)
     if (norm_x >= 0.0f && norm_y >= 0.0f) {
+        DesktopRect target_rect{bounds_x_, bounds_y_, bounds_w_, bounds_h_};
+        DesktopRect union_rect = has_desktop_union_ ? desktop_union_ : target_rect;
+        float dnx = 0.0f, dny = 0.0f;
+        map_display_norm_to_desktop(norm_x, norm_y, target_rect, union_rect, dnx, dny);
         if (ensure_wlr_pointer_locked()) {
             uint32_t t = monotonic_ms();
-            uint32_t ax = static_cast<uint32_t>(std::lround(std::clamp(norm_x, 0.0f, 1.0f) * 65535.0f));
-            uint32_t ay = static_cast<uint32_t>(std::lround(std::clamp(norm_y, 0.0f, 1.0f) * 65535.0f));
+            uint32_t ax = static_cast<uint32_t>(std::lround(dnx * 65535.0f));
+            uint32_t ay = static_cast<uint32_t>(std::lround(dny * 65535.0f));
             wl_proxy_marshal_flags(wlr_vp_, 1 /* motion_absolute */, nullptr,
                                    wlr_vp_mgr_ver_, 0, t, ax, ay, 65535u, 65535u);
             wl_proxy_marshal_flags(wlr_vp_, 4 /* frame */, nullptr,
                                    wlr_vp_mgr_ver_, 0);
             wl_display_flush(wlr_dpy_);
         } else if (ensure_uinput_abs_locked()) {
-            int32_t ax = static_cast<int32_t>(std::lround(std::clamp(norm_x, 0.0f, 1.0f) * 65535.0f));
-            int32_t ay = static_cast<int32_t>(std::lround(std::clamp(norm_y, 0.0f, 1.0f) * 65535.0f));
+            int32_t ax = static_cast<int32_t>(std::lround(dnx * 65535.0f));
+            int32_t ay = static_cast<int32_t>(std::lround(dny * 65535.0f));
             emit_event(uinput_abs_fd_, EV_ABS, ABS_X, ax);
             emit_event(uinput_abs_fd_, EV_ABS, ABS_Y, ay);
             emit_event(uinput_abs_fd_, EV_SYN, SYN_REPORT, 0);

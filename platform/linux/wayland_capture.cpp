@@ -15,6 +15,7 @@ extern "C" {
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
@@ -151,20 +152,76 @@ bool run_cmd_capture(const char* prog, const std::vector<std::string>& args,
 }
 
 // ============================================================================
-// Read-only Wayland wl_output v4 enumeration (never pops up portal dialogs)
+// Read-only Wayland wl_output v4 + zxdg_output_manager_v1 v3 enumeration
+// (never pops up portal dialogs; resolves fractional 125%/150% logical bounds)
 // ============================================================================
+const wl_interface* kXdgOutNullTypes[2] = {nullptr, nullptr};
+
+const wl_message kZxdgOutputRequests[1] = {
+    {"destroy", "", kXdgOutNullTypes},
+};
+
+const wl_message kZxdgOutputEvents[5] = {
+    {"logical_position", "ii", kXdgOutNullTypes},
+    {"logical_size", "ii", kXdgOutNullTypes},
+    {"done", "", kXdgOutNullTypes},
+    {"name", "2s", kXdgOutNullTypes},
+    {"description", "2s", kXdgOutNullTypes},
+};
+
+const wl_interface kZxdgOutputInterface = {
+    "zxdg_output_v1", 3,
+    1, kZxdgOutputRequests,
+    5, kZxdgOutputEvents,
+};
+
+const wl_interface* kGetXdgOutputTypes[2] = {
+    &kZxdgOutputInterface, &wl_output_interface
+};
+
+const wl_message kZxdgOutputMgrRequests[2] = {
+    {"destroy", "", kXdgOutNullTypes},
+    {"get_xdg_output", "no", kGetXdgOutputTypes},
+};
+
+const wl_interface kZxdgOutputMgrInterface = {
+    "zxdg_output_manager_v1", 3,
+    2, kZxdgOutputMgrRequests,
+    0, nullptr,
+};
+
+struct ZxdgOutputV1Listener {
+    void (*logical_position)(void* data, wl_proxy* xdg_output, int32_t x, int32_t y);
+    void (*logical_size)(void* data, wl_proxy* xdg_output, int32_t width, int32_t height);
+    void (*done)(void* data, wl_proxy* xdg_output);
+    void (*name)(void* data, wl_proxy* xdg_output, const char* name);
+    void (*description)(void* data, wl_proxy* xdg_output, const char* description);
+};
+
 struct WlOutputProbe {
     wl_output* proxy = nullptr;
+    wl_proxy* xdg_proxy = nullptr;
     int32_t x = 0;
     int32_t y = 0;
-    uint16_t width = 0;
-    uint16_t height = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool has_logical_pos = false;
+    bool has_logical_size = false;
+    int32_t logical_x = 0;
+    int32_t logical_y = 0;
+    uint32_t logical_w = 0;
+    uint32_t logical_h = 0;
     uint16_t refresh_hz = 60;
     int32_t scale = 1;
     std::string name;
+    std::string description;
 };
 
 struct WlProbeState {
+    wl_registry* reg = nullptr;
+    wl_proxy* xdg_mgr = nullptr;
+    uint32_t xdg_mgr_name = 0;
+    uint32_t xdg_mgr_ver = 0;
     std::vector<std::unique_ptr<WlOutputProbe>> outputs;
 };
 
@@ -178,8 +235,8 @@ void wl_out_geometry(void* data, wl_output*, int32_t x, int32_t y, int32_t, int3
 void wl_out_mode(void* data, wl_output*, uint32_t flags, int32_t w, int32_t h, int32_t refresh_mhz) {
     auto* o = static_cast<WlOutputProbe*>(data);
     if ((flags & WL_OUTPUT_MODE_CURRENT) || o->width == 0) {
-        if (w > 0) o->width = static_cast<uint16_t>(w);
-        if (h > 0) o->height = static_cast<uint16_t>(h);
+        if (w > 0) o->width = static_cast<uint32_t>(w);
+        if (h > 0) o->height = static_cast<uint32_t>(h);
         if (refresh_mhz > 0) {
             o->refresh_hz = static_cast<uint16_t>(std::clamp((refresh_mhz + 500) / 1000, 15, 240));
         }
@@ -200,7 +257,10 @@ void wl_out_name(void* data, wl_output*, const char* name) {
 
 void wl_out_description(void* data, wl_output*, const char* desc) {
     auto* o = static_cast<WlOutputProbe*>(data);
-    if (o->name.empty() && desc && *desc) o->name = desc;
+    if (desc && *desc) {
+        o->description = desc;
+        if (o->name.empty()) o->name = desc;
+    }
 }
 
 const wl_output_listener kWlOutputListener = {
@@ -210,6 +270,45 @@ const wl_output_listener kWlOutputListener = {
     wl_out_scale,
     wl_out_name,
     wl_out_description,
+};
+
+void xdg_out_logical_position(void* data, wl_proxy*, int32_t x, int32_t y) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (!o) return;
+    o->logical_x = x;
+    o->logical_y = y;
+    o->has_logical_pos = true;
+}
+
+void xdg_out_logical_size(void* data, wl_proxy*, int32_t w, int32_t h) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (!o || w <= 0 || h <= 0) return;
+    o->logical_w = static_cast<uint32_t>(w);
+    o->logical_h = static_cast<uint32_t>(h);
+    o->has_logical_size = true;
+}
+
+void xdg_out_done(void*, wl_proxy*) {}
+
+void xdg_out_name(void* data, wl_proxy*, const char* name) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (o && name && *name) o->name = name;
+}
+
+void xdg_out_description(void* data, wl_proxy*, const char* desc) {
+    auto* o = static_cast<WlOutputProbe*>(data);
+    if (o && desc && *desc) {
+        o->description = desc;
+        if (o->name.empty()) o->name = desc;
+    }
+}
+
+const ZxdgOutputV1Listener kXdgOutputListener = {
+    xdg_out_logical_position,
+    xdg_out_logical_size,
+    xdg_out_done,
+    xdg_out_name,
+    xdg_out_description,
 };
 
 void wl_reg_global(void* data, wl_registry* reg, uint32_t name,
@@ -225,6 +324,9 @@ void wl_reg_global(void* data, wl_registry* reg, uint32_t name,
             wl_output_add_listener(proxy, &kWlOutputListener, item.get());
             st->outputs.push_back(std::move(item));
         }
+    } else if (std::strcmp(iface, kZxdgOutputMgrInterface.name) == 0 && st->xdg_mgr_name == 0) {
+        st->xdg_mgr_name = name;
+        st->xdg_mgr_ver = std::min<uint32_t>(version, 3u);
     }
 }
 
@@ -236,36 +338,24 @@ const wl_registry_listener kWlRegistryListener = {
 };
 
 std::vector<RemoteDisplayInfo> probe_wayland_outputs() {
+    auto details = probe_wayland_output_details();
     std::vector<RemoteDisplayInfo> out;
-    wl_display* dpy = wl_display_connect(nullptr);
-    if (!dpy) return out;
-
-    WlProbeState state;
-    wl_registry* reg = wl_display_get_registry(dpy);
-    if (reg) {
-        wl_registry_add_listener(reg, &kWlRegistryListener, &state);
-        wl_display_roundtrip(dpy); // enumerate globals
-        wl_display_roundtrip(dpy); // flush wl_output geometry/mode/name events
-    }
-
+    out.reserve(details.size());
     uint16_t idx = 0;
-    for (auto& item : state.outputs) {
-        if (item->width > 0 && item->height > 0) {
-            RemoteDisplayInfo info;
-            info.index = idx++;
-            info.x = item->x;
-            info.y = item->y;
-            info.width = item->width;
-            info.height = item->height;
-            info.refresh_hz = item->refresh_hz ? item->refresh_hz : 60;
-            info.is_primary = (info.index == 0) ? 1 : 0;
-            info.name = item->name.empty() ? ("Wayland-" + std::to_string(info.index + 1)) : item->name;
-            out.push_back(std::move(info));
-        }
-        if (item->proxy) wl_output_destroy(item->proxy);
+    for (const auto& d : details) {
+        RemoteDisplayInfo info;
+        info.index = idx++;
+        info.x = d.x;
+        info.y = d.y;
+        uint32_t eff_w = d.logical_w ? d.logical_w : d.physical_w;
+        uint32_t eff_h = d.logical_h ? d.logical_h : d.physical_h;
+        info.width = static_cast<uint16_t>(std::min<uint32_t>(eff_w, 65535u));
+        info.height = static_cast<uint16_t>(std::min<uint32_t>(eff_h, 65535u));
+        info.refresh_hz = d.refresh_hz ? d.refresh_hz : 60;
+        info.is_primary = (info.index == 0) ? 1 : 0;
+        info.name = d.name.empty() ? ("Wayland-" + std::to_string(info.index + 1)) : d.name;
+        out.push_back(std::move(info));
     }
-    if (reg) wl_registry_destroy(reg);
-    wl_display_disconnect(dpy);
     return out;
 }
 
@@ -338,6 +428,82 @@ const spa_pod* build_format_pod(spa_pod_builder* b) {
 }
 
 } // namespace
+
+std::vector<WaylandOutputInfo> probe_wayland_output_details() {
+    std::vector<WaylandOutputInfo> out;
+    wl_display* dpy = wl_display_connect(nullptr);
+    if (!dpy) return out;
+
+    WlProbeState state;
+    wl_registry* reg = wl_display_get_registry(dpy);
+    state.reg = reg;
+    if (reg) {
+        wl_registry_add_listener(reg, &kWlRegistryListener, &state);
+        wl_display_roundtrip(dpy); // enumerate globals & bind wl_output
+
+        if (state.xdg_mgr_name != 0 && state.xdg_mgr_ver != 0) {
+            state.xdg_mgr = static_cast<wl_proxy*>(
+                wl_registry_bind(reg, state.xdg_mgr_name, &kZxdgOutputMgrInterface, state.xdg_mgr_ver));
+            if (state.xdg_mgr) {
+                for (auto& item : state.outputs) {
+                    if (!item->proxy) continue;
+                    item->xdg_proxy = wl_proxy_marshal_flags(
+                        state.xdg_mgr, 1 /* get_xdg_output */, &kZxdgOutputInterface,
+                        state.xdg_mgr_ver, 0, nullptr, item->proxy);
+                    if (item->xdg_proxy) {
+                        wl_proxy_add_listener(
+                            item->xdg_proxy,
+                            reinterpret_cast<void (**)(void)>(const_cast<ZxdgOutputV1Listener*>(&kXdgOutputListener)),
+                            item.get());
+                    }
+                }
+            }
+        }
+        wl_display_roundtrip(dpy); // flush wl_output & zxdg_output_v1 events
+    }
+
+    for (auto& item : state.outputs) {
+        uint32_t eff_w = item->has_logical_size ? item->logical_w : item->width;
+        uint32_t eff_h = item->has_logical_size ? item->logical_h : item->height;
+        if (eff_w > 0 && eff_h > 0) {
+            WaylandOutputInfo info;
+            info.name = item->name;
+            info.description = item->description;
+            info.x = item->has_logical_pos ? item->logical_x : item->x;
+            info.y = item->has_logical_pos ? item->logical_y : item->y;
+            info.logical_w = eff_w;
+            info.logical_h = eff_h;
+            info.physical_w = item->width ? item->width : eff_w;
+            info.physical_h = item->height ? item->height : eff_h;
+            info.refresh_hz = item->refresh_hz ? item->refresh_hz : 60;
+            if (info.logical_w > 0 && info.physical_w > 0) {
+                info.scale_pct = static_cast<uint32_t>(
+                    std::lround(100.0 * static_cast<double>(info.physical_w) / static_cast<double>(info.logical_w)));
+                if (info.scale_pct < 50) info.scale_pct = static_cast<uint32_t>(item->scale) * 100u;
+            } else {
+                info.scale_pct = static_cast<uint32_t>(std::max<int32_t>(1, item->scale)) * 100u;
+            }
+            out.push_back(std::move(info));
+        }
+        if (item->xdg_proxy) {
+            wl_proxy_marshal_flags(item->xdg_proxy, 0 /* destroy */, nullptr,
+                                   wl_proxy_get_version(item->xdg_proxy), WL_MARSHAL_FLAG_DESTROY);
+            item->xdg_proxy = nullptr;
+        }
+        if (item->proxy) {
+            wl_output_destroy(item->proxy);
+            item->proxy = nullptr;
+        }
+    }
+    if (state.xdg_mgr) {
+        wl_proxy_marshal_flags(state.xdg_mgr, 0 /* destroy */, nullptr,
+                               wl_proxy_get_version(state.xdg_mgr), WL_MARSHAL_FLAG_DESTROY);
+        state.xdg_mgr = nullptr;
+    }
+    if (reg) wl_registry_destroy(reg);
+    wl_display_disconnect(dpy);
+    return out;
+}
 
 void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
                                  uint32_t width, uint32_t spa_video_format) {
@@ -460,6 +626,9 @@ bool WaylandScreenCapture::select_display(uint16_t index) {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         selected_index_ = index;
+        if (portal_) {
+            portal_->set_selected_stream_index(index);
+        }
         if (portal_ && portal_->is_active()) {
             auto ps = portal_->active_stream(index);
             new_node = ps.node_id;
@@ -497,6 +666,11 @@ void WaylandScreenCapture::stop_pipewire() {
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         loop = pw_loop_;
+        // Lock the PipeWire loop BEFORE clearing pw_stream_ so any in-flight callback
+        // completes cleanly with valid pointers instead of racing on a null pw_stream_.
+        if (loop) {
+            pw_thread_loop_lock(loop);
+        }
         stream = pw_stream_;
         core = pw_core_;
         ctx = pw_ctx_;
@@ -512,7 +686,6 @@ void WaylandScreenCapture::stop_pipewire() {
     }
 
     if (loop) {
-        pw_thread_loop_lock(loop);
         if (hook) {
             spa_hook_remove(hook);
         }
@@ -720,13 +893,18 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         }
     }
 
-    if (pw_stream_ && info.size.width > 0 && info.size.height > 0) {
-        uint8_t buf[512];
+    pw_stream* stream = pw_stream_;
+    if (stream && info.size.width > 0 && info.size.height > 0) {
+        uint8_t buf[768];
         spa_pod_builder b{};
         spa_pod_builder_init(&b, buf, sizeof(buf));
 
-        int32_t row_stride = static_cast<int32_t>(info.size.width * 4);
-        int32_t byte_size = static_cast<int32_t>(info.size.width * info.size.height * 4);
+        const int32_t min_stride = static_cast<int32_t>(info.size.width * 4u);
+        const int32_t max_stride = min_stride + 4096;
+        const int32_t min_size = static_cast<int32_t>(
+            std::min<int64_t>(INT32_MAX, static_cast<int64_t>(min_stride) * info.size.height));
+        const int32_t max_size = static_cast<int32_t>(
+            std::min<int64_t>(INT32_MAX, static_cast<int64_t>(max_stride) * info.size.height));
 
         spa_pod_frame bf{};
         spa_pod_builder_push_object(&b, &bf, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
@@ -741,11 +919,22 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_blocks, 0);
         spa_pod_builder_int(&b, 1);
 
+        // Use range choices for size & stride so aligned buffers on GNOME Mutter / KDE KWin negotiate cleanly.
+        spa_pod_frame bf_sz{};
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_size, 0);
-        spa_pod_builder_int(&b, byte_size);
+        spa_pod_builder_push_choice(&b, &bf_sz, SPA_CHOICE_Range, 0);
+        spa_pod_builder_int(&b, min_size);
+        spa_pod_builder_int(&b, min_size);
+        spa_pod_builder_int(&b, max_size);
+        spa_pod_builder_pop(&b, &bf_sz);
 
+        spa_pod_frame bf_st{};
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_stride, 0);
-        spa_pod_builder_int(&b, row_stride);
+        spa_pod_builder_push_choice(&b, &bf_st, SPA_CHOICE_Range, 0);
+        spa_pod_builder_int(&b, min_stride);
+        spa_pod_builder_int(&b, min_stride);
+        spa_pod_builder_int(&b, max_stride);
+        spa_pod_builder_pop(&b, &bf_st);
 
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_align, 0);
         spa_pod_builder_int(&b, 16);
@@ -766,18 +955,19 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         const spa_pod* p_meta = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &mf));
 
         const spa_pod* params[2] = {p_buffers, p_meta};
-        pw_stream_update_params(pw_stream_, params, 2);
+        pw_stream_update_params(stream, params, 2);
     }
 }
 
 void WaylandScreenCapture::on_pw_process() {
-    if (!pw_stream_) return;
+    pw_stream* stream = pw_stream_;
+    if (!stream) return;
 
     // Drain any queued buffers down to the newest one to prevent queue latency
     pw_buffer* newest = nullptr;
-    while (pw_buffer* b = pw_stream_dequeue_buffer(pw_stream_)) {
+    while (pw_buffer* b = pw_stream_dequeue_buffer(stream)) {
         if (newest) {
-            pw_stream_queue_buffer(pw_stream_, newest);
+            pw_stream_queue_buffer(stream, newest);
         }
         newest = b;
     }
@@ -785,7 +975,7 @@ void WaylandScreenCapture::on_pw_process() {
 
     spa_buffer* sbuf = newest->buffer;
     if (!sbuf || sbuf->n_datas == 0) {
-        pw_stream_queue_buffer(pw_stream_, newest);
+        pw_stream_queue_buffer(stream, newest);
         return;
     }
 
@@ -869,7 +1059,7 @@ void WaylandScreenCapture::on_pw_process() {
         ::munmap(mapped_ptr, mapped_len);
     }
 
-    pw_stream_queue_buffer(pw_stream_, newest);
+    pw_stream_queue_buffer(stream, newest);
 }
 
 bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {

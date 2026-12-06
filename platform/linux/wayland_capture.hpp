@@ -27,6 +27,22 @@ namespace novadesk {
 void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
                                  uint32_t width, uint32_t spa_video_format);
 
+struct WaylandOutputInfo {
+    std::string name;
+    std::string description;
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t logical_w = 0;
+    uint32_t logical_h = 0;
+    uint32_t physical_w = 0;
+    uint32_t physical_h = 0;
+    uint16_t refresh_hz = 60;
+    uint32_t scale_pct = 100; // e.g. 100, 125, 150, 200
+};
+
+// Read-only wl_output + zxdg_output_manager_v1 query (never triggers portal dialogs).
+std::vector<WaylandOutputInfo> probe_wayland_output_details();
+
 class WaylandScreenCapture : public IScreenCapture {
 public:
     explicit WaylandScreenCapture(std::shared_ptr<WaylandPortalSession> portal = nullptr);

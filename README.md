@@ -139,7 +139,12 @@ tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
 cd RaguDesk-1.3.0-linux-x86_64
 ./install.sh
 ```
-Runtime dependencies (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libpipewire wayland wl-clipboard libx11 libxext libxtst libxfixes libxrandr`.
+Runtime & build dependencies on **Ubuntu, Debian, Fedora, Arch/RaguOS, or openSUSE**:
+```bash
+sudo bash scripts/install_linux_deps.sh
+make -j"$(nproc)" tests all
+./build/ragudesk-host --probe   # Verify GPU encoders, portals, displays & permissions
+```
 
 To enable the dedicated **Linux Virtual Monitor (X11 VKMS)** or **`/dev/uinput` + `/dev/uhid` (Wayland + DualSense)** permissions cleanly:
 ```bash
@@ -158,13 +163,26 @@ sudo bash scripts/setup_virtual_display.sh     # X11 VKMS virtual monitor
 
 ### Linux
 ```bash
+sudo bash scripts/install_linux_deps.sh
 make -j"$(nproc)" tests all
 ./build/ragudesk
 ```
 - `./build/ragudesk` — 3-pane Host & Connect GUI (GTK4).
-- `./build/ragudesk-host` — Headless CLI Host (`--pin`, `--fps`, `--bitrate`, `--codec`, `--res WxH`).
-- `./build/ragudesk-client <host_ip>` — Native Linux Viewer (SDL3 + FFmpeg).
+- `./build/ragudesk-host` — Headless CLI Host (`--probe`, `--pin`, `--fps`, `--bitrate`, `--codec`, `--res WxH`).
+- `./build/ragudesk-client <host_ip>` — Native Linux Viewer (SDL3 + FFmpeg, built automatically when `sdl3` is installed).
+- `./build/test_encoder_cascade --bench` — Headless 1080p60 NVENC / VAAPI / CPU encoder stress benchmark.
 - `bash scripts/package_linux.sh` — Builds the distributable `.tar.gz` archive in `dist/`.
+
+#### Linux Support Matrix
+
+| Area | Status | Notes |
+|---|---|---|
+| **AMD / Intel GPUs (`VAAPI`)** | **Validated** | Auto-scans all `/dev/dri/renderD*` nodes (plus `RAGUDESK_VAAPI_DEVICE`). Tested 60–120 FPS H.264/HEVC. |
+| **NVIDIA GPUs on Linux (`NVENC`)** | **Testing · Seeking testers** | Automatic cascade (`h264_nvenc` / `hevc_nvenc` via system-memory NV12 → `VAAPI` → `libx264` → `libopenh264`). **Run `ragudesk-host --probe` and share the output in an Issue!** |
+| **Windows NVIDIA / AMD / Intel** | **Supported** | Media Foundation enumerates all vendor-agnostic hardware MFTs (`NVENC`, `AMF`, `QSV`). |
+| **Wayland Fractional Scaling (125% / 150%) & Multi-Monitor** | **Supported (in field testing)** | Resolves logical layout via `zxdg_output_manager_v1`, targets active portal stream `node_id`, maps mixed-resolution monitors accurately. |
+| **GNOME Mutter & KDE Plasma Portals** | **Implemented · Seeking testers** | Queries `RemoteDesktop`/`ScreenCast` capability versions, negotiates aligned PipeWire buffers, and embeds cursor on pure Wayland desktops. |
+| **Ubuntu / Fedora / Arch / openSUSE** | **Supported** | Universal `scripts/install_linux_deps.sh` + optional SDL3 (`ragudesk-host` + GTK4 app build everywhere, including Ubuntu 24.04 & Fedora `libopenh264`). |
 
 ### macOS (requires Xcode Command Line Tools only)
 ```bash

@@ -16,9 +16,13 @@ make -j"$NPROC" all
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/libexec" "$STAGE_DIR/share/icons" "$STAGE_DIR/share/ragudesk/devices"
 
-install -m 0755 build/ragudesk        "$STAGE_DIR/bin/ragudesk"
+if [[ -f build/ragudesk ]]; then
+    install -m 0755 build/ragudesk        "$STAGE_DIR/bin/ragudesk"
+fi
 install -m 0755 build/ragudesk-host   "$STAGE_DIR/bin/ragudesk-host"
-install -m 0755 build/ragudesk-client "$STAGE_DIR/bin/ragudesk-client"
+if [[ -f build/ragudesk-client ]]; then
+    install -m 0755 build/ragudesk-client "$STAGE_DIR/bin/ragudesk-client"
+fi
 
 if [[ -f scripts/novadesk-vdisplay-helper ]]; then
     install -m 0755 scripts/novadesk-vdisplay-helper "$STAGE_DIR/libexec/ragudesk-vdisplay-helper"
@@ -50,9 +54,9 @@ PNG_ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"
 DEV_ASSETS_DIR="$HOME/.local/share/ragudesk/devices"
 
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$PNG_ICON_DIR" "$DEV_ASSETS_DIR"
-install -m 0755 "$PKG_DIR/bin/ragudesk"        "$BIN_DIR/ragudesk"
-install -m 0755 "$PKG_DIR/bin/ragudesk-host"   "$BIN_DIR/ragudesk-host"
-install -m 0755 "$PKG_DIR/bin/ragudesk-client" "$BIN_DIR/ragudesk-client"
+[[ -f "$PKG_DIR/bin/ragudesk" ]]        && install -m 0755 "$PKG_DIR/bin/ragudesk"        "$BIN_DIR/ragudesk"
+[[ -f "$PKG_DIR/bin/ragudesk-host" ]]   && install -m 0755 "$PKG_DIR/bin/ragudesk-host"   "$BIN_DIR/ragudesk-host"
+[[ -f "$PKG_DIR/bin/ragudesk-client" ]] && install -m 0755 "$PKG_DIR/bin/ragudesk-client" "$BIN_DIR/ragudesk-client"
 
 if [[ -f "$PKG_DIR/share/icons/ragudesk.png" ]]; then
     cp "$PKG_DIR/share/icons/ragudesk.png" "$PNG_ICON_DIR/ragudesk.png"

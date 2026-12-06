@@ -44,14 +44,31 @@ X11_LIBS      := $(shell pkg-config --libs x11 xext xtst xfixes xrandr)
 WAYLAND_CFLAGS := $(shell pkg-config --cflags libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client xkbcommon)
 WAYLAND_LIBS   := $(shell pkg-config --libs libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client xkbcommon)
 PULSE_LIBS    := $(shell pkg-config --libs libpulse-simple)
+
+HAVE_SDL3 := $(shell pkg-config --exists sdl3 && echo 1 || echo 0)
+HAVE_GTK4 := $(shell pkg-config --exists gtk4 && echo 1 || echo 0)
+
+ifeq ($(HAVE_SDL3),1)
 SDL3_CFLAGS   := $(shell pkg-config --cflags sdl3)
 SDL3_LIBS     := $(shell pkg-config --libs sdl3)
+endif
+
+ifeq ($(HAVE_GTK4),1)
 GTK4_CFLAGS   := $(shell pkg-config --cflags gtk4)
 GTK4_LIBS     := $(shell pkg-config --libs gtk4)
+endif
+
+ALL_TARGETS := $(BUILD)/ragudesk-host
+ifeq ($(HAVE_SDL3),1)
+ALL_TARGETS += $(BUILD)/ragudesk-client
+endif
+ifeq ($(HAVE_GTK4),1)
+ALL_TARGETS += $(BUILD)/ragudesk
+endif
 
 .PHONY: all tests macos check-core-portable clean
 
-all: $(BUILD)/ragudesk-host $(BUILD)/ragudesk-client $(BUILD)/ragudesk
+all: $(ALL_TARGETS)
 
 check-core-portable:
 	$(CXX) -std=c++20 -Wall -Wextra -Werror -O2 -I. -fsyntax-only $(CORE_SRCS)
@@ -153,13 +170,25 @@ $(BUILD)/test_usbip_dualsense: $(CORE_OBJS) $(OBJ)/platform/windows/win_usbip_du
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-tests: check-core-portable $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_wayland_backend $(BUILD)/test_linux_gamepad $(BUILD)/test_loopback_bench
+$(BUILD)/test_encoder_cascade: $(CORE_OBJS) $(OBJ)/platform/linux/ffmpeg_encoder.o $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_encoder_cascade.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS)
+
+TEST_BINS := $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_encoder_cascade $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
+ifeq ($(HAVE_SDL3),1)
+TEST_BINS += $(BUILD)/test_linux_gamepad
+endif
+
+tests: check-core-portable $(TEST_BINS)
 	./$(BUILD)/test_crypto
 	./$(BUILD)/test_transport
 	./$(BUILD)/test_gamepad
 	./$(BUILD)/test_usbip_dualsense
+	./$(BUILD)/test_encoder_cascade
 	./$(BUILD)/test_wayland_backend
+ifeq ($(HAVE_SDL3),1)
 	./$(BUILD)/test_linux_gamepad
+endif
 	./$(BUILD)/test_loopback_bench
 
 macos:

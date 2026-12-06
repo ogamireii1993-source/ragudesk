@@ -4,6 +4,8 @@
 #include "linux_backend.hpp"
 #include "linux_gamepad_host.hpp"
 #include "pulse_audio.hpp"
+#include "wayland_capture.hpp"
+#include "wayland_portal.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -11,13 +13,148 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <sstream>
+#include <sys/utsname.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 std::atomic<bool> g_quit{false};
 void on_signal(int) {
     g_quit = true;
+}
+
+const char* env_or_none(const char* name) {
+    const char* v = std::getenv(name);
+    return (v && *v) ? v : "(unset)";
+}
+
+std::string read_os_pretty_name() {
+    std::ifstream in("/etc/os-release");
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.rfind("PRETTY_NAME=", 0) == 0) {
+            std::string val = line.substr(12);
+            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+                val = val.substr(1, val.size() - 2);
+            }
+            return val;
+        }
+    }
+    return "Linux (unknown distro)";
+}
+
+bool cmd_exists(const char* bin) {
+    const char* path = std::getenv("PATH");
+    if (!path) return false;
+    std::stringstream ss(path);
+    std::string dir;
+    while (std::getline(ss, dir, ':')) {
+        if (dir.empty()) continue;
+        std::string full = dir + "/" + bin;
+        if (::access(full.c_str(), X_OK) == 0) return true;
+    }
+    return false;
+}
+
+std::string format_bitmask_sources(uint32_t mask) {
+    if (mask == 0) return "none";
+    std::string out;
+    if (mask & 1u) out += "MONITOR";
+    if (mask & 2u) { if (!out.empty()) out += "|"; out += "WINDOW"; }
+    if (mask & 4u) { if (!out.empty()) out += "|"; out += "VIRTUAL"; }
+    return out.empty() ? std::to_string(mask) : out;
+}
+
+std::string format_bitmask_cursors(uint32_t mask) {
+    if (mask == 0) return "none";
+    std::string out;
+    if (mask & 1u) out += "HIDDEN";
+    if (mask & 2u) { if (!out.empty()) out += "|"; out += "EMBEDDED"; }
+    if (mask & 4u) { if (!out.empty()) out += "|"; out += "METADATA"; }
+    return out.empty() ? std::to_string(mask) : out;
+}
+
+int run_host_probe() {
+    struct utsname u{};
+    ::uname(&u);
+    bool on_wayland = (novadesk::detect_linux_display_backend() == novadesk::LinuxDisplayBackend::Wayland);
+
+    std::cout << "=== RaguDesk Host Probe ===\n";
+    std::cout << "OS / Distro   : " << read_os_pretty_name() << "\n";
+    std::cout << "Kernel / Arch : " << u.sysname << " " << u.release << " (" << u.machine << ")\n";
+    std::cout << "Session       : " << (on_wayland ? "Wayland" : "X11")
+              << " (XDG_SESSION_TYPE=" << env_or_none("XDG_SESSION_TYPE")
+              << ", WAYLAND_DISPLAY=" << env_or_none("WAYLAND_DISPLAY")
+              << ", DISPLAY=" << env_or_none("DISPLAY") << ")\n";
+    std::cout << "Desktop       : " << env_or_none("XDG_CURRENT_DESKTOP")
+              << " (family=" << novadesk::detect_wayland_desktop_family() << ")\n";
+
+    auto portal = novadesk::probe_wayland_portal_info();
+    std::cout << "Portal D-Bus  : " << (portal.dbus_connected ? "connected" : "unavailable");
+    if (portal.portal_present) {
+        std::cout << " | RemoteDesktop v" << portal.remotedesktop_version
+                  << " | ScreenCast v" << portal.screencast_version
+                  << " | Sources=" << format_bitmask_sources(portal.available_source_types)
+                  << " | Cursors=" << format_bitmask_cursors(portal.available_cursor_modes)
+                  << " | restore_token=" << (portal.has_restore_token ? "present" : "none");
+    } else if (!portal.error.empty()) {
+        std::cout << " (" << portal.error << ")";
+    }
+    std::cout << "\n";
+
+    auto nodes = novadesk::enumerate_vaapi_render_nodes();
+    std::cout << "GPU / DRI     : /dev/nvidia0=" << (::access("/dev/nvidia0", F_OK) == 0 ? "present" : "none")
+              << " | VAAPI nodes=";
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (i > 0) std::cout << ", ";
+        bool exists = (::access(nodes[i].c_str(), F_OK) == 0);
+        bool rw = (::access(nodes[i].c_str(), R_OK | W_OK) == 0);
+        std::cout << nodes[i] << "(" << (exists ? (rw ? "rw" : "no-perm") : "missing") << ")";
+    }
+    std::cout << "\n";
+
+    std::cout << "Input / Clip  : /dev/uinput=" << (::access("/dev/uinput", R_OK | W_OK) == 0 ? "rw" : "denied")
+              << " | /dev/uhid=" << (::access("/dev/uhid", R_OK | W_OK) == 0 ? "rw" : "denied")
+              << " | wl-copy=" << (cmd_exists("wl-copy") ? "yes" : "no") << "\n";
+
+    if (on_wayland) {
+        auto outs = novadesk::probe_wayland_output_details();
+        std::cout << "Displays      : " << outs.size() << " Wayland output(s)\n";
+        for (size_t i = 0; i < outs.size(); ++i) {
+            const auto& o = outs[i];
+            std::cout << "  [" << i << "] " << (o.name.empty() ? "unknown" : o.name)
+                      << " pos=(" << o.x << "," << o.y << ")"
+                      << " logical=" << o.logical_w << "x" << o.logical_h
+                      << " physical=" << o.physical_w << "x" << o.physical_h
+                      << "@" << o.refresh_hz << "Hz"
+                      << " scale=" << o.scale_pct << "%\n";
+        }
+    }
+
+    auto probes = novadesk::probe_linux_encoders(1280, 720, 60);
+    std::cout << "Encoders (cascade test @ 1280x720):\n";
+    for (const auto& p : probes) {
+        std::cout << "  - " << p.name
+                  << (p.is_hardware ? " [HW]" : " [SW]")
+                  << " : " << (p.init_ok ? "READY" : "unavailable")
+                  << " (" << p.detail << ")\n";
+    }
+
+    {
+        novadesk::FFmpegVideoEncoder auto_h264;
+        std::string h264_win = auto_h264.init(1280, 720, 60, 15000, novadesk::VideoCodec::H264, true)
+                                   ? auto_h264.name() : "NONE";
+        novadesk::FFmpegVideoEncoder auto_hevc;
+        std::string hevc_win = auto_hevc.init(1280, 720, 60, 15000, novadesk::VideoCodec::HEVC, true)
+                                   ? auto_hevc.name() : "NONE";
+        std::cout << "Cascade Pick  : H264=" << h264_win << " | HEVC=" << hevc_win << "\n";
+    }
+    std::cout << "===========================\n";
+    return 0;
 }
 } // namespace
 
@@ -77,9 +214,11 @@ int main(int argc, char** argv) {
             } else if (b == "auto") {
                 unsetenv("RAGUDESK_BACKEND");
             }
+        } else if (arg == "--probe") {
+            return run_host_probe();
         } else if (arg == "-h" || arg == "--help") {
-            std::cout << "RaguDesk v1.2 Linux Host (X11 + Wayland Native)\n"
-                      << "Usage: ragudesk-host [--backend auto|x11|wayland] [--pin <6digits|random>] [--port 47989] "
+            std::cout << "RaguDesk v1.3 Linux Host (X11 + Wayland Native)\n"
+                      << "Usage: ragudesk-host [--probe] [--backend auto|x11|wayland] [--pin <6digits|random>] [--port 47989] "
                       << "[--fps 60] [--bitrate 15] [--codec h264|hevc|x264] [--display 0] "
                       << "[--res <WxH>] [--virtual-solo|--virtual-extend|--no-virtual-display] [--no-audio]\n";
             return 0;

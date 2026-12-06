@@ -136,7 +136,12 @@ tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
 cd RaguDesk-1.3.0-linux-x86_64
 ./install.sh
 ```
-Dependencias en runtime (Arch / RaguOS): `gtk4 sdl3 ffmpeg libpulse libpipewire wayland wl-clipboard libx11 libxext libxtst libxfixes libxrandr`.
+Dependencias en **Ubuntu, Debian, Fedora, Arch/RaguOS u openSUSE**:
+```bash
+sudo bash scripts/install_linux_deps.sh
+make -j"$(nproc)" tests all
+./build/ragudesk-host --probe   # Verifica encoders GPU, portales Wayland, monitores y permisos
+```
 
 Para habilitar permisos de **`/dev/uinput` y DualSense `/dev/uhid`** o el **Monitor Virtual X11 (VKMS)**:
 ```bash
@@ -155,9 +160,25 @@ sudo bash scripts/setup_virtual_display.sh     # Monitor virtual X11 VKMS
 
 ### Linux
 ```bash
+sudo bash scripts/install_linux_deps.sh
 make -j"$(nproc)" tests all
 ./build/ragudesk
 ```
+- `./build/ragudesk` — Interfaz GUI Host & Cliente (GTK4).
+- `./build/ragudesk-host` — Host CLI (`--probe`, `--pin`, `--fps`, `--bitrate`, `--codec`, `--res Ancho x Alto`).
+- `./build/ragudesk-client <ip>` — Visor nativo SDL3 + FFmpeg (se compila automáticamente si `sdl3` está instalado).
+- `./build/test_encoder_cascade --bench` — Benchmark headless 1080p@60fps para validar NVENC / VAAPI / CPU sin servidor gráfico.
+
+#### Matriz de soporte Linux
+
+| Área | Estado | Detalles |
+|---|---|---|
+| **GPU AMD / Intel (`VAAPI`)** | **Validado** | Escanea todos los nodos `/dev/dri/renderD*` (y `RAGUDESK_VAAPI_DEVICE`). Probado a 60–120 FPS H.264/HEVC. |
+| **GPU NVIDIA en Linux (`NVENC`)** | **En pruebas · Buscamos testers** | Cascada automática `h264_nvenc` / `hevc_nvenc` (NV12 en memoria de sistema) → `VAAPI` → `libx264` → `libopenh264`. **Ejecuta `ragudesk-host --probe` y pega la salida en un Issue.** |
+| **Windows NVIDIA / AMD / Intel** | **Soportado** | Media Foundation enumera MFTs hardware sin filtrar por fabricante (`NVENC`, `AMF`, `QSV`). |
+| **Wayland Escalado Fraccional (125% / 150%) y Multimonitor** | **Soportado (en pruebas)** | Geometría lógica vía `zxdg_output_manager_v1`, selección correcta del `node_id` activo y mapeo combinado de monitores de distinta resolución. |
+| **Portales estrictos GNOME y KDE Plasma** | **Implementado · Buscamos testers** | Consulta versiones de `RemoteDesktop`/`ScreenCast`, negocia rangos de buffers PipeWire compatibles con Mutter/KWin y cursor embebido en Wayland puro. |
+| **Ubuntu / Fedora / Arch / openSUSE** | **Soportado** | Script universal `scripts/install_linux_deps.sh` + compilación opcional sin SDL3 y fallback `libopenh264` para Fedora base. |
 
 ### macOS (solo requiere Xcode Command Line Tools)
 ```bash

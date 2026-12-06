@@ -18,6 +18,19 @@ struct xkb_state;
 
 namespace novadesk {
 
+struct DesktopRect {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+
+// Maps display-local [0, 1] pointer coordinates into combined multi-monitor desktop [0, 1].
+void map_display_norm_to_desktop(float norm_x, float norm_y,
+                                 const DesktopRect& target,
+                                 const DesktopRect& desktop_union,
+                                 float& out_desktop_nx, float& out_desktop_ny);
+
 // Mapping helpers exported for unit tests.
 int32_t ragudesk_button_to_evdev(uint8_t button);
 int32_t wayland_portal_wheel_steps(float& accum, float delta, bool invert_sign);
@@ -67,6 +80,8 @@ private:
     int32_t bounds_y_ = 0;
     uint32_t bounds_w_ = 1920;
     uint32_t bounds_h_ = 1080;
+    DesktopRect desktop_union_{0, 0, 1920, 1080};
+    bool has_desktop_union_ = false;
 
     float wheel_accum_x_ = 0.0f;
     float wheel_accum_y_ = 0.0f;

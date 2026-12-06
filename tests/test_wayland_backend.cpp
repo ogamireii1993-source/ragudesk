@@ -8,6 +8,7 @@ extern "C" {
 }
 
 #include <cassert>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -113,11 +114,44 @@ int main() {
     assert(!is_xwayland_wine_class(nullptr, nullptr));
     std::cout << "[PASS] Evdev button, scroll axis, sub-pixel aim, and pure gaming keyboard mask\n";
 
-    // 5. Safe lazy construction/destruction (must not hang or open portal dialogs)
+    // 5. Multi-monitor & fractional scaling pointer normalization
+    {
+        auto approx = [](float a, float b) { return std::fabs(a - b) < 1e-4f; };
+        float dx = 0.0f, dy = 0.0f;
+
+        // Single monitor 1920x1080
+        map_display_norm_to_desktop(0.5f, 0.25f, {0, 0, 1920, 1080}, {0, 0, 1920, 1080}, dx, dy);
+        assert(approx(dx, 0.5f) && approx(dy, 0.25f));
+
+        // Dual monitor mixed resolution: Left 2560x1440@(0,0), Right 1920x1080@(2560,0) -> union 4480x1440
+        DesktopRect u_mixed{0, 0, 4480, 1440};
+        map_display_norm_to_desktop(0.5f, 0.5f, {0, 0, 2560, 1440}, u_mixed, dx, dy);
+        assert(approx(dx, 1280.0f / 4480.0f) && approx(dy, 720.0f / 1440.0f));
+
+        map_display_norm_to_desktop(0.5f, 0.5f, {2560, 0, 1920, 1080}, u_mixed, dx, dy);
+        assert(approx(dx, (2560.0f + 960.0f) / 4480.0f) && approx(dy, 540.0f / 1440.0f));
+
+        // Fractional scaling dual monitor with negative X offset:
+        // Left 1920x1080@150% -> logical (-1280, 0, 1280x720); Primary 2560x1440@125% -> logical (0, 0, 2048x1152)
+        // Combined union: x=-1280, y=0, w=3328, h=1152
+        DesktopRect u_frac{-1280, 0, 3328, 1152};
+        map_display_norm_to_desktop(0.0f, 0.0f, {-1280, 0, 1280, 720}, u_frac, dx, dy);
+        assert(approx(dx, 0.0f) && approx(dy, 0.0f));
+        map_display_norm_to_desktop(1.0f, 1.0f, {-1280, 0, 1280, 720}, u_frac, dx, dy);
+        assert(approx(dx, 1280.0f / 3328.0f) && approx(dy, 720.0f / 1152.0f));
+        map_display_norm_to_desktop(-0.5f, 1.8f, {0, 0, 2048, 1152}, u_frac, dx, dy);
+        assert(approx(dx, 1280.0f / 3328.0f) && approx(dy, 1.0f));
+    }
+    std::cout << "[PASS] Multi-monitor & fractional scaling coordinate mapping\n";
+
+    // 6. Safe lazy construction/destruction (must not hang or open portal dialogs)
     {
         auto portal = std::make_shared<WaylandPortalSession>();
         assert(!portal->is_active());
         assert(portal->dup_pipewire_fd() == -1);
+        assert(portal->selected_stream_index() == 0);
+        portal->set_selected_stream_index(1);
+        assert(portal->selected_stream_index() == 1);
         WaylandScreenCapture cap(portal);
         assert(!cap.has_virtual_display());
         assert(cap.virtual_display_backend_name().rfind("wayland-", 0) == 0);
