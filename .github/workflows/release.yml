@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.1)'
+        description: 'Release tag (e.g. v1.3.0)'
         required: true
-        default: 'v1.2.1'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
@@ -57,9 +57,11 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           make check-core-portable
-          make -j"$(nproc)" build/test_crypto build/test_transport build/test_wayland_backend
+          make -j"$(nproc)" build/test_crypto build/test_transport build/test_gamepad build/test_usbip_dualsense build/test_wayland_backend
           ./build/test_crypto
           ./build/test_transport
+          ./build/test_gamepad
+          ./build/test_usbip_dualsense
           ./build/test_wayland_backend
 
       - name: Package Linux release archive
@@ -144,26 +146,27 @@ jobs:
           fi
 
           cat > /tmp/release_notes.md <<'NOTES'
-          ## RaguDesk — Native Ultra-Low-Latency Remote Desktop
+          ## RaguDesk v1.3.0 — Native Ultra-Low-Latency Remote Desktop
+
+          > [!WARNING]
+          > **Windows x64 is Beta & Still Has Known Bugs / La versión de Windows x64 está en Beta y todavía tiene errores:**
+          > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) is published for early testing and **still contains known bugs**. Recent fixes for DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics and Parsec-style Immersive Mode (`Ctrl+Alt+I`) compiled and passed Wine startup smoke tests, **but have not yet been verified on physical Windows hardware**.
+          > La compilación de Windows todavía tiene errores conocidos y sus últimos arreglos de gatillos/háptica DualSense y Modo Inmersivo (`Ctrl+Alt+I`) aún no han sido probados en un equipo Windows real.
 
           ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
           - **Linux (`x86_64` — X11 & Wayland)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh` / descomprime y ejecuta `./install.sh`)
-          - **Windows (`x64`)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / MediaFoundation installer)
+          - **Windows (`x64` — Beta / Con errores)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / Media Foundation installer with bundled `usbip-win2` & `ViGEmBus`)
 
-          ### Highlights / Novedades destacadas
-          - **Native Windows x64 Support (`v1.3`) / Soporte nativo Windows x64**: Zero-WebView pure Win32 + Direct2D Coral-Obsidian UI, DXGI Desktop Duplication capture, hardware Media Foundation H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`), zero-copy D3D11 NV12 rendering, WASAPI loopback/render audio, and Inno Setup x64 installer.
-          - **Full DualSense & Gamepad Passthrough**: Native Sony DualSense & DualSense Edge Adaptive Triggers, 4-channel 48 kHz HD Voice-Coil Haptics, lightbar/LEDs, gyroscope & touchpad via `ViGEmBus` + virtual `USB/IP` (`usbip-win2` on Windows, `/dev/uhid` on Linux, `IOHIDManager` + CoreAudio AUHAL on macOS) alongside Xbox 360 / DualShock 4.
-          - **Native Linux Wayland support / Soporte nativo Wayland en Linux**: Auto-detected alongside X11 (`--backend auto|x11|wayland` / `RAGUDESK_BACKEND`), **PipeWire + `xdg-desktop-portal`** (`RemoteDesktop` + `ScreenCast`) with persistent `restore_token` on GNOME & KDE Plasma, automatic **`/dev/uinput`** + **`wl-clipboard`** fallback on Hyprland, Sway & wlroots, and silent `wl_output` monitor probing with zero startup popups.
-          - **Coral-Obsidian 3-Pane UI**: Synchronized native macOS (Cocoa + Metal + VideoToolbox) and Linux (GTK4 + VAAPI) design with live HUD pill and Control Center.
-          - **Dedicated X11 Virtual Monitor (VKMS Solo / Extend)**: Pure C++20 exact even-pixel **VESA CVT-RBv2** modelines & automatic `picom` GLX resync.
-          - **Security & Workflow**: Ephemeral **X25519 + ChaCha20-Poly1305** E2EE, 1-Click persistent pairing, bidirectional **SHA-256** File Transfers, and 48 kHz stereo IMA-ADPCM audio.
+          ### Highlights / Novedades destacadas (v1.3.0)
+          - **Native Windows x64 Port (Beta) / Port nativo Windows x64 (Beta)**: Zero-WebView pure Win32 + Direct2D Coral-Obsidian UI, DXGI Desktop Duplication, hardware Media Foundation H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`), zero-copy D3D11 NV12 rendering, WASAPI audio, Parsec-style **Immersive Mode (`Ctrl+Alt+I`)**, movable/collapsible **Favicon HUD (`Ctrl+Alt+H`)**, and Inno Setup installer bundling official WHQL `usbip-win2` & `ViGEmBus`.
+          - **Full DualSense & Gamepad Passthrough / Passthrough completo de DualSense**: Native Sony DualSense & DualSense Edge Adaptive Triggers, 4-channel 48 kHz HD Voice-Coil Haptics (`IMA-ADPCM 4ch`), gyroscope/IMU, touchpad & lightbar/LEDs across macOS (`IOHIDManager` + AUHAL), Linux (`/dev/uhid` + 4ch PipeWire/PulseAudio sink), and Windows (Raw HID + WASAPI 4ch + `ViGEmBus` + `USB/IP`), alongside DualShock 4 & Xbox 360.
+          - **Unified v1.3 Interface / Interfaz v1.3 unificada**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, Wake-on-LAN (`Wake PC`), Remote Relay / USB-IP tunnel tab, Quick Connect bar, 1-click pairing, and SHA-256 bidirectional File Transfers.
+          - **Native Linux Wayland & X11 VKMS**: `PipeWire + xdg-desktop-portal` (`restore_token` + `/dev/uinput` + `wl-clipboard`), exact even-pixel **VESA CVT-RBv2** virtual displays, and `WM_TAKE_FOCUS` XWayland Steam Proton fixes.
+          - **End-to-End Encryption / Cifrado E2EE**: Ephemeral **X25519** + HMAC PIN + **ChaCha20-Poly1305** across TCP & UDP (`MTU <= 1280`, `< 3 ms` NACK/PLI recovery).
 
-          ### Bugs Fixed / Errores corregidos
-          - Fixed Wayland `pw_stream_add_listener` null `spa_hook` `SIGSEGV` on first client connect / Corregido `SIGSEGV` al conectar en Wayland.
-          - Fixed Wayland `xdg-desktop-portal-wlr` `buffer constraint mismatch` & custom resolution switching via real `wl_output` names, `SPA_PARAM_BUFFERS_size`/`stride`/`align`, and `wlr-randr --custom-mode` (`@60Hz`/`@50Hz`/`@30Hz`).
-          - Eliminated 30–45 FPS Wayland oscillation with non-blocking steady-state `capture_frame()`, off-lock 32-bit pixel conversion + `O(1)` triple-buffer swaps, `SPA_FORMAT_VIDEO_maxFramerate = 120/1`, and drift-free `sleep_until` pacing.
-          - Fixed cursor trapped behind macOS HUD / Control Center via `cursor_mode = 1` (HIDDEN) preference + `NDMetalView` overlay hit-testing.
+          ### Tip for Steam Games / Consejo en Steam (Linux Host)
+          - If Steam maps DualSense gyro to Left Stick or converts the controller to Xbox 360 (blocking native triggers/haptics), open **Steam → Game Properties → Controller → Disable Steam Input** (or set **Gyro → None**).
 
           > **macOS Gatekeeper note**: First launch on ad-hoc builds may require running `xattr -cr /Applications/RaguDesk.app`.
           > **Support RaguDesk**: [https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)
