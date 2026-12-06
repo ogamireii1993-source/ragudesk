@@ -525,6 +525,43 @@ bool WinDualSenseHapticAudio::open(const std::string& preferred_hint) {
             continue;
         }
 
+        const REFERENCE_TIME hns_buffer = 400000; // 40ms
+        bool float_mode = true;
+        bool initialized = false;
+
+        {
+            WAVEFORMATEX* mix = nullptr;
+            HRESULT mix_hr = client->GetMixFormat(&mix);
+            if (SUCCEEDED(mix_hr) && mix) {
+                if (mix->nChannels == 4 && mix->nSamplesPerSec == 48000) {
+                    bool native_float = false;
+                    bool native_pcm16 = false;
+                    if (mix->wFormatTag == WAVE_FORMAT_IEEE_FLOAT && mix->wBitsPerSample == 32) {
+                        native_float = true;
+                    } else if (mix->wFormatTag == WAVE_FORMAT_PCM && mix->wBitsPerSample == 16) {
+                        native_pcm16 = true;
+                    } else if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE &&
+                               mix->cbSize >= (sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX))) {
+                        const auto* wfex_mix = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mix);
+                        if (IsEqualGUID(wfex_mix->SubFormat, kSubFormatIeeeFloat) && mix->wBitsPerSample == 32) {
+                            native_float = true;
+                        } else if (IsEqualGUID(wfex_mix->SubFormat, kSubFormatPcm) && mix->wBitsPerSample == 16) {
+                            native_pcm16 = true;
+                        }
+                    }
+
+                    if (native_float || native_pcm16) {
+                        if (SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, hns_buffer, 0,
+                                                         mix, nullptr))) {
+                            float_mode = native_float;
+                            initialized = true;
+                        }
+                    }
+                }
+                CoTaskMemFree(mix);
+            }
+        }
+
         auto try_init = [&](bool float_fmt) -> bool {
             WAVEFORMATEXTENSIBLE wfex{};
             wfex.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
@@ -541,29 +578,50 @@ bool WinDualSenseHapticAudio::open(const std::string& preferred_hint) {
 
             const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            const REFERENCE_TIME hns_buffer = 400000; // 40ms
             return SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hns_buffer, 0,
                                                 &wfex.Format, nullptr));
         };
 
-        bool float_mode = true;
-        if (!try_init(true)) {
+        if (!initialized) {
             client.Reset();
             if (FAILED(cand.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                              reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
                 continue;
             }
-            if (!try_init(false)) {
-                continue;
+            if (try_init(true)) {
+                float_mode = true;
+                initialized = true;
+            } else {
+                client.Reset();
+                if (FAILED(cand.device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                                                 reinterpret_cast<void**>(client.GetAddressOf()))) || !client) {
+                    continue;
+                }
+                if (try_init(false)) {
+                    float_mode = false;
+                    initialized = true;
+                }
             }
-            float_mode = false;
+        }
+
+        if (!initialized) {
+            continue;
         }
 
         UINT32 buf_frames = 0;
         ComPtr<IAudioRenderClient> render;
         if (FAILED(client->GetBufferSize(&buf_frames)) || buf_frames == 0 ||
-            FAILED(client->GetService(IID_PPV_ARGS(&render))) || !render ||
-            FAILED(client->Start())) {
+            FAILED(client->GetService(IID_PPV_ARGS(&render))) || !render) {
+            continue;
+        }
+
+        ComPtr<ISimpleAudioVolume> vol;
+        if (SUCCEEDED(client->GetService(IID_PPV_ARGS(&vol))) && vol) {
+            vol->SetMute(FALSE, nullptr);
+            vol->SetMasterVolume(1.0f, nullptr);
+        }
+
+        if (FAILED(client->Start())) {
             continue;
         }
 
@@ -588,7 +646,14 @@ bool WinDualSenseHapticAudio::write_frames_4ch(const int16_t* pcm_4ch, size_t fr
     }
 
     UINT32 padding = 0;
-    if (FAILED(impl_->client->GetCurrentPadding(&padding))) {
+    HRESULT hr = impl_->client->GetCurrentPadding(&padding);
+    if (FAILED(hr)) {
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+            impl_->render.Reset();
+            impl_->client.Reset();
+            impl_->buffer_frames = 0;
+            impl_->open = false;
+        }
         return false;
     }
     UINT32 avail = (impl_->buffer_frames > padding) ? (impl_->buffer_frames - padding) : 0;
@@ -598,7 +663,14 @@ bool WinDualSenseHapticAudio::write_frames_4ch(const int16_t* pcm_4ch, size_t fr
 
     UINT32 to_write = static_cast<UINT32>(std::min<size_t>(avail, frames));
     BYTE* dst = nullptr;
-    if (FAILED(impl_->render->GetBuffer(to_write, &dst)) || !dst) {
+    hr = impl_->render->GetBuffer(to_write, &dst);
+    if (FAILED(hr) || !dst) {
+        if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
+            impl_->render.Reset();
+            impl_->client.Reset();
+            impl_->buffer_frames = 0;
+            impl_->open = false;
+        }
         return false;
     }
 

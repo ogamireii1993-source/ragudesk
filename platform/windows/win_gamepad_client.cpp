@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <utility>
@@ -93,6 +94,27 @@ void append_rgf1_tlv(std::vector<uint8_t>& blob,
     blob.insert(blob.end(), data, data + len);
 }
 
+bool is_valid_ps_calib_report(const uint8_t* data, size_t len) {
+    if (!data || len < 35) return false;
+    auto get_i16 = [data](size_t off) -> int16_t {
+        return static_cast<int16_t>(
+            static_cast<uint16_t>(data[off]) |
+            (static_cast<uint16_t>(data[off + 1]) << 8));
+    };
+    const int32_t speed_plus = get_i16(19);
+    const int32_t speed_minus = get_i16(21);
+    if (speed_plus + speed_minus <= 0) return false;
+
+    const size_t pairs[6][2] = {
+        {7, 9}, {11, 13}, {15, 17},
+        {23, 25}, {27, 29}, {31, 33},
+    };
+    for (const auto& p : pairs) {
+        if (get_i16(p[0]) == get_i16(p[1])) return false;
+    }
+    return true;
+}
+
 bool read_win_hid_feature(HANDLE h,
                           uint16_t feature_buf_len,
                           uint8_t report_id,
@@ -111,29 +133,52 @@ bool read_win_hid_feature(HANDLE h,
     return !out.empty();
 }
 
-bool write_hid_overlapped(HANDLE h, const uint8_t* data, size_t len) {
-    if (h == INVALID_HANDLE_VALUE || !data || len == 0) return false;
-    HANDLE ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!ev) return false;
+bool write_hid_overlapped(HANDLE h,
+                          HANDLE ev,
+                          const uint8_t* data,
+                          size_t len,
+                          DWORD* out_err) {
+    if (out_err) *out_err = ERROR_SUCCESS;
+    if (h == INVALID_HANDLE_VALUE || !ev || !data || len == 0) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
 
+    ::ResetEvent(ev);
     OVERLAPPED ov{};
     ov.hEvent = ev;
     DWORD written = 0;
     BOOL ok = ::WriteFile(h, data, static_cast<DWORD>(len), &written, &ov);
+    DWORD last_err = ERROR_SUCCESS;
     if (!ok) {
-        if (::GetLastError() == ERROR_IO_PENDING) {
-            DWORD w = ::WaitForSingleObject(ev, 100);
+        last_err = ::GetLastError();
+        if (last_err == ERROR_IO_PENDING) {
+            DWORD w = ::WaitForSingleObject(ev, 25);
             if (w == WAIT_OBJECT_0) {
                 ok = ::GetOverlappedResult(h, &ov, &written, FALSE);
+                if (!ok) last_err = ::GetLastError();
             } else {
                 ::CancelIoEx(h, &ov);
-                ::WaitForSingleObject(ev, 50);
+                ::WaitForSingleObject(ev, 20);
                 ok = FALSE;
+                last_err = ERROR_TIMEOUT;
             }
         }
     }
-    ::CloseHandle(ev);
-    return ok && written == static_cast<DWORD>(len);
+
+    if (ok && written == static_cast<DWORD>(len)) {
+        return true;
+    }
+
+    // Fallback for Bluetooth / strict HID stacks that reject WriteFile() for output reports
+    if (::HidD_SetOutputReport(h, const_cast<uint8_t*>(data), static_cast<ULONG>(len))) {
+        return true;
+    }
+    DWORD set_err = ::GetLastError();
+    if (out_err) {
+        *out_err = (last_err != ERROR_SUCCESS) ? last_err : set_err;
+    }
+    return false;
 }
 
 bool report_buttons_or_axes_changed(const uint8_t a[64], const uint8_t b[64], bool is_ds4) {
@@ -227,6 +272,13 @@ struct WinGamepadClient::HidSlot {
     std::atomic<uint8_t> bt_out_seq{0};
     std::mutex write_mu;
     std::thread read_thread;
+
+    std::mutex out_mu;
+    std::condition_variable out_cv;
+    std::deque<std::vector<uint8_t>> out_queue;
+    std::thread write_thread;
+    bool logged_first_out_ok = false;
+    uint32_t out_err_count = 0;
 };
 
 struct WinGamepadClient::XInputSlot {
@@ -289,17 +341,26 @@ struct WinGamepadClient::XInputRuntime {
 struct WinGamepadClient::HapticAudioState {
     std::mutex mu;
     WinDualSenseHapticAudio audio;
+    std::string last_hint;
+    std::chrono::steady_clock::time_point last_open_attempt{};
 
     bool ensure_open(const std::string& hint = "") {
         std::lock_guard<std::mutex> lk(mu);
+        if (!hint.empty()) last_hint = hint;
         if (audio.is_open()) return true;
-        return audio.open(hint);
+        last_open_attempt = std::chrono::steady_clock::now();
+        return audio.open(last_hint);
     }
 
     bool write_frames(const int16_t* pcm_4ch, size_t frames) {
         std::lock_guard<std::mutex> lk(mu);
         if (!audio.is_open()) {
-            if (!audio.open()) return false;
+            auto now = std::chrono::steady_clock::now();
+            if (now - last_open_attempt < std::chrono::seconds(2)) {
+                return false;
+            }
+            last_open_attempt = now;
+            if (!audio.open(last_hint)) return false;
         }
         return audio.write_frames_4ch(pcm_4ch, frames);
     }
@@ -339,8 +400,8 @@ int WinGamepadClient::alloc_slot_locked() const {
 bool WinGamepadClient::start() {
     if (running_.exchange(true)) return true;
 
-    scan_hid_devices();
-
+    // Initial scan_hid_devices() runs inside hid_scan_loop() on an MTA COM thread so
+    // WinDualSenseHapticAudio stays in the same COM apartment as haptic_playback_loop().
     hid_scan_thread_ = std::thread(&WinGamepadClient::hid_scan_loop, this);
     xinput_thread_ = std::thread(&WinGamepadClient::xinput_poll_loop, this);
     haptic_thread_ = std::thread(&WinGamepadClient::haptic_playback_loop, this);
@@ -396,6 +457,8 @@ void WinGamepadClient::stop() {
 void WinGamepadClient::hid_scan_loop() {
     HRESULT hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool com_ok = SUCCEEDED(hr);
+
+    scan_hid_devices();
 
     while (running_.load()) {
         std::unique_lock<std::mutex> lk(scan_cv_mu_);
@@ -524,50 +587,65 @@ void WinGamepadClient::scan_hid_devices() {
                         ? (is_ds4 ? "Wireless Controller" : "DualSense Wireless Controller")
                         : prod_name;
 
-        // Read real hardware Feature Reports into "RGF1" TLV bundle
+        // Read real hardware Feature Reports into "RGF1" TLV bundle (with validated factory defaults)
         std::vector<uint8_t> feat;
         uint16_t fbuf_len = caps.FeatureReportByteLength;
+        bool need_fallback_id = false;
+        bool has_haptic_audio = false;
         if (!is_ds4) {
             if (read_win_hid_feature(h, fbuf_len, 0x05, kDualSenseCalib05Size, feat) &&
-                feat.size() >= 35) {
+                is_valid_ps_calib_report(feat.data(), feat.size())) {
                 append_rgf1_tlv(info.hid_report_desc, 0x05, feat.data(), feat.size());
+            } else {
+                uint8_t def05[kDualSenseCalib05Size]{};
+                dualsense_default_calibration_05(def05);
+                append_rgf1_tlv(info.hid_report_desc, 0x05, def05, sizeof(def05));
             }
             if (read_win_hid_feature(h, fbuf_len, 0x09, kDualSensePairing09Size, feat) &&
                 feat.size() >= 7) {
                 append_rgf1_tlv(info.hid_report_desc, 0x09, feat.data(), feat.size());
+            } else {
+                need_fallback_id = true;
             }
             if (read_win_hid_feature(h, fbuf_len, 0x20, kDualSenseFirmware20Size, feat) &&
                 feat.size() >= 46) {
                 append_rgf1_tlv(info.hid_report_desc, 0x20, feat.data(), feat.size());
+            } else {
+                uint8_t def20[kDualSenseFirmware20Size]{};
+                dualsense_default_firmware_20(def20);
+                append_rgf1_tlv(info.hid_report_desc, 0x20, def20, sizeof(def20));
             }
 
             // Open 4ch WASAPI haptic speaker if DualSense USB audio device is present
             if (!is_bt && haptic_audio_ && haptic_audio_->ensure_open(info.name)) {
                 info.capabilities |= GP_CAP_HAPTIC_AUDIO_4CH;
+                has_haptic_audio = true;
             } else {
                 info.capabilities = static_cast<uint16_t>(
                     info.capabilities & ~static_cast<uint16_t>(GP_CAP_HAPTIC_AUDIO_4CH));
             }
         } else {
-            if (!is_bt) {
-                if (read_win_hid_feature(h, fbuf_len, 0x02, kDs4Calib02Size, feat) &&
-                    feat.size() >= 35) {
-                    append_rgf1_tlv(info.hid_report_desc, 0x02, feat.data(), feat.size());
-                }
-                if (read_win_hid_feature(h, fbuf_len, 0x12, kDs4Mac12Size, feat) &&
-                    feat.size() >= 7) {
-                    append_rgf1_tlv(info.hid_report_desc, 0x12, feat.data(), feat.size());
-                }
-                if (read_win_hid_feature(h, fbuf_len, 0xA3, kDs4FirmwareA3Size, feat) &&
-                    feat.size() >= 43) {
-                    append_rgf1_tlv(info.hid_report_desc, 0xA3, feat.data(), feat.size());
-                }
+            if (!is_bt && read_win_hid_feature(h, fbuf_len, 0x02, kDs4Calib02Size, feat) &&
+                is_valid_ps_calib_report(feat.data(), feat.size())) {
+                append_rgf1_tlv(info.hid_report_desc, 0x02, feat.data(), feat.size());
             } else {
-                (void)read_win_hid_feature(h, fbuf_len, 0x02, kDs4Calib02Size, feat);
-                if (read_win_hid_feature(h, fbuf_len, 0xA3, kDs4FirmwareA3Size, feat) &&
-                    feat.size() >= 43) {
-                    append_rgf1_tlv(info.hid_report_desc, 0xA3, feat.data(), feat.size());
-                }
+                uint8_t def02[kDs4Calib02Size]{};
+                ds4_default_calibration_02(def02);
+                append_rgf1_tlv(info.hid_report_desc, 0x02, def02, sizeof(def02));
+            }
+            if (!is_bt && read_win_hid_feature(h, fbuf_len, 0x12, kDs4Mac12Size, feat) &&
+                feat.size() >= 7) {
+                append_rgf1_tlv(info.hid_report_desc, 0x12, feat.data(), feat.size());
+            } else {
+                need_fallback_id = true;
+            }
+            if (read_win_hid_feature(h, fbuf_len, 0xA3, kDs4FirmwareA3Size, feat) &&
+                feat.size() >= 43) {
+                append_rgf1_tlv(info.hid_report_desc, 0xA3, feat.data(), feat.size());
+            } else {
+                uint8_t defa3[kDs4FirmwareA3Size]{};
+                ds4_default_firmware_a3(defa3);
+                append_rgf1_tlv(info.hid_report_desc, 0xA3, defa3, sizeof(defa3));
             }
         }
 
@@ -601,6 +679,17 @@ void WinGamepadClient::scan_hid_devices() {
             if (!dup) {
                 slot_idx = alloc_slot_locked();
                 if (slot_idx >= 0) {
+                    if (need_fallback_id) {
+                        if (!is_ds4) {
+                            uint8_t def09[kDualSensePairing09Size]{};
+                            dualsense_default_pairing_09(def09, static_cast<uint8_t>(slot_idx));
+                            append_rgf1_tlv(info.hid_report_desc, 0x09, def09, sizeof(def09));
+                        } else {
+                            uint8_t def12[kDs4Mac12Size]{};
+                            ds4_default_mac_12(def12, static_cast<uint8_t>(slot_idx));
+                            append_rgf1_tlv(info.hid_report_desc, 0x12, def12, sizeof(def12));
+                        }
+                    }
                     info.slot = static_cast<uint8_t>(slot_idx);
                     hs->slot = info.slot;
                     hs->info = info;
@@ -616,9 +705,14 @@ void WinGamepadClient::scan_hid_devices() {
         }
 
         log("Attached Windows raw HID Sony controller on slot " + std::to_string(hs->slot) +
-            " (" + info.name + ", " + (is_bt ? "Bluetooth" : "USB") + ")");
+            " (" + info.name + ", " + (is_bt ? "Bluetooth" : "USB") +
+            ", in=" + std::to_string(hs->input_report_len) +
+            ", out=" + std::to_string(hs->output_report_len) +
+            ", rgf1=" + std::to_string(info.hid_report_desc.size()) + "B" +
+            ", haptic_4ch=" + (has_haptic_audio ? "yes" : "no") + ")");
         if (on_connect) on_connect(hs->info);
         hs->read_thread = std::thread(&WinGamepadClient::hid_read_loop, this, hs);
+        hs->write_thread = std::thread(&WinGamepadClient::hid_write_loop, this, hs);
     }
 
     ::SetupDiDestroyDeviceInfoList(dev_info);
@@ -667,9 +761,15 @@ void WinGamepadClient::hid_read_loop(std::shared_ptr<HidSlot> hs) {
 
         if (bytes_read == 0) continue;
 
+        // Windows hidbth.sys pads ReadFile() to InputReportByteLength (78B) even for 10B basic 0x01 reports.
+        size_t eff_len = static_cast<size_t>(bytes_read);
+        if (hs->is_bt && raw[0] == 0x01) {
+            eff_len = hs->is_ds4 ? kDs4BtBasicInputSize : kDualSenseBtBasicInputSize;
+        }
+
         bool converted = hs->is_ds4
-                             ? ds4_bt_input_to_usb(raw.data(), static_cast<size_t>(bytes_read), usb64, false)
-                             : dualsense_bt_input_to_usb(raw.data(), static_cast<size_t>(bytes_read), usb64, false);
+                             ? ds4_bt_input_to_usb(raw.data(), eff_len, usb64, false)
+                             : dualsense_bt_input_to_usb(raw.data(), eff_len, usb64, false);
         if (!converted) continue;
 
         auto now = std::chrono::steady_clock::now();
@@ -718,10 +818,15 @@ void WinGamepadClient::teardown_hid_slot(const std::shared_ptr<HidSlot>& hs, boo
     if (hs->stop_event) {
         ::SetEvent(hs->stop_event);
     }
+    hs->out_cv.notify_all();
 
     if (hs->read_thread.joinable() &&
         hs->read_thread.get_id() != std::this_thread::get_id()) {
         hs->read_thread.join();
+    }
+    if (hs->write_thread.joinable() &&
+        hs->write_thread.get_id() != std::this_thread::get_id()) {
+        hs->write_thread.join();
     }
 
     {
@@ -740,6 +845,62 @@ void WinGamepadClient::teardown_hid_slot(const std::shared_ptr<HidSlot>& hs, boo
     }
 }
 
+void WinGamepadClient::hid_write_loop(std::shared_ptr<HidSlot> hs) {
+    HANDLE write_ev = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!write_ev) return;
+
+    while (running_.load() && !hs->stop_flag.load()) {
+        std::vector<uint8_t> pkt;
+        {
+            std::unique_lock<std::mutex> lk(hs->out_mu);
+            hs->out_cv.wait(lk, [this, &hs]() {
+                return !running_.load() || hs->stop_flag.load() || !hs->out_queue.empty();
+            });
+            if (!running_.load() || hs->stop_flag.load()) break;
+            if (hs->out_queue.empty()) continue;
+            pkt = std::move(hs->out_queue.front());
+            hs->out_queue.pop_front();
+        }
+
+        if (pkt.empty()) continue;
+        DWORD err = ERROR_SUCCESS;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(hs->write_mu);
+            if (hs->handle == INVALID_HANDLE_VALUE) break;
+            ok = write_hid_overlapped(hs->handle, write_ev, pkt.data(), pkt.size(), &err);
+        }
+
+        if (ok) {
+            if (!hs->logged_first_out_ok) {
+                hs->logged_first_out_ok = true;
+                char dbg[160]{};
+                if (!hs->is_ds4 && !hs->is_bt && pkt.size() >= 23 && pkt[0] == 0x02) {
+                    std::snprintf(dbg, sizeof(dbg),
+                                  "id=0x%02X len=%zu f0=0x%02X f1=0x%02X motors=(%u,%u) trig=(0x%02X,0x%02X)",
+                                  pkt[0], pkt.size(), pkt[1], pkt[2], pkt[3], pkt[4], pkt[11], pkt[22]);
+                } else if (!hs->is_ds4 && hs->is_bt && pkt.size() >= 25 && pkt[0] == 0x31) {
+                    std::snprintf(dbg, sizeof(dbg),
+                                  "bt id=0x%02X len=%zu f0=0x%02X f1=0x%02X motors=(%u,%u) trig=(0x%02X,0x%02X)",
+                                  pkt[0], pkt.size(), pkt[3], pkt[4], pkt[5], pkt[6], pkt[13], pkt[24]);
+                } else {
+                    std::snprintf(dbg, sizeof(dbg), "id=0x%02X len=%zu", pkt[0], pkt.size());
+                }
+                log("Slot " + std::to_string(hs->slot) + " first HID output OK: " + std::string(dbg));
+            }
+        } else if (!hs->stop_flag.load() && running_.load()) {
+            uint32_t ec = ++hs->out_err_count;
+            if (ec <= 5u || (ec % 100u) == 0u) {
+                log("Slot " + std::to_string(hs->slot) + " HID output failed (count=" +
+                    std::to_string(ec) + ", err=" + std::to_string(err) +
+                    ", len=" + std::to_string(pkt.size()) + ")");
+            }
+        }
+    }
+
+    ::CloseHandle(write_ev);
+}
+
 void WinGamepadClient::handle_raw_hid_out(uint8_t slot, const uint8_t* report, size_t len) {
     if (!running_.load() || slot >= kMaxGamepads || !report || len == 0) return;
 
@@ -748,43 +909,61 @@ void WinGamepadClient::handle_raw_hid_out(uint8_t slot, const uint8_t* report, s
         std::lock_guard<std::mutex> lk(slots_mu_);
         hs = hid_slots_[slot];
     }
-    if (!hs) return;
+    if (!hs || hs->stop_flag.load()) return;
 
-    std::lock_guard<std::mutex> lk(hs->write_mu);
-    if (hs->handle == INVALID_HANDLE_VALUE) return;
-
+    std::vector<uint8_t> buf;
     if (!hs->is_ds4) {
+        uint8_t ds_usb[kDualSenseUsbOutputSize]{};
+        std::memcpy(ds_usb, report, std::min<size_t>(len, sizeof(ds_usb)));
+        // DualSense firmware compatibility: some games/drivers emit HapticsSelect (0x02) with
+        // non-zero motors without CompatibleVibration (0x01) or byte39 bit2; enable 0x01 safely.
+        if (ds_usb[0] == 0x02 &&
+            (ds_usb[1] & kDsOutFlag0HapticsSelect) != 0 &&
+            (ds_usb[3] != 0 || ds_usb[4] != 0) &&
+            (ds_usb[1] & kDsOutFlag0CompatibleVibration) == 0 &&
+            (ds_usb[39] & 0x04u) == 0) {
+            ds_usb[1] |= kDsOutFlag0CompatibleVibration;
+        }
+
         if (!hs->is_bt) {
             size_t out_len = std::max<size_t>(hs->output_report_len, kDualSenseUsbOutputSize);
-            std::vector<uint8_t> buf(out_len, 0);
-            std::memcpy(buf.data(), report, std::min<size_t>(len, out_len));
-            write_hid_overlapped(hs->handle, buf.data(), buf.size());
+            buf.assign(out_len, 0);
+            std::memcpy(buf.data(), ds_usb, sizeof(ds_usb));
         } else {
             uint8_t bt78[kDualSenseBtOutputSize]{};
             uint8_t seq = hs->bt_out_seq.fetch_add(1, std::memory_order_relaxed) & 0x0Fu;
-            if (dualsense_usb_output_to_bt(report, len, seq, bt78)) {
-                size_t out_len = std::max<size_t>(hs->output_report_len, sizeof(bt78));
-                std::vector<uint8_t> buf(out_len, 0);
-                std::memcpy(buf.data(), bt78, sizeof(bt78));
-                write_hid_overlapped(hs->handle, buf.data(), buf.size());
+            if (!dualsense_usb_output_to_bt(ds_usb, sizeof(ds_usb), seq, bt78)) {
+                return;
             }
+            size_t out_len = std::max<size_t>(hs->output_report_len, sizeof(bt78));
+            buf.assign(out_len, 0);
+            std::memcpy(buf.data(), bt78, sizeof(bt78));
         }
     } else {
         if (!hs->is_bt) {
             size_t out_len = std::max<size_t>(hs->output_report_len, kDs4UsbOutputSize);
-            std::vector<uint8_t> buf(out_len, 0);
+            buf.assign(out_len, 0);
             std::memcpy(buf.data(), report, std::min<size_t>(len, out_len));
-            write_hid_overlapped(hs->handle, buf.data(), buf.size());
         } else {
             uint8_t bt78[kDs4BtOutputSize]{};
-            if (ds4_usb_output_to_bt(report, len, bt78)) {
-                size_t out_len = std::max<size_t>(hs->output_report_len, sizeof(bt78));
-                std::vector<uint8_t> buf(out_len, 0);
-                std::memcpy(buf.data(), bt78, sizeof(bt78));
-                write_hid_overlapped(hs->handle, buf.data(), buf.size());
+            if (!ds4_usb_output_to_bt(report, len, bt78)) {
+                return;
             }
+            size_t out_len = std::max<size_t>(hs->output_report_len, sizeof(bt78));
+            buf.assign(out_len, 0);
+            std::memcpy(buf.data(), bt78, sizeof(bt78));
         }
     }
+
+    if (buf.empty()) return;
+    {
+        std::lock_guard<std::mutex> lk(hs->out_mu);
+        if (hs->out_queue.size() >= 8u) {
+            hs->out_queue.pop_front();
+        }
+        hs->out_queue.push_back(std::move(buf));
+    }
+    hs->out_cv.notify_one();
 }
 
 void WinGamepadClient::handle_feedback(const GamepadFeedback& fb) {
@@ -945,6 +1124,9 @@ void WinGamepadClient::haptic_playback_loop() {
         }
     }
 
+    if (haptic_audio_) {
+        haptic_audio_->close();
+    }
     if (com_ok) ::CoUninitialize();
 }
 

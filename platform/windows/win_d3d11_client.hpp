@@ -23,6 +23,7 @@ struct WinClientConnectOptions {
     bool encrypt = true;
     bool request_pair = true;
     bool fullscreen = false;
+    bool immersive_mode = false;
     bool headless = false;
     int benchmark_frames = 0;
     std::string send_file_path;

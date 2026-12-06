@@ -169,6 +169,7 @@ enum HudBtnId : int {
     kHudBtnFavicon = 1,    // Favicon inside expanded pill (click: collapse to bubble; drag >5px: move pill)
     kHudBtnFullscreen = 2, // Toggle Fullscreen [F11]
     kHudBtnGameMode = 3,   // Toggle Game Mode [Ctrl+Alt+G]
+    kHudBtnImmersive = 8,  // Toggle Immersive Mode [Ctrl+Alt+I]
     kHudBtnAudio = 4,      // Mute / Unmute Audio
     kHudBtnSendFile = 5,   // Send File dialog
     kHudBtnDisconnect = 6, // Close session
@@ -235,32 +236,50 @@ void save_thumbnail_from_frame(const DecodedFrame& df, const std::string& host_i
     }
 }
 
-uint16_t query_win_key_modifiers() {
+uint16_t query_win_key_modifiers(bool async_state = false,
+                                 bool ll_lwin = false,
+                                 bool ll_rwin = false) {
+    auto key_down = [async_state](int vk) -> bool {
+        SHORT s = async_state ? GetAsyncKeyState(vk) : GetKeyState(vk);
+        return (s & 0x8000) != 0;
+    };
     uint16_t mods = MOD_NONE;
-    if ((GetKeyState(VK_LSHIFT) & 0x8000) != 0) mods |= MOD_LSHIFT;
-    if ((GetKeyState(VK_RSHIFT) & 0x8000) != 0) mods |= MOD_RSHIFT;
-    if ((GetKeyState(VK_LCONTROL) & 0x8000) != 0) mods |= MOD_LCTRL;
-    if ((GetKeyState(VK_RCONTROL) & 0x8000) != 0) mods |= MOD_RCTRL;
-    if ((GetKeyState(VK_LMENU) & 0x8000) != 0) mods |= MOD_LALT;
-    if ((GetKeyState(VK_RMENU) & 0x8000) != 0) mods |= MOD_RALT;
-    if ((GetKeyState(VK_LWIN) & 0x8000) != 0) mods |= MOD_LGUI;
-    if ((GetKeyState(VK_RWIN) & 0x8000) != 0) mods |= MOD_RGUI;
+    if (key_down(VK_LSHIFT)) mods |= MOD_LSHIFT;
+    if (key_down(VK_RSHIFT)) mods |= MOD_RSHIFT;
+    if (key_down(VK_LCONTROL)) mods |= MOD_LCTRL;
+    if (key_down(VK_RCONTROL)) mods |= MOD_RCTRL;
+    if (key_down(VK_LMENU)) mods |= MOD_LALT;
+    if (key_down(VK_RMENU)) mods |= MOD_RALT;
+    if (ll_lwin || key_down(VK_LWIN)) mods |= MOD_LGUI;
+    if (ll_rwin || key_down(VK_RWIN)) mods |= MOD_RGUI;
     if ((GetKeyState(VK_CAPITAL) & 0x0001) != 0) mods |= MOD_CAPS;
     return mods;
+}
+
+uint16_t hid_from_vk_and_scan(DWORD vk, uint16_t scan, bool extended) {
+    switch (vk) {
+        case VK_LWIN: return ND_KEY_LGUI;
+        case VK_RWIN: return ND_KEY_RGUI;
+        case VK_TAB: return ND_KEY_TAB;
+        case VK_ESCAPE: return ND_KEY_ESCAPE;
+        case VK_F4: return ND_KEY_F4;
+        case VK_SPACE: return ND_KEY_SPACE;
+        case VK_SNAPSHOT: return ND_KEY_PRINTSCREEN;
+        case VK_PAUSE: return ND_KEY_PAUSE;
+        default: break;
+    }
+    if (scan == 0) {
+        UINT mapped = MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC_EX);
+        scan = static_cast<uint16_t>(mapped & 0xFFu);
+        extended = ((mapped >> 8) & 0xFFu) == 0xE0u;
+    }
+    return windows_scancode_to_hid(scan, extended);
 }
 
 uint16_t hid_from_win_key(WPARAM wParam, LPARAM lParam) {
     uint16_t scan = static_cast<uint16_t>((lParam >> 16) & 0xFF);
     bool extended = (lParam & (1LL << 24)) != 0;
-    if (wParam == VK_PAUSE) {
-        return ND_KEY_PAUSE;
-    }
-    if (scan == 0) {
-        UINT mapped = MapVirtualKeyW(static_cast<UINT>(wParam), MAPVK_VK_TO_VSC_EX);
-        scan = static_cast<uint16_t>(mapped & 0xFF);
-        extended = ((mapped >> 8) & 0xFF) == 0xE0;
-    }
-    return windows_scancode_to_hid(scan, extended);
+    return hid_from_vk_and_scan(static_cast<DWORD>(wParam), scan, extended);
 }
 
 } // namespace
@@ -339,6 +358,12 @@ struct WinD3D11ClientSession::Impl {
     bool allow_tearing = false;
     bool raw_input_registered = false;
     bool relative_mouse = false;
+    std::atomic<bool> immersive_mode{false};
+    HHOOK kbd_hook = nullptr;
+    std::array<bool, 256> ll_swallowed_vk{};
+    std::atomic<bool> ll_lwin_down{false};
+    std::atomic<bool> ll_rwin_down{false};
+    inline static std::atomic<Impl*> s_immersive_impl{nullptr};
     HudMode hud_mode = HudMode::Expanded;
     bool is_fullscreen = false;
     bool os_cursor_hidden = false;
@@ -629,10 +654,158 @@ struct WinD3D11ClientSession::Impl {
         request_render();
     }
 
+    uint16_t current_key_modifiers(bool async_state = false) const {
+        return query_win_key_modifiers(
+            async_state,
+            ll_lwin_down.load(std::memory_order_relaxed),
+            ll_rwin_down.load(std::memory_order_relaxed));
+    }
+
+    void send_remote_key(uint16_t hid, bool down, uint16_t mods) {
+        if (hid == ND_KEY_UNKNOWN || !running.load(std::memory_order_acquire)) return;
+        ByteWriter kw;
+        kw.write_u16(hid);
+        kw.write_u8(down ? 1 : 0);
+        kw.write_u16(mods);
+        enqueue_tcp_high(TcpMsgType::INPUT_KEY, std::move(kw.data()));
+    }
+
+    void release_swallowed_ll_keys() {
+        for (size_t vk = 0; vk < ll_swallowed_vk.size(); ++vk) {
+            if (!ll_swallowed_vk[vk]) continue;
+            ll_swallowed_vk[vk] = false;
+            if (vk == VK_LWIN) ll_lwin_down.store(false, std::memory_order_relaxed);
+            if (vk == VK_RWIN) ll_rwin_down.store(false, std::memory_order_relaxed);
+            uint16_t hid = hid_from_vk_and_scan(static_cast<DWORD>(vk), 0, false);
+            send_remote_key(hid, false, current_key_modifiers(true));
+        }
+        if (ll_lwin_down.exchange(false, std::memory_order_relaxed)) {
+            send_remote_key(ND_KEY_LGUI, false, current_key_modifiers(true));
+        }
+        if (ll_rwin_down.exchange(false, std::memory_order_relaxed)) {
+            send_remote_key(ND_KEY_RGUI, false, current_key_modifiers(true));
+        }
+    }
+
+    static LRESULT CALLBACK ll_keyboard_proc(int nCode, WPARAM wp, LPARAM lp) {
+        if (nCode != HC_ACTION || !lp) {
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+
+        Impl* self = s_immersive_impl.load(std::memory_order_acquire);
+        if (!self || !self->running.load(std::memory_order_acquire) ||
+            !self->immersive_mode.load(std::memory_order_acquire)) {
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+
+        HWND w = self->atomic_hwnd.load(std::memory_order_acquire);
+        if (!w || GetForegroundWindow() != w) {
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+        if ((kb->flags & LLKHF_INJECTED) != 0) {
+            return CallNextHookEx(nullptr, nCode, wp, lp);
+        }
+
+        const bool down = (wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN);
+        const bool up = (wp == WM_KEYUP || wp == WM_SYSKEYUP);
+        const DWORD vk = kb->vkCode;
+
+        const bool lalt = (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0;
+        const bool ralt = (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+        const bool alt_down = lalt || ralt || ((kb->flags & LLKHF_ALTDOWN) != 0);
+        const bool ctrl_down = ((GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0) ||
+                               ((GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0);
+        const bool shift_down = ((GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0) ||
+                                ((GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0);
+        const bool ctrl_lalt = ctrl_down && lalt;
+
+        if (up && vk < self->ll_swallowed_vk.size() && self->ll_swallowed_vk[vk]) {
+            self->ll_swallowed_vk[vk] = false;
+            if (vk == VK_LWIN) self->ll_lwin_down.store(false, std::memory_order_relaxed);
+            if (vk == VK_RWIN) self->ll_rwin_down.store(false, std::memory_order_relaxed);
+            uint16_t hid = hid_from_vk_and_scan(
+                vk, static_cast<uint16_t>(kb->scanCode & 0xFFu), (kb->flags & LLKHF_EXTENDED) != 0);
+            self->send_remote_key(hid, false, self->current_key_modifiers(true));
+            return 1;
+        }
+
+        if (down) {
+            const bool is_ragu_escape =
+                (vk == VK_F11) ||
+                (ctrl_lalt && (vk == 'I' || vk == 'F' || vk == VK_RETURN ||
+                               vk == 'G' || vk == 'H' || vk == 'M' ||
+                               vk == 'D' || vk == 'Q'));
+            if (is_ragu_escape) {
+                return CallNextHookEx(nullptr, nCode, wp, lp);
+            }
+
+            const bool should_swallow =
+                (vk == VK_LWIN || vk == VK_RWIN) ||
+                (vk == VK_TAB && alt_down) ||
+                (vk == VK_ESCAPE && (alt_down || (ctrl_down && !shift_down))) ||
+                (vk == VK_F4 && alt_down && !ctrl_down) ||
+                (vk == VK_SPACE && alt_down && !ctrl_down) ||
+                (vk == VK_SNAPSHOT);
+
+            if (should_swallow) {
+                if (vk < self->ll_swallowed_vk.size()) {
+                    self->ll_swallowed_vk[vk] = true;
+                }
+                if (vk == VK_LWIN) self->ll_lwin_down.store(true, std::memory_order_relaxed);
+                if (vk == VK_RWIN) self->ll_rwin_down.store(true, std::memory_order_relaxed);
+                uint16_t hid = hid_from_vk_and_scan(
+                    vk, static_cast<uint16_t>(kb->scanCode & 0xFFu), (kb->flags & LLKHF_EXTENDED) != 0);
+                self->send_remote_key(hid, true, self->current_key_modifiers(true));
+                return 1;
+            }
+        }
+
+        return CallNextHookEx(nullptr, nCode, wp, lp);
+    }
+
+    void set_immersive_mode(bool enable, bool announce = true) {
+        if (enable) {
+            s_immersive_impl.store(this, std::memory_order_release);
+            if (!kbd_hook) {
+                kbd_hook = SetWindowsHookExW(
+                    WH_KEYBOARD_LL, Impl::ll_keyboard_proc, GetModuleHandleW(nullptr), 0);
+            }
+            if (kbd_hook) {
+                immersive_mode.store(true, std::memory_order_release);
+                if (announce) {
+                    set_status("Immersive Mode ON (Alt+Tab & Win -> Remote | Ctrl+Alt+I)");
+                }
+            } else {
+                immersive_mode.store(false, std::memory_order_release);
+                Impl* expected = this;
+                s_immersive_impl.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+                if (announce) {
+                    set_status("Immersive Mode unavailable");
+                }
+            }
+        } else {
+            bool was = immersive_mode.exchange(false, std::memory_order_acq_rel);
+            release_swallowed_ll_keys();
+            if (kbd_hook) {
+                UnhookWindowsHookEx(kbd_hook);
+                kbd_hook = nullptr;
+            }
+            Impl* expected = this;
+            s_immersive_impl.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            if (was && announce) {
+                set_status("Immersive Mode OFF");
+            }
+        }
+    }
+
     void open_send_file_dialog() {
         if (!hwnd) return;
         bool was_rel = relative_mouse;
         if (was_rel) set_relative_mouse(false);
+        bool was_imm = immersive_mode.load(std::memory_order_acquire);
+        if (was_imm) set_immersive_mode(false, false);
 
         wchar_t file_buf[4096]{};
         OPENFILENAMEW ofn{};
@@ -645,6 +818,10 @@ struct WinD3D11ClientSession::Impl {
         ofn.lpstrTitle = L"Send File to Remote Host";
         if (GetOpenFileNameW(&ofn)) {
             queue_send_file(wide_to_utf8(file_buf));
+        }
+
+        if (was_imm && running.load(std::memory_order_acquire)) {
+            set_immersive_mode(true, false);
         }
     }
 
@@ -1033,10 +1210,10 @@ struct WinD3D11ClientSession::Impl {
             return;
         }
 
-        bool compact = (cw < 820.0f);
-        float pill_w = compact ? std::max(460.0f, std::min(760.0f, cw - 16.0f))
-                               : std::min(796.0f, std::max(600.0f, cw - 20.0f));
-        pill_w = std::min(pill_w, std::max(280.0f, cw - 2.0f * kHudMargin));
+        bool compact = (cw < 920.0f);
+        float pill_w = compact ? std::max(500.0f, std::min(840.0f, cw - 16.0f))
+                               : std::min(900.0f, std::max(720.0f, cw - 20.0f));
+        pill_w = std::min(pill_w, std::max(300.0f, cw - 2.0f * kHudMargin));
 
         float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - pill_w);
         float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudPillH);
@@ -1045,15 +1222,18 @@ struct WinD3D11ClientSession::Impl {
         hud_rect = D2D1::RectF(px, py, px + pill_w, py + kHudPillH);
         hud_favicon_on_right = (hud_anchor_nx > 0.65f);
 
+        const bool imm_on = immersive_mode.load(std::memory_order_relaxed);
         const float min_w = compact ? 24.0f : 26.0f;
-        const float exit_w = compact ? 46.0f : 82.0f;
-        const float file_w = compact ? 44.0f : 72.0f;
-        const float aud_w = compact ? 50.0f : 58.0f;
-        const float game_w = compact ? 54.0f : 136.0f;
-        const float full_w = compact ? 48.0f : 92.0f;
+        const float exit_w = compact ? 44.0f : 78.0f;
+        const float file_w = compact ? 42.0f : 68.0f;
+        const float aud_w = compact ? 48.0f : 54.0f;
+        const float game_w = compact ? 48.0f : 104.0f;
+        const float imm_w = compact ? 46.0f : 122.0f;
+        const float full_w = compact ? 44.0f : 88.0f;
 
         std::wstring full_lbl = compact ? L"Full" : (is_fullscreen ? L"Window [F11]" : L"Full [F11]");
-        std::wstring game_lbl = compact ? L"Game" : L"Game [Ctrl+Alt+G]";
+        std::wstring imm_lbl = compact ? L"Imm" : L"Immersive [C+A+I]";
+        std::wstring game_lbl = compact ? L"Game" : L"Game [C+A+G]";
         std::wstring aud_lbl = audio_muted.load() ? L"Muted" : L"Audio";
         std::wstring file_lbl = compact ? L"File" : L"Send File";
         std::wstring exit_lbl = compact ? L"Exit" : L"Disconnect";
@@ -1075,6 +1255,7 @@ struct WinD3D11ClientSession::Impl {
             push_btn(file_w, file_lbl, kHudBtnSendFile, false, false);
             push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
             push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(imm_w, imm_lbl, kHudBtnImmersive, imm_on, false);
             push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
 
             hud_telem_rect = D2D1::RectF(px + 66.0f, py, std::max(px + 66.0f, rx - 6.0f), py + kHudPillH);
@@ -1096,6 +1277,7 @@ struct WinD3D11ClientSession::Impl {
             push_btn(file_w, file_lbl, kHudBtnSendFile, false, false);
             push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
             push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(imm_w, imm_lbl, kHudBtnImmersive, imm_on, false);
             push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
 
             float tx0 = hud_dot_pt.x + 9.0f;
@@ -1266,7 +1448,9 @@ struct WinD3D11ClientSession::Impl {
 
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 5.2f, 5.2f), br_bg_dark.Get());
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.6f, 3.6f),
-                                         relative_mouse ? br_coral.Get() : br_emerald.Get());
+                                         (relative_mouse || immersive_mode.load(std::memory_order_relaxed))
+                                             ? br_coral.Get()
+                                             : br_emerald.Get());
 
                     if (hovered_hud_area && !hud_dragging && !toast_active && !relative_mouse) {
                         wchar_t tip_buf[128]{};
@@ -1306,7 +1490,9 @@ struct WinD3D11ClientSession::Impl {
 
                     // Live status dot
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.5f, 3.5f),
-                                         relative_mouse ? br_coral.Get() : br_emerald.Get());
+                                         (relative_mouse || immersive_mode.load(std::memory_order_relaxed))
+                                             ? br_coral.Get()
+                                             : br_emerald.Get());
 
                     if (hud_telem_rect.right > hud_telem_rect.left + 20.0f && hud_font) {
                         wchar_t telem_buf[128]{};
@@ -1403,6 +1589,7 @@ struct WinD3D11ClientSession::Impl {
                     hud_pointer_down = false;
                     hud_dragging = false;
                     hud_down_btn = kHudBtnNone;
+                    release_swallowed_ll_keys();
                     if (relative_mouse) {
                         set_relative_mouse(false);
                     }
@@ -1415,10 +1602,17 @@ struct WinD3D11ClientSession::Impl {
                 hud_dragging = false;
                 hud_down_btn = kHudBtnNone;
                 swallowed_hids.fill(false);
+                release_swallowed_ll_keys();
                 if (relative_mouse) {
                     set_relative_mouse(false);
                 }
                 return 0;
+            }
+            case WM_SYSCOMMAND: {
+                if (immersive_mode.load(std::memory_order_acquire) && (wp & 0xFFF0u) == SC_KEYMENU) {
+                    return 0;
+                }
+                return DefWindowProcW(w, msg, wp, lp);
             }
             case WM_CAPTURECHANGED: {
                 if (reinterpret_cast<HWND>(lp) != w) {
@@ -1589,6 +1783,8 @@ struct WinD3D11ClientSession::Impl {
                                     set_status("HUD minimized to icon (Ctrl+Alt+H)");
                                 } else if (up_btn == kHudBtnFullscreen) {
                                     toggle_fullscreen();
+                                } else if (up_btn == kHudBtnImmersive) {
+                                    set_immersive_mode(!immersive_mode.load(std::memory_order_acquire));
                                 } else if (up_btn == kHudBtnGameMode) {
                                     set_relative_mouse(!relative_mouse);
                                 } else if (up_btn == kHudBtnAudio) {
@@ -1679,7 +1875,7 @@ struct WinD3D11ClientSession::Impl {
                 bool down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
                 bool repeat = down && ((lp & (1LL << 30)) != 0);
                 uint16_t hid = hid_from_win_key(wp, lp);
-                uint16_t mods = query_win_key_modifiers();
+                uint16_t mods = current_key_modifiers();
                 // Require Left Alt so AltGr (LCtrl+RAlt) on Spanish/LatAm layouts never fires shortcuts
                 bool ctrl_lalt = ((mods & (MOD_LCTRL | MOD_RCTRL)) != 0) &&
                                  ((mods & MOD_LALT) != 0);
@@ -1694,13 +1890,14 @@ struct WinD3D11ClientSession::Impl {
                         (hid == ND_KEY_F11 || wp == VK_F11 ||
                          (ctrl_lalt && (hid == ND_KEY_F || wp == 'F' ||
                                         hid == ND_KEY_RETURN || wp == VK_RETURN)));
+                    bool is_imm_shortcut = ctrl_lalt && (hid == ND_KEY_I || wp == 'I');
                     bool is_game_shortcut = ctrl_lalt && (hid == ND_KEY_G || wp == 'G');
                     bool is_hud_shortcut = ctrl_lalt && (hid == ND_KEY_H || wp == 'H');
                     bool is_mute_shortcut = ctrl_lalt && (hid == ND_KEY_M || wp == 'M');
                     bool is_disp_shortcut = ctrl_lalt && (hid == ND_KEY_D || wp == 'D') && displays.size() > 1;
                     bool is_quit_shortcut = ctrl_lalt && (hid == ND_KEY_Q || wp == 'Q');
 
-                    if (is_fs_shortcut || is_game_shortcut || is_hud_shortcut ||
+                    if (is_fs_shortcut || is_imm_shortcut || is_game_shortcut || is_hud_shortcut ||
                         is_mute_shortcut || is_disp_shortcut || is_quit_shortcut) {
                         if (hid < swallowed_hids.size()) {
                             swallowed_hids[hid] = true;
@@ -1708,6 +1905,9 @@ struct WinD3D11ClientSession::Impl {
                         if (repeat) return 0;
                         if (is_fs_shortcut) {
                             toggle_fullscreen();
+                        } else if (is_imm_shortcut) {
+                            set_immersive_mode(!immersive_mode.load(std::memory_order_acquire));
+                            request_render();
                         } else if (is_game_shortcut) {
                             set_relative_mouse(!relative_mouse);
                             request_render();
@@ -1784,6 +1984,7 @@ struct WinD3D11ClientSession::Impl {
                 hud_dragging = false;
                 hud_down_btn = kHudBtnNone;
                 if (GetCapture() == w) ReleaseCapture();
+                set_immersive_mode(false, false);
                 set_relative_mouse(false);
                 DestroyWindow(w);
                 return 0;
@@ -1792,6 +1993,7 @@ struct WinD3D11ClientSession::Impl {
                 hud_pointer_down = false;
                 hud_dragging = false;
                 hud_down_btn = kHudBtnNone;
+                set_immersive_mode(false, false);
                 set_relative_mouse(false);
                 running = false;
                 atomic_hwnd.store(nullptr, std::memory_order_release);
@@ -2148,6 +2350,9 @@ struct WinD3D11ClientSession::Impl {
             SetFocus(hwnd);
             if (opts.fullscreen) {
                 toggle_fullscreen();
+            }
+            if (opts.immersive_mode) {
+                set_immersive_mode(true, false);
             }
         }
 
@@ -2577,6 +2782,7 @@ struct WinD3D11ClientSession::Impl {
 
         // Teardown
         running = false;
+        set_immersive_mode(false, false);
         tx_cv.notify_all();
         dec_cv.notify_all();
         if (frame_event) SetEvent(frame_event);

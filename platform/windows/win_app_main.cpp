@@ -353,6 +353,7 @@ enum class ActionId {
     SetCodecHevc,
     ToggleAudio,
     ToggleEncrypt,
+    ToggleImmersive,
     ToggleAutostart,
     FocusField,
 };
@@ -390,6 +391,7 @@ struct AppState {
     novadesk::VideoCodec pref_codec = novadesk::VideoCodec::H264;
     bool pref_audio = true;
     bool pref_encrypt = true;
+    bool pref_immersive = false;
     bool pref_autostart = false;
 
     // Backend instances
@@ -686,6 +688,7 @@ void start_client_connection(AppState* st, const std::string& host, uint16_t por
     opts.host_name = host_name;
     opts.encrypt = st->pref_encrypt;
     opts.request_pair = true;
+    opts.immersive_mode = st->pref_immersive;
     opts.send_file_path = send_file_path;
     opts.stream.target_fps = st->pref_fps;
     opts.stream.bitrate_kbps = st->pref_bitrate_kbps;
@@ -1689,7 +1692,7 @@ void render_ui(AppState* st) {
                           D2D1::RectF(cx0, y, cx0 + 200.0f, y + 32.0f), br_txt.Get());
         y += 46.0f;
 
-        D2D1_RECT_F sr = D2D1::RectF(cx0, y, cx0 + cw, y + 296.0f);
+        D2D1_RECT_F sr = D2D1::RectF(cx0, y, cx0 + cw, y + 340.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 13.0f, 13.0f), br_surface.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
 
@@ -1736,16 +1739,23 @@ void render_ui(AppState* st) {
                     ActionId::ToggleEncrypt, -1, st->pref_encrypt ? 3 : 2);
         ry += 44.0f;
 
+        // Immersive Mode
+        row_label(ry, L"Immersive Mode");
+        draw_button(st, D2D1::RectF(rx, ry, rx + 190.0f, ry + 30.0f),
+                    st->pref_immersive ? L"Enabled (Alt+Tab/Win)" : L"Disabled",
+                    ActionId::ToggleImmersive, -1, st->pref_immersive ? 3 : 0);
+        ry += 44.0f;
+
         // Autostart
         row_label(ry, L"Autostart with Windows");
         draw_button(st, D2D1::RectF(rx, ry, rx + 130.0f, ry + 30.0f),
                     st->pref_autostart ? L"Enabled" : L"Disabled",
                     ActionId::ToggleAutostart, -1, st->pref_autostart ? 3 : 0);
 
-        y += 312.0f;
+        y += 356.0f;
 
         // Session shortcuts & floating HUD quick reference
-        D2D1_RECT_F scr = D2D1::RectF(cx0, y, cx0 + cw, y + 172.0f);
+        D2D1_RECT_F scr = D2D1::RectF(cx0, y, cx0 + cw, y + 197.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_surface.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
         st->rt->DrawTextW(L"SESSION SHORTCUTS & FLOATING HUD", 32, st->fmt_kicker.Get(),
@@ -1756,8 +1766,9 @@ void render_ui(AppState* st) {
             const wchar_t* keys;
             const wchar_t* desc;
         };
-        const ShortcutRow kShortcuts[5] = {
+        const ShortcutRow kShortcuts[6] = {
             {L"F11 / Ctrl+Alt+F / Ctrl+Alt+Enter", L"Toggle Fullscreen"},
+            {L"Ctrl+Alt+I", L"Toggle Immersive Mode (Alt+Tab, Win -> Remote)"},
             {L"Ctrl+Alt+H", L"Compress / Expand HUD Pill (Favicon)"},
             {L"Drag HUD or Favicon", L"Move Anywhere on Screen"},
             {L"Ctrl+Alt+G", L"Toggle Game Mode (Raw Mouse)"},
@@ -1773,7 +1784,7 @@ void render_ui(AppState* st) {
                               br_sec.Get());
             sy += 25.0f;
         }
-        y += 188.0f;
+        y += 213.0f;
     }
 
     st->center_content_h = std::max(body_h, (y + st->center_scroll_y) + 24.0f);
@@ -2069,6 +2080,12 @@ void execute_hit(AppState* st, const HitTarget& hit) {
         case ActionId::SetCodecHevc: st->pref_codec = novadesk::VideoCodec::HEVC; break;
         case ActionId::ToggleAudio: st->pref_audio = !st->pref_audio; break;
         case ActionId::ToggleEncrypt: st->pref_encrypt = !st->pref_encrypt; break;
+        case ActionId::ToggleImmersive:
+            st->pref_immersive = !st->pref_immersive;
+            set_bottom_status(st, st->pref_immersive
+                ? "Sessions will start in Immersive Mode (Alt+Tab/Win -> Remote)"
+                : "Immersive Mode on connect disabled (toggle anytime with Ctrl+Alt+I)");
+            break;
         case ActionId::ToggleAutostart:
             if (set_autostart_enabled(!st->pref_autostart)) {
                 st->pref_autostart = !st->pref_autostart;

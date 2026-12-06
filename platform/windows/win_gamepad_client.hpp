@@ -51,6 +51,7 @@ private:
     void scan_hid_devices();
     void hid_scan_loop();
     void hid_read_loop(std::shared_ptr<HidSlot> hs);
+    void hid_write_loop(std::shared_ptr<HidSlot> hs);
     void teardown_hid_slot(const std::shared_ptr<HidSlot>& hs, bool emit_disc);
 
     void xinput_poll_loop();
