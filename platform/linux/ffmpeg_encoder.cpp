@@ -5,6 +5,13 @@ extern "C" {
 #include <libavutil/log.h>
 }
 
+#ifndef AV_PROFILE_H264_MAIN
+#define AV_PROFILE_H264_MAIN FF_PROFILE_H264_MAIN
+#endif
+#ifndef AV_PROFILE_HEVC_MAIN
+#define AV_PROFILE_HEVC_MAIN FF_PROFILE_HEVC_MAIN
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
@@ -449,10 +456,18 @@ bool FFmpegVideoEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_p
     submit_frame->pts = pts_++;
     if (force_idr_.exchange(false)) {
         submit_frame->pict_type = AV_PICTURE_TYPE_I;
+#ifdef AV_FRAME_FLAG_KEY
         submit_frame->flags |= AV_FRAME_FLAG_KEY;
+#else
+        submit_frame->key_frame = 1;
+#endif
     } else {
         submit_frame->pict_type = AV_PICTURE_TYPE_NONE;
+#ifdef AV_FRAME_FLAG_KEY
         submit_frame->flags &= ~AV_FRAME_FLAG_KEY;
+#else
+        submit_frame->key_frame = 0;
+#endif
     }
 
     if (avcodec_send_frame(ctx_, submit_frame) < 0) return false;
