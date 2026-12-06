@@ -1026,7 +1026,7 @@ struct WinD3D11ClientSession::Impl {
             float by = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
             hud_rect = D2D1::RectF(bx, by, bx + kHudBubbleSize, by + kHudBubbleSize);
             hud_favicon_rect = hud_rect;
-            hud_telem_rect = D2D1::RectF{};
+            hud_telem_rect = D2D1_RECT_F{};
             hud_grip_x = 0.0f;
             hud_dot_pt = D2D1::Point2F(hud_rect.right - 6.5f, hud_rect.bottom - 6.5f);
             hud_buttons.push_back({hud_rect, L"", kHudBtnBubble, false, false});
