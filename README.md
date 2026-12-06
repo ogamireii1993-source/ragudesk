@@ -10,14 +10,14 @@
 
 [![Release](https://img.shields.io/github/v/release/ogamireii1993-source/ragudesk?style=flat-square&color=EF4444&label=Release)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![macOS Universal DMG](https://img.shields.io/badge/macOS-Universal%20.dmg-22C55E?style=flat-square&logo=apple&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
-[![Linux x86_64](https://img.shields.io/badge/Linux-x86__64%20.tar.gz-22C55E?style=flat-square&logo=linux&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
+[![Linux Packages](https://img.shields.io/badge/Linux-.AppImage%20%7C%20.deb%20%7C%20.rpm%20%7C%20Arch-22C55E?style=flat-square&logo=linux&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Windows x64 Beta](https://img.shields.io/badge/Windows-x64%20Beta%20(Known%20Bugs)-F59E0B?style=flat-square&logo=windows&logoColor=white)](#windows-beta-known-issues)
 [![Support on Ko-fi](https://img.shields.io/badge/Support-Ko--fi-EF4444?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/ragudesk)
 [![License: MIT](https://img.shields.io/badge/License-MIT-1B202A?style=flat-square)](LICENSE)
 
 **Native remote desktop & game streaming written 100% from scratch in C++20 and Objective-C++ — zero Electron, zero WebView, zero CPU copies on GPU render — engineered for macOS, Linux, and Windows x64 (Beta) at 60–120 FPS.**
 
-[Download macOS `.dmg`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Download Linux `.tar.gz`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Download Windows `.exe` (Beta)](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Support on Ko-fi](https://ko-fi.com/ragudesk) · [Architecture](#architecture)
+[Download macOS `.dmg`](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Download Linux (`.AppImage` / `.deb` / `.rpm` / Arch)](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Download Windows `.exe` (Beta)](https://github.com/ogamireii1993-source/ragudesk/releases/latest) · [Support on Ko-fi](https://ko-fi.com/ragudesk) · [Architecture](#architecture)
 
 </div>
 
@@ -207,7 +207,7 @@ make -j"$(nproc)" tests all
 | **Windows NVIDIA / AMD / Intel** | **Supported** | Media Foundation enumerates all vendor-agnostic hardware MFTs (`NVENC`, `AMF`, `QSV`). |
 | **Wayland Fractional Scaling (125% / 150%) & Multi-Monitor** | **Supported (in field testing)** | Resolves logical layout via `zxdg_output_manager_v1`, targets active portal stream `node_id`, maps mixed-resolution monitors accurately. |
 | **GNOME Mutter & KDE Plasma Portals** | **Implemented · Seeking testers** | Queries `RemoteDesktop`/`ScreenCast` capability versions, negotiates aligned PipeWire buffers, and embeds cursor on pure Wayland desktops. |
-| **Ubuntu / Fedora / Arch / openSUSE** | **Supported** | Universal `scripts/install_linux_deps.sh` + optional SDL3 (`ragudesk-host` + GTK4 app build everywhere, including Ubuntu 24.04 & Fedora `libopenh264`). |
+| **Ubuntu / Fedora / Arch / openSUSE** | **Validated (Arch, Ubuntu 24.04 & Fedora)** | Native `.deb`, `.rpm` (`fc43`/`fc44`/`fc45`), `.pkg.tar.zst`, and universal `.AppImage`, plus `scripts/install_linux_deps.sh` & Fedora `libopenh264` fallback. |
 
 ### macOS (requires Xcode Command Line Tools only)
 ```bash
