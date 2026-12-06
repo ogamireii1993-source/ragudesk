@@ -28,7 +28,7 @@
 #include <d3dcompiler.h>
 #include <dwmapi.h>
 #include <dwrite.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <objbase.h>
 #include <shellapi.h>
 #include <wrl/client.h>
@@ -37,8 +37,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -53,9 +55,12 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-constexpr UINT kMsgStreamWakeup = WM_APP + 101;
-constexpr UINT_PTR kHudTimerId = 1;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
+
+struct OutTcpMsg {
+    TcpMsgType type{};
+    std::vector<uint8_t> payload;
+};
 
 std::wstring utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -254,11 +259,23 @@ struct WinD3D11ClientSession::Impl {
     std::mutex upload_mu;
     std::vector<std::thread> upload_threads;
 
-    // Decoded video frame handoff
+    // Decoded video frame handoff (buffer-swapped for zero per-frame alloc)
     std::mutex frame_mu;
     DecodedFrame latest_frame;
+    DecodedFrame upload_frame;
     bool has_new_frame = false;
     uint64_t decoded_frames = 0;
+
+    // 2-slot Video Decode Queue (separates UDP rx from WinMfDecoder decode)
+    std::mutex dec_mu;
+    std::condition_variable dec_cv;
+    std::deque<ReassembledFrame> dec_queue;
+
+    // Non-blocking outbound TCP priority queue
+    std::mutex tx_mu;
+    std::condition_variable tx_cv;
+    std::deque<OutTcpMsg> high_tx_q;
+    std::deque<OutTcpMsg> low_tx_q;
 
     // Cursor handoff
     std::mutex cursor_mu;
@@ -279,11 +296,17 @@ struct WinD3D11ClientSession::Impl {
 
     // Win32 window & DirectX state (owned by GUI thread)
     HWND hwnd = nullptr;
+    std::atomic<HWND> atomic_hwnd{nullptr};
+    HANDLE frame_event = nullptr;
+    std::atomic<bool> needs_render{false};
+    bool allow_tearing = false;
     bool raw_input_registered = false;
     bool relative_mouse = false;
     bool show_hud = true;
     bool is_fullscreen = false;
     bool os_cursor_hidden = false;
+    uint8_t held_buttons_mask = 0;
+    std::chrono::steady_clock::time_point last_abs_move_ts{};
     WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
     DWORD saved_style = 0;
 
@@ -327,11 +350,47 @@ struct WinD3D11ClientSession::Impl {
     ComPtr<IDWriteTextFormat> hud_btn_font;
     ComPtr<IDWriteTextFormat> toast_font;
 
+    // Pre-allocated HUD brushes (zero per-frame COM creation)
+    ComPtr<ID2D1SolidColorBrush> br_bg;
+    ComPtr<ID2D1SolidColorBrush> br_border;
+    ComPtr<ID2D1SolidColorBrush> br_emerald;
+    ComPtr<ID2D1SolidColorBrush> br_coral;
+    ComPtr<ID2D1SolidColorBrush> br_btn;
+    ComPtr<ID2D1SolidColorBrush> br_btn_hover;
+    ComPtr<ID2D1SolidColorBrush> br_danger;
+    ComPtr<ID2D1SolidColorBrush> br_txt;
+    ComPtr<ID2D1SolidColorBrush> br_muted;
+
     ComPtr<ID2D1Bitmap> cursor_bitmap;
     CursorImage active_cursor;
 
     uint32_t client_w = 1280;
     uint32_t client_h = 720;
+
+    void request_render() {
+        needs_render.store(true, std::memory_order_release);
+        if (frame_event) {
+            SetEvent(frame_event);
+        }
+    }
+
+    void enqueue_tcp_high(TcpMsgType type, std::vector<uint8_t> payload) {
+        if (!running.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu);
+            high_tx_q.push_back(OutTcpMsg{type, std::move(payload)});
+        }
+        tx_cv.notify_one();
+    }
+
+    void enqueue_tcp_low(TcpMsgType type, std::vector<uint8_t> payload) {
+        if (!running.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(tx_mu);
+            low_tx_q.push_back(OutTcpMsg{type, std::move(payload)});
+        }
+        tx_cv.notify_one();
+    }
 
     void send_udp(const std::vector<uint8_t>& payload) {
         std::lock_guard<std::mutex> lk(udp_tx_mu);
@@ -425,8 +484,30 @@ struct WinD3D11ClientSession::Impl {
         }
     }
 
+    void register_raw_mouse(bool enable) {
+        if (enable) {
+            if (raw_input_registered || !hwnd) return;
+            RAWINPUTDEVICE rid{};
+            rid.usUsagePage = 0x01;
+            rid.usUsage = 0x02;
+            rid.dwFlags = 0; // Foreground-only (no RIDEV_INPUTSINK background flood)
+            rid.hwndTarget = hwnd;
+            raw_input_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
+        } else {
+            if (!raw_input_registered) return;
+            RAWINPUTDEVICE rid{};
+            rid.usUsagePage = 0x01;
+            rid.usUsage = 0x02;
+            rid.dwFlags = RIDEV_REMOVE;
+            rid.hwndTarget = nullptr;
+            RegisterRawInputDevices(&rid, 1, sizeof(rid));
+            raw_input_registered = false;
+        }
+    }
+
     void set_relative_mouse(bool enable) {
         relative_mouse = enable;
+        register_raw_mouse(enable);
         if (enable && hwnd && GetForegroundWindow() == hwnd) {
             RECT rc{};
             GetClientRect(hwnd, &rc);
@@ -523,17 +604,34 @@ struct WinD3D11ClientSession::Impl {
         ComPtr<IDXGIFactory2> dxgi_factory;
         if (FAILED(dxgi_adapter->GetParent(IID_PPV_ARGS(&dxgi_factory)))) return false;
 
+        allow_tearing = false;
+        ComPtr<IDXGIFactory5> dxgi_factory5;
+        if (SUCCEEDED(dxgi_factory.As(&dxgi_factory5)) && dxgi_factory5) {
+            BOOL tearing_ok = FALSE;
+            if (SUCCEEDED(dxgi_factory5->CheckFeatureSupport(
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing_ok, sizeof(tearing_ok))) &&
+                tearing_ok) {
+                allow_tearing = true;
+            }
+        }
+
         DXGI_SWAP_CHAIN_DESC1 scd{};
         scd.Width = client_w;
         scd.Height = client_h;
         scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 2;
+        scd.BufferCount = 3;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+        scd.Flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 
         hr = dxgi_factory->CreateSwapChainForHwnd(d3d_dev.Get(), w, &scd, nullptr, nullptr, &swap_chain);
+        if (FAILED(hr) && allow_tearing) {
+            allow_tearing = false;
+            scd.Flags = 0;
+            hr = dxgi_factory->CreateSwapChainForHwnd(d3d_dev.Get(), w, &scd, nullptr, nullptr, &swap_chain);
+        }
         if (FAILED(hr)) return false;
         dxgi_factory->MakeWindowAssociation(w, DXGI_MWA_NO_ALT_ENTER);
 
@@ -610,6 +708,34 @@ struct WinD3D11ClientSession::Impl {
         return create_swapchain_targets();
     }
 
+    void reset_hud_brushes() {
+        br_bg.Reset();
+        br_border.Reset();
+        br_emerald.Reset();
+        br_coral.Reset();
+        br_btn.Reset();
+        br_btn_hover.Reset();
+        br_danger.Reset();
+        br_txt.Reset();
+        br_muted.Reset();
+    }
+
+    bool create_hud_brushes() {
+        if (!d2d_ctx) return false;
+        reset_hud_brushes();
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x111722, 0.92f), &br_bg);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &br_border);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x34D399, 1.0f), &br_emerald);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xE9534F, 0.95f), &br_coral);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x1F2736, 0.95f), &br_btn);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2B3549, 0.98f), &br_btn_hover);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x521C22, 0.95f), &br_danger);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &br_txt);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &br_muted);
+        return br_bg && br_border && br_emerald && br_coral &&
+               br_btn && br_btn_hover && br_danger && br_txt && br_muted;
+    }
+
     bool create_swapchain_targets() {
         ComPtr<ID3D11Texture2D> backbuf;
         if (FAILED(swap_chain->GetBuffer(0, IID_PPV_ARGS(&backbuf)))) return false;
@@ -624,6 +750,9 @@ struct WinD3D11ClientSession::Impl {
         if (FAILED(d2d_ctx->CreateBitmapFromDxgiSurface(surface.Get(), &bp, &d2d_target_bitmap))) {
             return false;
         }
+        if (!br_bg && !create_hud_brushes()) {
+            return false;
+        }
         return true;
     }
 
@@ -636,7 +765,8 @@ struct WinD3D11ClientSession::Impl {
         d3d_ctx->OMSetRenderTargets(0, nullptr, nullptr);
         rtv.Reset();
         d3d_ctx->Flush();
-        if (SUCCEEDED(swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0))) {
+        UINT sc_flags = allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+        if (SUCCEEDED(swap_chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, sc_flags))) {
             create_swapchain_targets();
         }
     }
@@ -686,14 +816,19 @@ struct WinD3D11ClientSession::Impl {
 
     void upload_plane(ID3D11Texture2D* tex, const uint8_t* src, uint32_t row_bytes,
                       uint32_t src_stride, uint32_t rows, size_t src_buf_size) {
-        if (!tex || !src || src_stride < row_bytes) return;
+        if (!tex || !src || src_stride < row_bytes || rows == 0) return;
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (FAILED(d3d_ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
         auto* dst = static_cast<uint8_t*>(mapped.pData);
-        for (uint32_t r = 0; r < rows; ++r) {
-            size_t soff = static_cast<size_t>(r) * src_stride;
-            if (soff + row_bytes > src_buf_size) break;
-            std::memcpy(dst + static_cast<size_t>(r) * mapped.RowPitch, src + soff, row_bytes);
+        if (mapped.RowPitch == src_stride && src_stride == row_bytes &&
+            static_cast<size_t>(rows) * row_bytes <= src_buf_size) {
+            std::memcpy(dst, src, static_cast<size_t>(row_bytes) * rows);
+        } else {
+            for (uint32_t r = 0; r < rows; ++r) {
+                size_t soff = static_cast<size_t>(r) * src_stride;
+                if (soff + row_bytes > src_buf_size) break;
+                std::memcpy(dst + static_cast<size_t>(r) * mapped.RowPitch, src + soff, row_bytes);
+            }
         }
         d3d_ctx->Unmap(tex, 0);
     }
@@ -767,19 +902,18 @@ struct WinD3D11ClientSession::Impl {
     void render_frame() {
         if (!d3d_ctx || !swap_chain || !rtv) return;
 
-        // 1. Check pending video frame & cursor
-        DecodedFrame df;
+        // 1. Check pending video frame & cursor (swap reusable DecodedFrame buffers)
         bool got_frame = false;
         {
             std::lock_guard<std::mutex> lk(frame_mu);
             if (has_new_frame) {
-                df = std::move(latest_frame);
+                std::swap(upload_frame, latest_frame);
                 has_new_frame = false;
                 got_frame = true;
             }
         }
         if (got_frame) {
-            upload_video_frame(df);
+            upload_video_frame(upload_frame);
         }
 
         CursorImage ci;
@@ -869,7 +1003,7 @@ struct WinD3D11ClientSession::Impl {
                                     D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
             }
 
-            if (show_hud) {
+            if (show_hud && (br_bg || create_hud_brushes())) {
                 uint32_t cfps = 0, rtt = 0, sw = 0, sh = 0;
                 std::string st_txt;
                 std::chrono::steady_clock::time_point st_ts{};
@@ -893,18 +1027,6 @@ struct WinD3D11ClientSession::Impl {
                 const float px = (cw - pill_w) * 0.5f;
                 const float py = 10.0f;
                 hud_pill_rect = D2D1::RectF(px, py, px + pill_w, py + pill_h);
-
-                ComPtr<ID2D1SolidColorBrush> br_bg, br_border, br_emerald, br_coral,
-                    br_btn, br_btn_hover, br_danger, br_txt, br_muted;
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x111722, 0.92f), &br_bg);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &br_border);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x34D399, 1.0f), &br_emerald);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xE9534F, 0.95f), &br_coral);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x1F2736, 0.95f), &br_btn);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2B3549, 0.98f), &br_btn_hover);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x521C22, 0.95f), &br_danger);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &br_txt);
-                d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &br_muted);
 
                 D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_pill_rect, 17.0f, 17.0f);
                 d2d_ctx->FillRoundedRectangle(pill_rr, br_bg.Get());
@@ -972,27 +1094,22 @@ struct WinD3D11ClientSession::Impl {
             if (hr == D2DERR_RECREATE_TARGET) {
                 d2d_ctx->SetTarget(nullptr);
                 d2d_target_bitmap.Reset();
+                reset_hud_brushes();
                 create_swapchain_targets();
             }
         }
 
-        swap_chain->Present(0, 0);
+        swap_chain->Present(0, allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
     }
 
     LRESULT handle_msg(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
             case WM_CREATE: {
                 hwnd = w;
+                atomic_hwnd.store(w, std::memory_order_release);
                 BOOL dark = TRUE;
                 DwmSetWindowAttribute(w, kDwmUseImmersiveDarkMode, &dark, sizeof(dark));
                 DragAcceptFiles(w, TRUE);
-                RAWINPUTDEVICE rid{};
-                rid.usUsagePage = 0x01;
-                rid.usUsage = 0x02;
-                rid.dwFlags = RIDEV_INPUTSINK;
-                rid.hwndTarget = w;
-                raw_input_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
-                SetTimer(w, kHudTimerId, 250, nullptr);
                 return 0;
             }
             case WM_SIZE: {
@@ -1000,6 +1117,7 @@ struct WinD3D11ClientSession::Impl {
                 uint32_t nh = HIWORD(lp);
                 if (nw > 0 && nh > 0 && wp != SIZE_MINIMIZED) {
                     resize_swapchain(nw, nh);
+                    request_render();
                 }
                 return 0;
             }
@@ -1010,8 +1128,15 @@ struct WinD3D11ClientSession::Impl {
                 return 0;
             }
             case WM_KILLFOCUS: {
+                held_buttons_mask = 0;
                 if (relative_mouse) {
                     set_relative_mouse(false);
+                }
+                return 0;
+            }
+            case WM_CAPTURECHANGED: {
+                if (reinterpret_cast<HWND>(lp) != w) {
+                    held_buttons_mask = 0;
                 }
                 return 0;
             }
@@ -1062,17 +1187,26 @@ struct WinD3D11ClientSession::Impl {
                 mouse_client_x = static_cast<float>(GET_X_LPARAM(lp));
                 mouse_client_y = static_cast<float>(GET_Y_LPARAM(lp));
                 mouse_in_client = true;
+                int prev_hover = hovered_hud_btn;
                 hovered_hud_btn = hit_test_hud_button(mouse_client_x, mouse_client_y);
                 if (!relative_mouse && running.load() && !point_in_hud(mouse_client_x, mouse_client_y)) {
-                    float nx = 0.0f, ny = 0.0f;
-                    map_client_to_norm(mouse_client_x, mouse_client_y, nx, ny);
-                    ByteWriter mw;
-                    mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
-                    mw.write_u32(mouse_seq++);
-                    mw.write_u8(0);
-                    mw.write_f32(nx);
-                    mw.write_f32(ny);
-                    send_udp(mw.data());
+                    auto now = std::chrono::steady_clock::now();
+                    if (now - last_abs_move_ts >= std::chrono::milliseconds(3)) {
+                        last_abs_move_ts = now;
+                        float nx = 0.0f, ny = 0.0f;
+                        map_client_to_norm(mouse_client_x, mouse_client_y, nx, ny);
+                        ByteWriter mw;
+                        mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
+                        mw.write_u32(mouse_seq++);
+                        mw.write_u8(0);
+                        mw.write_f32(nx);
+                        mw.write_f32(ny);
+                        send_udp(mw.data());
+                    }
+                }
+                if (hovered_hud_btn != prev_hover ||
+                    (!relative_mouse && cursor_bitmap && active_cursor.visible)) {
+                    request_render();
                 }
                 return 0;
             }
@@ -1090,10 +1224,12 @@ struct WinD3D11ClientSession::Impl {
                     int bid = hit_test_hud_button(mx, my);
                     if (bid == 1) {
                         set_relative_mouse(!relative_mouse);
+                        request_render();
                     } else if (bid == 2) {
                         bool next_mute = !audio_muted.load();
                         audio_muted = next_mute;
                         set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                        request_render();
                     } else if (bid == 3) {
                         open_send_file_dialog();
                     } else if (bid == 4) {
@@ -1121,6 +1257,19 @@ struct WinD3D11ClientSession::Impl {
                         break;
                     default: break;
                 }
+                if (down && GetFocus() != w) {
+                    SetFocus(w);
+                }
+                uint8_t bit = static_cast<uint8_t>(1u << (btn - 1u));
+                if (down) {
+                    if (held_buttons_mask == 0) SetCapture(w);
+                    held_buttons_mask |= bit;
+                } else {
+                    held_buttons_mask &= static_cast<uint8_t>(~bit);
+                    if (held_buttons_mask == 0 && GetCapture() == w) {
+                        ReleaseCapture();
+                    }
+                }
                 float nx = -1.0f, ny = -1.0f;
                 if (!relative_mouse) {
                     map_client_to_norm(mx, my, nx, ny);
@@ -1130,7 +1279,7 @@ struct WinD3D11ClientSession::Impl {
                 bw.write_u8(down ? 1 : 0);
                 bw.write_f32(nx);
                 bw.write_f32(ny);
-                tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_BUTTON, bw.data());
+                enqueue_tcp_high(TcpMsgType::INPUT_MOUSE_BUTTON, std::move(bw.data()));
                 return 0;
             }
             case WM_MOUSEWHEEL:
@@ -1145,7 +1294,7 @@ struct WinD3D11ClientSession::Impl {
                     ww.write_f32(0.0f);
                     ww.write_f32(delta);
                 }
-                tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_WHEEL, ww.data());
+                enqueue_tcp_high(TcpMsgType::INPUT_MOUSE_WHEEL, std::move(ww.data()));
                 return 0;
             }
             case WM_KEYDOWN:
@@ -1167,16 +1316,19 @@ struct WinD3D11ClientSession::Impl {
                     }
                     if (ctrl_alt && hid == ND_KEY_G) {
                         set_relative_mouse(!relative_mouse);
+                        request_render();
                         return 0;
                     }
                     if (ctrl_alt && hid == ND_KEY_H) {
                         show_hud = !show_hud;
+                        request_render();
                         return 0;
                     }
                     if (ctrl_alt && hid == ND_KEY_M) {
                         bool next_mute = !audio_muted.load();
                         audio_muted = next_mute;
                         set_status(next_mute ? "Audio Muted" : "Audio Unmuted");
+                        request_render();
                         return 0;
                     }
                     if (ctrl_alt && hid == ND_KEY_D && displays.size() > 1) {
@@ -1190,7 +1342,7 @@ struct WinD3D11ClientSession::Impl {
                         cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
                         cw.write_u8(live_cfg.audio_enabled);
                         cw.write_u8(live_cfg.low_latency_mode);
-                        tcp_ch.send_msg(TcpMsgType::STREAM_CONFIG, cw.data());
+                        enqueue_tcp_high(TcpMsgType::STREAM_CONFIG, std::move(cw.data()));
                         return 0;
                     }
                     if (ctrl_alt && hid == ND_KEY_Q) {
@@ -1204,7 +1356,7 @@ struct WinD3D11ClientSession::Impl {
                     kw.write_u16(hid);
                     kw.write_u8(down ? 1 : 0);
                     kw.write_u16(mods);
-                    tcp_ch.send_msg(TcpMsgType::INPUT_KEY, kw.data());
+                    enqueue_tcp_high(TcpMsgType::INPUT_KEY, std::move(kw.data()));
                 }
                 return 0;
             }
@@ -1223,20 +1375,6 @@ struct WinD3D11ClientSession::Impl {
                 DragFinish(drop);
                 return 0;
             }
-            case kMsgStreamWakeup:
-                render_frame();
-                if (!running.load()) {
-                    DestroyWindow(w);
-                }
-                return 0;
-            case WM_TIMER:
-                if (wp == kHudTimerId) {
-                    render_frame();
-                    if (!running.load()) {
-                        DestroyWindow(w);
-                    }
-                }
-                return 0;
             case WM_PAINT: {
                 PAINTSTRUCT ps_paint{};
                 BeginPaint(w, &ps_paint);
@@ -1246,23 +1384,18 @@ struct WinD3D11ClientSession::Impl {
             }
             case WM_CLOSE:
                 running = false;
+                held_buttons_mask = 0;
+                if (GetCapture() == w) ReleaseCapture();
                 set_relative_mouse(false);
                 DestroyWindow(w);
                 return 0;
             case WM_DESTROY:
-                KillTimer(w, kHudTimerId);
+                held_buttons_mask = 0;
                 set_relative_mouse(false);
-                if (raw_input_registered) {
-                    RAWINPUTDEVICE rid{};
-                    rid.usUsagePage = 0x01;
-                    rid.usUsage = 0x02;
-                    rid.dwFlags = RIDEV_REMOVE;
-                    rid.hwndTarget = nullptr;
-                    RegisterRawInputDevices(&rid, 1, sizeof(rid));
-                    raw_input_registered = false;
-                }
                 running = false;
+                atomic_hwnd.store(nullptr, std::memory_order_release);
                 hwnd = nullptr;
+                request_render();
                 PostQuitMessage(0);
                 return 0;
             default:
@@ -1368,19 +1501,17 @@ struct WinD3D11ClientSession::Impl {
             send_udp(bind_payload);
         }
 
-        WinMfDecoder decoder;
-        if (!decoder.init(opts.stream.video_codec)) {
-            closed_error = "Failed to initialize Media Foundation video decoder";
-            std::cerr << closed_error << "\n";
-            tcp_ch.close();
-            udp_sock.close();
-            if (com_init) CoUninitialize();
-            notify_closed();
-            return 1;
+        if (!opts.headless) {
+            frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (!frame_event) {
+                closed_error = "Failed to create client frame event";
+                tcp_ch.close();
+                udp_sock.close();
+                if (com_init) CoUninitialize();
+                notify_closed();
+                return 1;
+            }
         }
-
-        WinWasapiPlayback audio_out;
-        bool audio_ok = (!opts.headless && opts.stream.audio_enabled) ? audio_out.init(48000, 2) : false;
 
         running = true;
         if (!opts.send_file_path.empty()) {
@@ -1392,14 +1523,14 @@ struct WinD3D11ClientSession::Impl {
         std::atomic<uint32_t> raw_hid_seq{1};
         gamepad_client.on_connect = [this](const GamepadInfo& info) {
             if (!running.load()) return;
-            tcp_ch.send_msg(TcpMsgType::GAMEPAD_CONNECT, serialize_gamepad_info(info));
+            enqueue_tcp_high(TcpMsgType::GAMEPAD_CONNECT, serialize_gamepad_info(info));
             set_status("Gamepad: " + info.name);
         };
         gamepad_client.on_disconnect = [this](uint8_t slot) {
             if (!running.load()) return;
             ByteWriter dw(4);
             dw.write_u8(slot);
-            tcp_ch.send_msg(TcpMsgType::GAMEPAD_DISCONNECT, dw.data());
+            enqueue_tcp_high(TcpMsgType::GAMEPAD_DISCONNECT, std::move(dw.data()));
         };
         gamepad_client.on_state = [this](const GamepadState& gs) {
             if (!running.load()) return;
@@ -1434,8 +1565,131 @@ struct WinD3D11ClientSession::Impl {
                 if (!running.load() || txt.empty()) return;
                 ByteWriter cw;
                 cw.write_str32(txt);
-                tcp_ch.send_msg(TcpMsgType::CLIPBOARD_TEXT, cw.data());
+                enqueue_tcp_low(TcpMsgType::CLIPBOARD_TEXT, std::move(cw.data()));
             });
+        }
+
+        // Dedicated video decode thread (MTA COM: owns WinMfDecoder for hardware DXVA)
+        std::mutex dec_init_mu;
+        std::condition_variable dec_init_cv;
+        bool dec_init_done = false;
+        bool dec_init_ok = false;
+        std::thread decode_thread([&]() {
+            HRESULT dcom_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool dcom_ok = SUCCEEDED(dcom_hr);
+
+            WinMfDecoder decoder;
+            bool ok_init = decoder.init(opts.stream.video_codec);
+            {
+                std::lock_guard<std::mutex> lk(dec_init_mu);
+                dec_init_ok = ok_init;
+                dec_init_done = true;
+            }
+            dec_init_cv.notify_all();
+
+            if (ok_init) {
+                VideoCodec active_codec = opts.stream.video_codec;
+                auto connect_ts = std::chrono::steady_clock::now();
+                auto last_thumb = connect_ts;
+                auto fps_start = connect_ts;
+                auto last_decode_pli = connect_ts - std::chrono::seconds(1);
+                bool saved_first_thumb = false;
+                uint32_t fps_cnt = 0;
+                uint32_t consecutive_no_output = 0;
+                DecodedFrame work_frame;
+
+                while (running.load()) {
+                    ReassembledFrame rf;
+                    {
+                        std::unique_lock<std::mutex> lk(dec_mu);
+                        dec_cv.wait(lk, [&]() {
+                            return !running.load() || !dec_queue.empty();
+                        });
+                        if (!running.load()) break;
+                        rf = std::move(dec_queue.front());
+                        dec_queue.pop_front();
+                    }
+
+                    VideoCodec fcodec = (rf.video_flags & kVideoFlagHevc) ? VideoCodec::HEVC : VideoCodec::H264;
+                    if (fcodec != active_codec) {
+                        decoder.init(fcodec);
+                        active_codec = fcodec;
+                    }
+
+                    if (decoder.decode(rf.data.data(), rf.data.size(), work_frame)) {
+                        consecutive_no_output = 0;
+                        ++fps_cnt;
+                        auto t_now = std::chrono::steady_clock::now();
+                        bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
+                                          (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
+                        if (want_thumb && !opts.headless) {
+                            saved_first_thumb = true;
+                            last_thumb = t_now;
+                            save_thumbnail_from_frame(work_frame, hs.host_id, opts.host);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(stats_mu);
+                            stream_w = static_cast<uint16_t>(work_frame.width);
+                            stream_h = static_cast<uint16_t>(work_frame.height);
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(frame_mu);
+                            std::swap(latest_frame, work_frame);
+                            has_new_frame = true;
+                            ++decoded_frames;
+                        }
+                        request_render();
+                    } else {
+                        ++consecutive_no_output;
+                        bool need_more = decoder.last_decode_needed_more_input();
+                        auto pli_now = std::chrono::steady_clock::now();
+                        bool send_pli = (!need_more && (pli_now - last_decode_pli >= std::chrono::milliseconds(400))) ||
+                                        (need_more && consecutive_no_output >= 8u &&
+                                         (pli_now - last_decode_pli >= std::chrono::milliseconds(800)));
+                        if (send_pli) {
+                            last_decode_pli = pli_now;
+                            std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
+                            send_udp(pli);
+                        }
+                    }
+
+                    auto fnow = std::chrono::steady_clock::now();
+                    if (fnow - fps_start >= std::chrono::seconds(1)) {
+                        double secs = std::chrono::duration<double>(fnow - fps_start).count();
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        client_fps = static_cast<uint32_t>(fps_cnt / std::max(0.001, secs) + 0.5);
+                        fps_cnt = 0;
+                        fps_start = fnow;
+                    }
+                }
+            }
+
+            if (dcom_ok) CoUninitialize();
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(dec_init_mu);
+            dec_init_cv.wait(lk, [&]() { return dec_init_done; });
+        }
+        if (!dec_init_ok) {
+            closed_error = "Failed to initialize Media Foundation video decoder";
+            std::cerr << closed_error << "\n";
+            running = false;
+            dec_cv.notify_all();
+            if (decode_thread.joinable()) decode_thread.join();
+            if (!opts.headless) {
+                clipboard.stop();
+                gamepad_client.stop();
+            }
+            tcp_ch.close();
+            udp_sock.close();
+            if (frame_event) {
+                CloseHandle(frame_event);
+                frame_event = nullptr;
+            }
+            if (com_init) CoUninitialize();
+            notify_closed();
+            return 1;
         }
 
         // Create Win32 Window + D3D11/D2D1 if not headless
@@ -1471,25 +1725,66 @@ struct WinD3D11ClientSession::Impl {
                     DestroyWindow(hwnd);
                     hwnd = nullptr;
                 }
+                atomic_hwnd.store(nullptr, std::memory_order_release);
                 running = false;
+                dec_cv.notify_all();
+                if (decode_thread.joinable()) decode_thread.join();
                 clipboard.stop();
                 gamepad_client.stop();
-                if (audio_ok) audio_out.close();
                 tcp_ch.close();
                 udp_sock.close();
+                if (frame_event) {
+                    CloseHandle(frame_event);
+                    frame_event = nullptr;
+                }
                 if (com_init) CoUninitialize();
                 notify_closed();
                 return 1;
             }
             ShowWindow(hwnd, SW_SHOW);
             UpdateWindow(hwnd);
+            SetForegroundWindow(hwnd);
+            SetFocus(hwnd);
             if (opts.fullscreen) {
                 toggle_fullscreen();
             }
         }
 
-        // UDP receiver thread
+        // Dedicated non-blocking outbound TCP priority sender thread
+        std::thread tx_thread([&]() {
+            while (running.load()) {
+                OutTcpMsg msg;
+                {
+                    std::unique_lock<std::mutex> lk(tx_mu);
+                    tx_cv.wait(lk, [&]() {
+                        return !running.load() || !high_tx_q.empty() || !low_tx_q.empty();
+                    });
+                    if (!running.load()) break;
+                    if (!high_tx_q.empty()) {
+                        msg = std::move(high_tx_q.front());
+                        high_tx_q.pop_front();
+                    } else {
+                        msg = std::move(low_tx_q.front());
+                        low_tx_q.pop_front();
+                    }
+                }
+                if (!tcp_ch.send_msg(msg.type, msg.payload)) {
+                    running = false;
+                    dec_cv.notify_all();
+                    request_render();
+                    break;
+                }
+            }
+        });
+
+        // UDP receiver thread (MTA COM: owns WinWasapiPlayback + pushes completed frames to decode_thread)
         std::thread udp_thread([&]() {
+            HRESULT ucom_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool ucom_ok = SUCCEEDED(ucom_hr);
+
+            WinWasapiPlayback audio_out;
+            bool audio_ok = (!opts.headless && opts.stream.audio_enabled) ? audio_out.init(48000, 2) : false;
+
             VideoReassembler reassembler;
             ImaAdpcmDecoder adpcm;
             ImaAdpcm4chDecoder haptic_adpcm[kMaxGamepads];
@@ -1498,13 +1793,6 @@ struct WinD3D11ClientSession::Impl {
             std::vector<ReassembledFrame> completed;
             auto last_maint = std::chrono::steady_clock::now();
             auto last_bind = last_maint;
-            auto fps_start = last_maint;
-            auto connect_ts = last_maint;
-            auto last_thumb = last_maint;
-            auto last_decode_pli = last_maint - std::chrono::seconds(1);
-            bool saved_first_thumb = false;
-            uint32_t fps_cnt = 0;
-            VideoCodec active_codec = opts.stream.video_codec;
 
             auto process_udp = [&](int n) {
                 if (!parse_udp_packet(buf, static_cast<size_t>(n), session_id,
@@ -1520,44 +1808,16 @@ struct WinD3D11ClientSession::Impl {
                         if (reassembler.waiting_for_idr() && !is_key) {
                             continue;
                         }
-                        VideoCodec fcodec = (rf.video_flags & kVideoFlagHevc) ? VideoCodec::HEVC : VideoCodec::H264;
-                        if (fcodec != active_codec) {
-                            decoder.init(fcodec);
-                            active_codec = fcodec;
+                        {
+                            std::lock_guard<std::mutex> lk(dec_mu);
+                            if (dec_queue.size() >= 2 && is_key) {
+                                dec_queue.clear();
+                            } else if (dec_queue.size() >= 2) {
+                                dec_queue.pop_front();
+                            }
+                            dec_queue.push_back(std::move(rf));
                         }
-                        DecodedFrame df;
-                        if (decoder.decode(rf.data.data(), rf.data.size(), df)) {
-                            auto t_now = std::chrono::steady_clock::now();
-                            bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
-                                              (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
-                            if (want_thumb && !opts.headless) {
-                                saved_first_thumb = true;
-                                last_thumb = t_now;
-                                save_thumbnail_from_frame(df, hs.host_id, opts.host);
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(stats_mu);
-                                stream_w = static_cast<uint16_t>(df.width);
-                                stream_h = static_cast<uint16_t>(df.height);
-                            }
-                            {
-                                std::lock_guard<std::mutex> lk(frame_mu);
-                                latest_frame = std::move(df);
-                                has_new_frame = true;
-                                ++decoded_frames;
-                            }
-                            ++fps_cnt;
-                            if (hwnd) {
-                                PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
-                            }
-                        } else {
-                            auto pli_now = std::chrono::steady_clock::now();
-                            if (pli_now - last_decode_pli >= std::chrono::milliseconds(250)) {
-                                last_decode_pli = pli_now;
-                                std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
-                                send_udp(pli);
-                            }
-                        }
+                        dec_cv.notify_one();
                     }
                 } else if (mtype == UdpMsgType::UDP_AUDIO && audio_ok && !audio_muted.load()) {
                     ByteReader ar(payload);
@@ -1637,14 +1897,10 @@ struct WinD3D11ClientSession::Impl {
                     std::vector<uint8_t> b = {static_cast<uint8_t>(UdpMsgType::UDP_BIND)};
                     send_udp(b);
                 }
-                if (now - fps_start >= std::chrono::seconds(1)) {
-                    double secs = std::chrono::duration<double>(now - fps_start).count();
-                    std::lock_guard<std::mutex> lk(stats_mu);
-                    client_fps = static_cast<uint32_t>(fps_cnt / std::max(0.001, secs) + 0.5);
-                    fps_cnt = 0;
-                    fps_start = now;
-                }
             }
+
+            if (audio_ok) audio_out.close();
+            if (ucom_ok) CoUninitialize();
         });
 
         // TCP control receiver thread
@@ -1658,7 +1914,7 @@ struct WinD3D11ClientSession::Impl {
                     last_ping = now;
                     ByteWriter pw;
                     pw.write_u64(steady_now_us());
-                    tcp_ch.send_msg(TcpMsgType::PING, pw.data());
+                    enqueue_tcp_high(TcpMsgType::PING, std::move(pw.data()));
                 }
                 if (!tcp_ch.poll_readable(50)) continue;
 
@@ -1667,7 +1923,9 @@ struct WinD3D11ClientSession::Impl {
                 std::vector<uint8_t> payload;
                 if (!tcp_ch.recv_msg(type, payload, flags, 2000)) {
                     running = false;
-                    if (hwnd) PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
+                    dec_cv.notify_all();
+                    tx_cv.notify_all();
+                    request_render();
                     break;
                 }
                 ByteReader r(payload);
@@ -1699,9 +1957,12 @@ struct WinD3D11ClientSession::Impl {
                             ci.rgba.resize(bytes);
                             if (bytes > 0) r.read_bytes(ci.rgba.data(), bytes);
                             if (r.ok()) {
-                                std::lock_guard<std::mutex> lk(cursor_mu);
-                                pending_cursor = std::move(ci);
-                                has_new_cursor = true;
+                                {
+                                    std::lock_guard<std::mutex> lk(cursor_mu);
+                                    pending_cursor = std::move(ci);
+                                    has_new_cursor = true;
+                                }
+                                request_render();
                             }
                         }
                         break;
@@ -1787,7 +2048,9 @@ struct WinD3D11ClientSession::Impl {
                     }
                     case TcpMsgType::DISCONNECT:
                         running = false;
-                        if (hwnd) PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
+                        dec_cv.notify_all();
+                        tx_cv.notify_all();
+                        request_render();
                         break;
                     case TcpMsgType::DISPLAY_LIST: {
                         uint16_t active_idx = r.read_u16();
@@ -1877,29 +2140,65 @@ struct WinD3D11ClientSession::Impl {
                           << "ms | RTT=" << (rtt / 1000.0) << "ms" << std::endl;
             }
         } else {
-            MSG msg{};
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            // Strict input-first GUI loop: never starve QS_INPUT with posted frame messages
+            render_frame();
+            while (running.load()) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) {
+                        running = false;
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (!running.load()) break;
+
+                if (needs_render.exchange(false, std::memory_order_acq_rel)) {
+                    render_frame();
+                }
+
+                HANDLE handles[1] = {frame_event};
+                DWORD wr = MsgWaitForMultipleObjects(1, handles, FALSE, 250, QS_ALLINPUT);
+                if (wr == WAIT_TIMEOUT) {
+                    needs_render.store(true, std::memory_order_release);
+                }
+            }
+            if (hwnd) {
+                DestroyWindow(hwnd);
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
             }
         }
 
         // Teardown
         running = false;
+        tx_cv.notify_all();
+        dec_cv.notify_all();
+        if (frame_event) SetEvent(frame_event);
         join_uploads();
         if (!opts.headless) {
             clipboard.stop();
             gamepad_client.stop();
         }
+        if (tx_thread.joinable()) tx_thread.join();
         tcp_ch.send_msg(TcpMsgType::DISCONNECT);
         tcp_ch.close();
-        if (udp_thread.joinable()) udp_thread.join();
-        if (tcp_thread.joinable()) tcp_thread.join();
         udp_sock.close();
-        if (audio_ok) audio_out.close();
+        if (udp_thread.joinable()) udp_thread.join();
+        if (decode_thread.joinable()) decode_thread.join();
+        if (tcp_thread.joinable()) tcp_thread.join();
+        if (frame_event) {
+            CloseHandle(frame_event);
+            frame_event = nullptr;
+        }
 
         // Release D3D11 / D2D1 COM objects on the thread that created them
         cursor_bitmap.Reset();
+        reset_hud_brushes();
         toast_font.Reset();
         hud_btn_font.Reset();
         hud_font.Reset();
@@ -1955,10 +2254,13 @@ int WinD3D11ClientSession::run_blocking() {
 void WinD3D11ClientSession::stop() {
     impl_->stop_requested = true;
     impl_->running = false;
-    HWND w = impl_->hwnd;
+    impl_->tx_cv.notify_all();
+    impl_->dec_cv.notify_all();
+    HWND w = impl_->atomic_hwnd.load(std::memory_order_acquire);
     if (w) {
         PostMessageW(w, WM_CLOSE, 0, 0);
     }
+    impl_->request_render();
     if (worker_.joinable()) {
         worker_.join();
     }
@@ -1972,7 +2274,7 @@ bool WinD3D11ClientSession::send_file(const std::string& local_path) {
 }
 
 void WinD3D11ClientSession::focus_window() {
-    HWND w = impl_->hwnd;
+    HWND w = impl_->atomic_hwnd.load(std::memory_order_acquire);
     if (w) {
         ShowWindow(w, SW_RESTORE);
         SetForegroundWindow(w);

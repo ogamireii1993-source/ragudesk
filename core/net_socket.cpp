@@ -453,6 +453,15 @@ bool UdpSocket::bind_any(uint16_t port, bool reuse_addr, bool enable_broadcast) 
         ::setsockopt(to_native(new_fd), SOL_SOCKET, SO_BROADCAST,
                      reinterpret_cast<const char*>(&one), sizeof(one));
     }
+#ifdef _WIN32
+    {
+        constexpr DWORD kSioUdpConnReset = 0x9800000Cu;
+        BOOL conn_reset = FALSE;
+        DWORD bytes_ret = 0;
+        ::WSAIoctl(to_native(new_fd), kSioUdpConnReset, &conn_reset, sizeof(conn_reset),
+                   nullptr, 0, &bytes_ret, nullptr, nullptr);
+    }
+#endif
     apply_low_delay_tos(new_fd);
     apply_nosigpipe(new_fd);
 
@@ -533,9 +542,11 @@ int UdpSocket::recv_from(uint8_t* buf, size_t max_len, Endpoint& src, int timeou
     SocketHandle fd = fd_.load();
     if (fd == kInvalidSocket) return -1;
     if (timeout_ms >= 0) {
-        int prc = poll_one(fd, POLLIN, timeout_ms);
+        short revents = 0;
+        int prc = poll_one(fd, POLLIN, timeout_ms, &revents);
         if (prc == 0) return 0;
         if (prc < 0) return -1;
+        if ((revents & POLLIN) == 0) return 0;
     }
     SockLen addrlen = sizeof(src.addr);
     int want = static_cast<int>(std::min<size_t>(
@@ -559,8 +570,8 @@ int UdpSocket::recv_from_nowait(uint8_t* buf, size_t max_len, Endpoint& src) {
     pfd.fd = to_native(fd);
     pfd.events = POLLIN;
     int prc = ::WSAPoll(&pfd, 1, 0);
-    if (prc == 0) return 0;
     if (prc < 0) return -1;
+    if (prc == 0 || (pfd.revents & POLLIN) == 0) return 0;
     SockLen addrlen = sizeof(src.addr);
     int want = static_cast<int>(std::min<size_t>(
         max_len, static_cast<size_t>(std::numeric_limits<int>::max())));

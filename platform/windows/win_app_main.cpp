@@ -375,6 +375,8 @@ struct AppState {
     std::string host_pin;
     std::string local_rid;
     novadesk::WinGamepadDriverStatus drv_status{};
+    std::chrono::steady_clock::time_point last_drv_query_ts{};
+    std::atomic<bool> ui_wakeup_pending{false};
 
     std::unique_ptr<novadesk::WinD3D11ClientSession> active_client;
     std::string pending_send_file;
@@ -429,7 +431,7 @@ struct AppState {
 };
 
 void post_ui_wakeup(AppState* st) {
-    if (st && st->hwnd) {
+    if (st && st->hwnd && !st->ui_wakeup_pending.exchange(true, std::memory_order_acq_rel)) {
         PostMessageW(st->hwnd, kMsgUiWakeup, 0, 0);
     }
 }
@@ -1802,7 +1804,12 @@ void trigger_card_connect(AppState* st, const DeviceCardModel& card, const std::
 void execute_hit(AppState* st, const HitTarget& hit) {
     switch (hit.action) {
         case ActionId::NavDevices: st->page = NavPage::Devices; st->center_scroll_y = 0.0f; break;
-        case ActionId::NavHost: st->page = NavPage::Host; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavHost:
+            st->page = NavPage::Host;
+            st->center_scroll_y = 0.0f;
+            st->drv_status = novadesk::WinGamepadHost::query_driver_status();
+            st->last_drv_query_ts = std::chrono::steady_clock::now();
+            break;
         case ActionId::NavRelay: st->page = NavPage::Relay; st->center_scroll_y = 0.0f; break;
         case ActionId::NavTransfers: st->page = NavPage::Transfers; st->center_scroll_y = 0.0f; break;
         case ActionId::NavSettings: st->page = NavPage::Settings; st->center_scroll_y = 0.0f; break;
@@ -2359,14 +2366,27 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case kMsgUiWakeup:
         case WM_TIMER: {
-            if (msg == WM_TIMER && wp == kCaretTimerId) {
+            if (msg == kMsgUiWakeup) {
+                st->ui_wakeup_pending.store(false, std::memory_order_release);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (wp == kCaretTimerId) {
                 if (st->focused_field == TextFieldId::None) return 0;
                 st->caret_visible = !st->caret_visible;
                 InvalidateRect(hwnd, nullptr, FALSE);
                 return 0;
             }
-            if (msg == WM_TIMER && wp == kRefreshTimerId) {
-                st->drv_status = novadesk::WinGamepadHost::query_driver_status();
+            if (wp == kRefreshTimerId) {
+                auto now = std::chrono::steady_clock::now();
+                if (st->page == NavPage::Host &&
+                    (now - st->last_drv_query_ts >= std::chrono::seconds(5))) {
+                    st->drv_status = novadesk::WinGamepadHost::query_driver_status();
+                    st->last_drv_query_ts = now;
+                }
+                if (st->active_client && st->active_client->is_running() && GetForegroundWindow() != hwnd) {
+                    return 0;
+                }
             }
             InvalidateRect(hwnd, nullptr, FALSE);
             return 0;

@@ -356,7 +356,7 @@ bool WinWasapiPlayback::init(uint32_t sample_rate, uint8_t channels) {
     WAVEFORMATEX wfx = make_pcm16_format(sample_rate, channels);
     const DWORD stream_flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    const REFERENCE_TIME hns_buffer = 500000; // 50ms low-latency shared buffer
+    const REFERENCE_TIME hns_buffer = 800000; // 80ms jitter-tolerant shared buffer
 
     if (FAILED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, stream_flags, hns_buffer, 0, &wfx, nullptr))) {
         return false;
@@ -390,33 +390,27 @@ bool WinWasapiPlayback::write_frames(const int16_t* pcm_in, size_t frame_count) 
         return false;
     }
 
-    size_t offset = 0;
-    int retries = 0;
-    while (offset < frame_count) {
-        UINT32 padding = 0;
-        HRESULT hr = impl_->client->GetCurrentPadding(&padding);
-        if (FAILED(hr)) return false;
+    UINT32 padding = 0;
+    HRESULT hr = impl_->client->GetCurrentPadding(&padding);
+    if (FAILED(hr)) return false;
 
-        UINT32 avail = (impl_->buffer_frames > padding) ? (impl_->buffer_frames - padding) : 0;
-        if (avail == 0) {
-            if (++retries > 3) {
-                return true; // Drop overflow to prevent latency buildup
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            continue;
-        }
-
-        UINT32 chunk = static_cast<UINT32>(std::min<size_t>(avail, frame_count - offset));
-        BYTE* dst = nullptr;
-        hr = impl_->render->GetBuffer(chunk, &dst);
-        if (FAILED(hr) || !dst) return false;
-
-        std::memcpy(dst,
-                    pcm_in + offset * impl_->channels,
-                    static_cast<size_t>(chunk) * impl_->channels * sizeof(int16_t));
-        impl_->render->ReleaseBuffer(chunk, 0);
-        offset += chunk;
+    // Cap queued audio latency at ~60ms and never sleep inside the UDP receive thread.
+    if (padding >= (impl_->buffer_frames * 3u) / 4u) {
+        return true;
     }
+
+    UINT32 avail = (impl_->buffer_frames > padding) ? (impl_->buffer_frames - padding) : 0;
+    if (avail == 0) {
+        return true;
+    }
+
+    UINT32 chunk = static_cast<UINT32>(std::min<size_t>(avail, frame_count));
+    BYTE* dst = nullptr;
+    hr = impl_->render->GetBuffer(chunk, &dst);
+    if (FAILED(hr) || !dst) return false;
+
+    std::memcpy(dst, pcm_in, static_cast<size_t>(chunk) * impl_->channels * sizeof(int16_t));
+    impl_->render->ReleaseBuffer(chunk, 0);
     return true;
 }
 
