@@ -72,14 +72,18 @@ jobs:
             dist/RaguDesk-*.deb.sha256
 
   linux-rpm:
-    name: Build Fedora/RHEL .rpm Installer
+    name: Build Fedora ${{ matrix.fedora_ver }} .rpm Installer
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora_ver: ['43', '44', '45']
     container:
-      image: fedora:41
+      image: fedora:${{ matrix.fedora_ver }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Fedora build & packaging dependencies
+      - name: Install Fedora ${{ matrix.fedora_ver }} build & packaging dependencies
         run: |
           dnf install -y rpm-build
           bash scripts/install_linux_deps.sh
@@ -91,7 +95,7 @@ jobs:
             TAG_VER="${{ github.event.inputs.tag }}"
             TAG_VER="${TAG_VER#v}"
           fi
-          VERSION="$TAG_VER" bash scripts/package_rpm.sh
+          RPM_DISTRO_TAG="fc${{ matrix.fedora_ver }}" VERSION="$TAG_VER" bash scripts/package_rpm.sh
           rpm -qpi dist/RaguDesk-*.rpm
           rpm -qpl dist/RaguDesk-*.rpm
           dnf install -y ./dist/RaguDesk-*.rpm
@@ -100,10 +104,46 @@ jobs:
       - name: Upload .rpm artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux-rpm
+          name: linux-rpm-fc${{ matrix.fedora_ver }}
           path: |
             dist/RaguDesk-*.rpm
             dist/RaguDesk-*.rpm.sha256
+
+  linux-appimage:
+    name: Build & Cross-Distro Verify Linux AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build & AppImage tools
+        run: |
+          sudo bash scripts/install_linux_deps.sh
+          sudo apt-get install -y file curl
+
+      - name: Build universal Linux AppImage
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            TAG_VER="${{ github.event.inputs.tag }}"
+            TAG_VER="${TAG_VER#v}"
+          fi
+          VERSION="$TAG_VER" bash scripts/package_appimage.sh
+          ./dist/RaguDesk-*.AppImage --appimage-extract-and-run --probe
+
+      - name: Verify AppImage inside clean Fedora 44 container (zero FFmpeg SONAME conflicts)
+        run: |
+          docker run --rm -v "$PWD/dist:/out:ro" fedora:44 bash -lc '
+            dnf install -y -q gtk4 pipewire-libs pulseaudio-libs libva libXtst libXfixes libXrandr wayland-client libxkbcommon
+            /out/RaguDesk-*.AppImage --appimage-extract-and-run --probe
+          '
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-appimage
+          path: |
+            dist/RaguDesk-*.AppImage
+            dist/RaguDesk-*.AppImage.sha256
 
   linux-arch:
     name: Build Arch/RaguOS .pkg.tar.zst & Portable .tar.gz
@@ -191,7 +231,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [macos-dmg, linux-deb, linux-rpm, linux-arch, windows-installer]
+    needs: [macos-dmg, linux-deb, linux-rpm, linux-arch, linux-appimage, windows-installer]
     steps:
       - uses: actions/checkout@v4
 
@@ -228,14 +268,15 @@ jobs:
 
           ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
+          - **Linux Universal `.AppImage` (Any distro — bundled FFmpeg)**: `chmod +x RaguDesk-*-linux-x86_64.AppImage && ./RaguDesk-*-linux-x86_64.AppImage`
           - **Linux Ubuntu / Debian / Mint / Pop!_OS (`.deb`)**: `sudo apt install ./RaguDesk-*-ubuntu24.04-amd64.deb`
-          - **Linux Fedora / Nobara / RHEL (`.rpm`)**: `sudo dnf install ./RaguDesk-*-fedora-x86_64.rpm`
+          - **Linux Fedora 43 / 44 / 45 (`.rpm`)**: `sudo dnf install ./RaguDesk-*-fc44-x86_64.rpm` *(pick `fc43`, `fc44`, or `fc45` matching your Fedora version)*
           - **Linux Arch / CachyOS / Manjaro / RaguOS (`.pkg.tar.zst`)**: `sudo pacman -U ./RaguDesk-*-arch-x86_64.pkg.tar.zst`
           - **Linux Portable (`x86_64` `.tar.gz`)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh`)
           - **Windows (`x64` — Beta / Con errores)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / Media Foundation installer with bundled `usbip-win2` & `ViGEmBus`)
 
           ### Highlights / Novedades destacadas (v1.3.0)
-          - **Native Multi-Distro Linux Packages & GPU Auto-Cascade**: Native `.deb`, `.rpm`, `.pkg.tar.zst`, and `.tar.gz` installers with auto-configured `udev` rules (`/dev/uinput`, `/dev/uhid`, Sony DualSense HID), automatic **`NVENC` (validated on NVIDIA Tesla T4 / Ubuntu 24.04) → `VAAPI` (multi-`/dev/dri/renderD*`) → `libx264` → `libopenh264`** cascade, `ragudesk-host --probe` diagnostics, and Wayland fractional scaling (`125%`/`150%`), mixed multi-monitor pointer mapping, and GNOME/KDE portal fixes.
+          - **Native Multi-Distro Linux Packages, Universal AppImage & GPU Auto-Cascade**: Universal `.AppImage` (zero FFmpeg SONAME mismatches across distros) plus native `.deb` (Ubuntu 24.04), `.rpm` (`fc43`/`fc44`/`fc45`), `.pkg.tar.zst` (Arch/RaguOS), and `.tar.gz` installers with auto-configured `udev` rules (`/dev/uinput`, `/dev/uhid`, Sony DualSense HID), automatic **`NVENC` (validated on NVIDIA Tesla T4 / Ubuntu 24.04) → `VAAPI` (multi-`/dev/dri/renderD*`) → `libx264` → `libopenh264`** cascade, `ragudesk-host --probe` diagnostics, and Wayland fractional scaling (`125%`/`150%`), mixed multi-monitor pointer mapping, and GNOME/KDE portal fixes.
           - **Native Windows x64 Port (Beta) / Port nativo Windows x64 (Beta)**: Zero-WebView pure Win32 + Direct2D Coral-Obsidian UI, DXGI Desktop Duplication, hardware Media Foundation H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`), zero-copy D3D11 NV12 rendering, WASAPI audio, Parsec-style **Immersive Mode (`Ctrl+Alt+I`)**, movable/collapsible **Favicon HUD (`Ctrl+Alt+H`)**, and Inno Setup installer bundling official WHQL `usbip-win2` & `ViGEmBus`.
           - **Full DualSense & Gamepad Passthrough / Passthrough completo de DualSense**: Native Sony DualSense & DualSense Edge Adaptive Triggers, 4-channel 48 kHz HD Voice-Coil Haptics (`IMA-ADPCM 4ch`), gyroscope/IMU, touchpad & lightbar/LEDs across macOS (`IOHIDManager` + AUHAL), Linux (`/dev/uhid` + 4ch PipeWire/PulseAudio sink), and Windows (Raw HID + WASAPI 4ch + `ViGEmBus` + `USB/IP`), alongside DualShock 4 & Xbox 360.
           - **Unified v1.3 Interface / Interfaz v1.3 unificada**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, Wake-on-LAN (`Wake PC`), Remote Relay / USB-IP tunnel tab, Quick Connect bar, 1-click pairing, and SHA-256 bidirectional File Transfers.
@@ -249,6 +290,7 @@ jobs:
           NOTES
 
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release delete-asset "$TAG" "RaguDesk-${TAG#v}-fedora-x86_64.rpm" -y >/dev/null 2>&1 || true
             gh release upload "$TAG" release-artifacts/* --clobber
             gh release edit "$TAG" --notes-file /tmp/release_notes.md
           else

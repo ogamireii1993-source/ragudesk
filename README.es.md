@@ -30,8 +30,9 @@
 | Plataforma | Paquete | Estado | Notas |
 |---|---|---|---|
 | **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.AppImage` | **Disponible** | Funciona en **cualquier distro moderna** (empaqueta sus propios códecs FFmpeg sin conflictos de `libavcodec`). |
 | **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Disponible** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (incluye reglas `udev` + `ragudesk-host` y `ragudesk` GTK4). |
-| **Linux — Fedora / Nobara / RHEL** | `RaguDesk-1.3.0-fedora-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm` (compatible con `ffmpeg-free` y `ffmpeg-libs` de RPM Fusion). |
+| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-1.3.0-fc{43,44,45}-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fc44-x86_64.rpm` (compilado nativamente por versión de Fedora para coincidir con su `libavcodec`). |
 | **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Disponible** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
 | **Linux — Portable** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Descomprime y ejecuta `./install.sh`. |
 | **Windows 10 / 11** (`x64`) | `RaguDesk-1.3.0-Windows-x64-Setup.exe` | **Beta · Con errores** | Instalador nativo Win32 + Direct2D / DXGI / D3D11 / Media Foundation con `usbip-win2` y `ViGEmBus` incluidos. **Todavía en pruebas y con errores conocidos (ver aviso abajo).** |
@@ -133,15 +134,21 @@ ragudesk/
    ```
 4. Concede permisos de **Red local** (y **Grabación de pantalla / Accesibilidad** si usarás *Share This Mac*).
 
-### Linux (Instaladores nativos `.deb`, `.rpm`, `.pkg.tar.zst` y `.tar.gz`)
+### Linux (`.AppImage` universal e instaladores nativos `.deb`, `.rpm`, `.pkg.tar.zst` y `.tar.gz`)
 
+- **Universal (cualquier distro Linux — sin conflictos de versión de FFmpeg)**:
+  ```bash
+  chmod +x RaguDesk-1.3.0-linux-x86_64.AppImage
+  ./RaguDesk-1.3.0-linux-x86_64.AppImage           # Abrir GUI
+  ./RaguDesk-1.3.0-linux-x86_64.AppImage --probe   # Diagnóstico
+  ```
 - **Ubuntu / Debian / Pop!_OS / Mint**:
   ```bash
   sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb
   ```
-- **Fedora / Nobara / RHEL**:
+- **Fedora 43 / 44 / 45** *(elige el `.rpm` de tu versión: `fc43`, `fc44` o `fc45`)*:
   ```bash
-  sudo dnf install ./RaguDesk-1.3.0-fedora-x86_64.rpm
+  sudo dnf install ./RaguDesk-1.3.0-fc"$(rpm -E %fedora)"-x86_64.rpm
   ```
 - **Arch Linux / CachyOS / Manjaro / RaguOS**:
   ```bash

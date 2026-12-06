@@ -4,9 +4,24 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${VERSION:-1.3.0}"
 ARCH="$(uname -m)"
+
+if [[ -z "${RPM_DISTRO_TAG:-}" ]]; then
+    if [[ -r /etc/os-release ]]; then
+        # shellcheck disable=SC1091
+        source /etc/os-release
+        if [[ "${ID:-}" == "fedora" && -n "${VERSION_ID:-}" ]]; then
+            RPM_DISTRO_TAG="fc${VERSION_ID}"
+        else
+            RPM_DISTRO_TAG="${ID:-linux}${VERSION_ID:-}"
+        fi
+    else
+        RPM_DISTRO_TAG="fedora"
+    fi
+fi
+
 DIST_DIR="$ROOT_DIR/dist"
 RPM_TOP="$DIST_DIR/_rpmbuild"
-OUT_RPM="$DIST_DIR/RaguDesk-${VERSION}-fedora-${ARCH}.rpm"
+OUT_RPM="$DIST_DIR/RaguDesk-${VERSION}-${RPM_DISTRO_TAG}-${ARCH}.rpm"
 
 cd "$ROOT_DIR"
 make -j"$(nproc 2>/dev/null || echo 4)" all
