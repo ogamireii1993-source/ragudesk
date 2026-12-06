@@ -1123,7 +1123,7 @@ NSString* safeNSString(const std::string& s) {
                                     self->_btnLock.title = @"Exit Game";
                                     [self updateHudTimer];
                                 }
-                            } else if (vis && self->_autoLockedByHost) {
+                            } else if (!wantAutoLock && self->_autoLockedByHost) {
                                 self->_autoLockedByHost = NO;
                                 if (!self->_manualMouseLock && self->_metalView.relativeMouseMode) {
                                     self->_metalView.relativeMouseMode = NO;

@@ -5,8 +5,55 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace novadesk {
+
+namespace {
+
+#ifdef _WIN32
+class WinHighResTimerGuard {
+public:
+    WinHighResTimerGuard() {
+        winmm_ = ::LoadLibraryW(L"winmm.dll");
+        if (winmm_) {
+            using MmPeriodFn = unsigned int(__stdcall*)(unsigned int);
+            auto begin_fn = reinterpret_cast<MmPeriodFn>(::GetProcAddress(winmm_, "timeBeginPeriod"));
+            end_fn_ = reinterpret_cast<MmPeriodFn>(::GetProcAddress(winmm_, "timeEndPeriod"));
+            if (begin_fn && begin_fn(1u) == 0u) {
+                active_ = true;
+            }
+        }
+    }
+    ~WinHighResTimerGuard() {
+        if (active_ && end_fn_) {
+            end_fn_(1u);
+        }
+        if (winmm_) {
+            ::FreeLibrary(winmm_);
+        }
+    }
+    WinHighResTimerGuard(const WinHighResTimerGuard&) = delete;
+    WinHighResTimerGuard& operator=(const WinHighResTimerGuard&) = delete;
+
+private:
+    HMODULE winmm_ = nullptr;
+    unsigned int(__stdcall* end_fn_)(unsigned int) = nullptr;
+    bool active_ = false;
+};
+#else
+struct WinHighResTimerGuard {};
+#endif
+
+} // namespace
 
 HostEngine::HostEngine(std::unique_ptr<IScreenCapture> capture,
                        std::unique_ptr<IVideoEncoder> encoder,
@@ -434,6 +481,9 @@ void HostEngine::send_display_list(uint16_t active_idx) {
 }
 
 void HostEngine::video_loop() {
+    WinHighResTimerGuard win_timer_guard;
+    (void)win_timer_guard;
+
     uint32_t cur_w = 0, cur_h = 0, cur_fps = 0, cur_kbps = 0;
     uint16_t cur_disp = 0xFFFF;
     uint16_t applied_req_w = 0, applied_req_h = 0;
@@ -644,14 +694,17 @@ void HostEngine::video_loop() {
                     auto frags = fragmenter_.fragment_frame(frame_id++, vflags,
                                                             cf.capture_ts_us,
                                                             epkt.data.data(), epkt.data.size());
-                    // Micro-pace large keyframes over Wi-Fi so router buffers don't drop bursts
+                    // Micro-pace large keyframes over Wi-Fi without OS sleep_for (Windows default 15.6ms timer)
                     size_t sent_in_burst = 0;
-                    bool pace = frags.size() > 12;
+                    bool pace = frags.size() > 16;
                     for (const auto& f : frags) {
                         send_udp_payload(f);
-                        if (pace && ++sent_in_burst >= 8) {
+                        if (pace && ++sent_in_burst >= 12) {
                             sent_in_burst = 0;
-                            std::this_thread::sleep_for(std::chrono::microseconds(100));
+                            uint64_t spin_until = steady_now_us() + 60;
+                            while (steady_now_us() < spin_until) {
+                                std::this_thread::yield();
+                            }
                         }
                     }
                     bytes_window += epkt.data.size();
@@ -699,7 +752,13 @@ void HostEngine::video_loop() {
         next_frame_due += frame_interval;
         auto after_frame = std::chrono::steady_clock::now();
         if (next_frame_due > after_frame) {
-            std::this_thread::sleep_until(next_frame_due);
+            auto rem = next_frame_due - after_frame;
+            if (rem > std::chrono::microseconds(2000)) {
+                std::this_thread::sleep_until(next_frame_due - std::chrono::microseconds(1500));
+            }
+            while (std::chrono::steady_clock::now() < next_frame_due) {
+                std::this_thread::yield();
+            }
         } else if (after_frame - next_frame_due > frame_interval * 2) {
             next_frame_due = after_frame;
         }

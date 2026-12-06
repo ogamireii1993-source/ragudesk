@@ -992,7 +992,7 @@ struct WinD3D11ClientSession::Impl {
                 rid.dwFlags = RIDEV_INPUTSINK;
                 rid.hwndTarget = w;
                 raw_input_registered = (RegisterRawInputDevices(&rid, 1, sizeof(rid)) != FALSE);
-                SetTimer(w, kHudTimerId, 16, nullptr);
+                SetTimer(w, kHudTimerId, 250, nullptr);
                 return 0;
             }
             case WM_SIZE: {
@@ -1292,6 +1292,26 @@ struct WinD3D11ClientSession::Impl {
             }
         };
 
+        struct HighResTimerGuard {
+            HMODULE winmm = nullptr;
+            unsigned int(__stdcall* end_fn)(unsigned int) = nullptr;
+            bool active = false;
+            HighResTimerGuard() {
+                winmm = LoadLibraryW(L"winmm.dll");
+                if (winmm) {
+                    using MmPeriodFn = unsigned int(__stdcall*)(unsigned int);
+                    auto begin_fn = reinterpret_cast<MmPeriodFn>(GetProcAddress(winmm, "timeBeginPeriod"));
+                    end_fn = reinterpret_cast<MmPeriodFn>(GetProcAddress(winmm, "timeEndPeriod"));
+                    if (begin_fn && begin_fn(1u) == 0u) active = true;
+                }
+            }
+            ~HighResTimerGuard() {
+                if (active && end_fn) end_fn(1u);
+                if (winmm) FreeLibrary(winmm);
+            }
+        } timer_guard;
+        (void)timer_guard;
+
         HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         bool com_init = SUCCEEDED(com_hr);
 
@@ -1481,6 +1501,7 @@ struct WinD3D11ClientSession::Impl {
             auto fps_start = last_maint;
             auto connect_ts = last_maint;
             auto last_thumb = last_maint;
+            auto last_decode_pli = last_maint - std::chrono::seconds(1);
             bool saved_first_thumb = false;
             uint32_t fps_cnt = 0;
             VideoCodec active_codec = opts.stream.video_codec;
@@ -1530,8 +1551,12 @@ struct WinD3D11ClientSession::Impl {
                                 PostMessageW(hwnd, kMsgStreamWakeup, 0, 0);
                             }
                         } else {
-                            std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
-                            send_udp(pli);
+                            auto pli_now = std::chrono::steady_clock::now();
+                            if (pli_now - last_decode_pli >= std::chrono::milliseconds(250)) {
+                                last_decode_pli = pli_now;
+                                std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
+                                send_udp(pli);
+                            }
                         }
                     }
                 } else if (mtype == UdpMsgType::UDP_AUDIO && audio_ok && !audio_muted.load()) {

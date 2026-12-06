@@ -103,6 +103,7 @@ struct WinDxgiCapture::Impl {
     uint16_t cursor_hot_y = 0;
     bool cursor_visible = true;
     uint32_t cursor_serial = 0;
+    bool last_emitted_game_lock = false;
 
     bool privacy_mode = false;
     std::unordered_map<std::wstring, DEVMODEW> orig_modes;
@@ -424,11 +425,15 @@ struct WinDxgiCapture::Impl {
             }
         } else {
             // DXGI_FORMAT_B8G8R8A8_UNORM (standard desktop format)
-            size_t copy_bytes = std::min<size_t>(dst_stride, mapped.RowPitch);
-            for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(frame_buf.data() + static_cast<size_t>(y) * dst_stride,
-                            src_base + static_cast<size_t>(y) * mapped.RowPitch,
-                            copy_bytes);
+            if (mapped.RowPitch == dst_stride) {
+                std::memcpy(frame_buf.data(), src_base, dst_stride * h);
+            } else {
+                size_t copy_bytes = std::min<size_t>(dst_stride, mapped.RowPitch);
+                for (uint32_t y = 0; y < h; ++y) {
+                    std::memcpy(frame_buf.data() + static_cast<size_t>(y) * dst_stride,
+                                src_base + static_cast<size_t>(y) * mapped.RowPitch,
+                                copy_bytes);
+                }
             }
         }
         frame_w = w;
@@ -521,12 +526,11 @@ bool WinDxgiCapture::capture_frame(CapturedFrame& out_frame) {
 
     auto emit_cached = [&]() -> bool {
         if (!impl_->has_cached_frame || impl_->frame_buf.empty()) return false;
-        impl_->out_buf = impl_->frame_buf;
         out_frame.width = impl_->frame_w;
         out_frame.height = impl_->frame_h;
         out_frame.stride = impl_->frame_w * 4;
         out_frame.capture_ts_us = steady_now_us();
-        out_frame.bgra_data = impl_->out_buf.data();
+        out_frame.bgra_data = impl_->frame_buf.data();
         return true;
     };
 
@@ -537,7 +541,7 @@ bool WinDxgiCapture::capture_frame(CapturedFrame& out_frame) {
 
         DXGI_OUTDUPL_FRAME_INFO fi{};
         ComPtr<IDXGIResource> res;
-        UINT timeout_ms = impl_->has_cached_frame ? 4u : 16u;
+        UINT timeout_ms = impl_->has_cached_frame ? 0u : 16u;
         HRESULT hr = impl_->duplication->AcquireNextFrame(timeout_ms, &fi, &res);
 
         if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
@@ -582,26 +586,83 @@ bool WinDxgiCapture::capture_frame(CapturedFrame& out_frame) {
 
 bool WinDxgiCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_serial) {
     std::lock_guard<std::mutex> lk(impl_->mu);
+
+    // Only request Auto Game Mode (hot_x = 1) when the OS cursor is genuinely hidden
+    // AND confined inside the display (FPS/3D game mouse lock), never on desktop/browser.
+    CURSORINFO gci{};
+    gci.cbSize = sizeof(gci);
+    bool os_showing = (GetCursorInfo(&gci) != FALSE) && ((gci.flags & CURSOR_SHOWING) != 0);
+
+    uint32_t disp_w = impl_->frame_w;
+    uint32_t disp_h = impl_->frame_h;
+    if ((disp_w == 0 || disp_h == 0) && !impl_->displays.empty()) {
+        uint16_t idx = (impl_->selected_index < impl_->displays.size()) ? impl_->selected_index : 0;
+        disp_w = impl_->displays[idx].info.width;
+        disp_h = impl_->displays[idx].info.height;
+    }
+    if (disp_w == 0 || disp_h == 0) {
+        disp_w = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CXSCREEN)));
+        disp_h = static_cast<uint32_t>(std::max(1, GetSystemMetrics(SM_CYSCREEN)));
+    }
+
+    RECT clip{};
+    bool has_clip = (GetClipCursor(&clip) != FALSE);
+    bool cursor_confined = has_clip &&
+                           (clip.right > clip.left) && (clip.bottom > clip.top) &&
+                           ((clip.right - clip.left) < static_cast<LONG>(disp_w) - 8 ||
+                            (clip.bottom - clip.top) < static_cast<LONG>(disp_h) - 8);
+    bool want_game_lock = (!impl_->privacy_mode && !os_showing && cursor_confined);
+
+    if (want_game_lock != impl_->last_emitted_game_lock) {
+        ++impl_->cursor_serial;
+        if (impl_->cursor_serial == 0) impl_->cursor_serial = 1;
+    }
+
     if (impl_->cursor_serial == 0 || impl_->cursor_serial == last_serial) {
         return false;
     }
     last_serial = impl_->cursor_serial;
     out_cursor.serial = impl_->cursor_serial;
-    if (impl_->privacy_mode || !impl_->cursor_visible || impl_->cursor_rgba.empty()) {
+
+    if (want_game_lock) {
         out_cursor.width = 0;
         out_cursor.height = 0;
-        out_cursor.hot_x = impl_->privacy_mode ? 0 : 1;
+        out_cursor.hot_x = 1;
         out_cursor.hot_y = 0;
         out_cursor.visible = false;
         out_cursor.rgba.clear();
+        impl_->last_emitted_game_lock = true;
         return true;
     }
+
+    if (impl_->privacy_mode || !impl_->cursor_visible || impl_->cursor_rgba.empty()) {
+        if (impl_->last_emitted_game_lock) {
+            // Emit 1x1 transparent visible cursor once so clients immediately exit auto Game Mode
+            out_cursor.width = 1;
+            out_cursor.height = 1;
+            out_cursor.hot_x = 0;
+            out_cursor.hot_y = 0;
+            out_cursor.visible = true;
+            out_cursor.rgba = {0, 0, 0, 0};
+        } else {
+            out_cursor.width = 0;
+            out_cursor.height = 0;
+            out_cursor.hot_x = 0;
+            out_cursor.hot_y = 0;
+            out_cursor.visible = false;
+            out_cursor.rgba.clear();
+        }
+        impl_->last_emitted_game_lock = false;
+        return true;
+    }
+
     out_cursor.width = impl_->cursor_w;
     out_cursor.height = impl_->cursor_h;
     out_cursor.hot_x = impl_->cursor_hot_x;
     out_cursor.hot_y = impl_->cursor_hot_y;
     out_cursor.visible = true;
     out_cursor.rgba = impl_->cursor_rgba;
+    impl_->last_emitted_game_lock = false;
     return true;
 }
 

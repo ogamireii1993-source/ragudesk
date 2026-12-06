@@ -7,6 +7,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
 #include <objbase.h>
 #include <oleauto.h>
 #include <mfapi.h>
@@ -152,33 +154,29 @@ void bgra_to_nv12_bt709(const uint8_t* bgra, uint32_t src_stride,
     uint8_t* y_plane = dst_nv12;
     uint8_t* uv_plane = dst_nv12 + static_cast<size_t>(width) * height;
 
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* row = bgra + static_cast<size_t>(y) * src_stride;
-        uint8_t* y_dst = y_plane + static_cast<size_t>(y) * width;
-        for (uint32_t x = 0; x < width; ++x) {
-            int b = row[x * 4 + 0];
-            int g = row[x * 4 + 1];
-            int r = row[x * 4 + 2];
-            int luma = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-            y_dst[x] = static_cast<uint8_t>(std::clamp(luma, 16, 235));
-        }
-    }
-
-    for (uint32_t y = 0; y < height; y += 2) {
+    for (uint32_t y = 0; y + 1 < height; y += 2) {
         const uint8_t* row0 = bgra + static_cast<size_t>(y) * src_stride;
-        const uint8_t* row1 = bgra + static_cast<size_t>(y + 1) * src_stride;
+        const uint8_t* row1 = row0 + src_stride;
+        uint8_t* y_dst0 = y_plane + static_cast<size_t>(y) * width;
+        uint8_t* y_dst1 = y_dst0 + width;
         uint8_t* uv_dst = uv_plane + static_cast<size_t>(y / 2) * width;
-        for (uint32_t x = 0; x < width; x += 2) {
-            size_t i0 = static_cast<size_t>(x) * 4;
-            size_t i1 = i0 + 4;
-            int b = (row0[i0 + 0] + row0[i1 + 0] + row1[i0 + 0] + row1[i1 + 0] + 2) >> 2;
-            int g = (row0[i0 + 1] + row0[i1 + 1] + row1[i0 + 1] + row1[i1 + 1] + 2) >> 2;
-            int r = (row0[i0 + 2] + row0[i1 + 2] + row1[i0 + 2] + row1[i1 + 2] + 2) >> 2;
 
-            int u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-            int v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-            uv_dst[x + 0] = static_cast<uint8_t>(std::clamp(u, 16, 240));
-            uv_dst[x + 1] = static_cast<uint8_t>(std::clamp(v, 16, 240));
+        for (uint32_t x = 0; x + 1 < width; x += 2) {
+            const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4u;
+            const uint8_t* p01 = p00 + 4u;
+            const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4u;
+            const uint8_t* p11 = p10 + 4u;
+
+            y_dst0[x + 0] = static_cast<uint8_t>(((47 * p00[2] + 157 * p00[1] + 16 * p00[0] + 128) >> 8) + 16);
+            y_dst0[x + 1] = static_cast<uint8_t>(((47 * p01[2] + 157 * p01[1] + 16 * p01[0] + 128) >> 8) + 16);
+            y_dst1[x + 0] = static_cast<uint8_t>(((47 * p10[2] + 157 * p10[1] + 16 * p10[0] + 128) >> 8) + 16);
+            y_dst1[x + 1] = static_cast<uint8_t>(((47 * p11[2] + 157 * p11[1] + 16 * p11[0] + 128) >> 8) + 16);
+
+            int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+            int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+            int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+            uv_dst[x + 0] = static_cast<uint8_t>(((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128);
+            uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
         }
     }
 }
@@ -188,6 +186,10 @@ void bgra_to_nv12_bt709(const uint8_t* bgra, uint32_t src_stride,
 struct WinMfEncoder::Impl {
     mutable std::mutex mu;
     bool mf_started = false;
+
+    ComPtr<ID3D11Device> d3d_dev;
+    ComPtr<IMFDXGIDeviceManager> dxgi_mgr;
+    UINT dxgi_reset_token = 0;
 
     ComPtr<IMFTransform> mft;
     ComPtr<IMFMediaEventGenerator> event_gen;
@@ -200,6 +202,11 @@ struct WinMfEncoder::Impl {
     bool mft_allocates_output = false;
     DWORD min_out_size = 0;
 
+    static constexpr size_t kInputPoolSize = 8;
+    std::vector<ComPtr<IMFMediaBuffer>> in_buf_pool;
+    DWORD in_pool_bytes = 0;
+    size_t in_pool_cursor = 0;
+
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t fps = 60;
@@ -208,6 +215,71 @@ struct WinMfEncoder::Impl {
     std::string encoder_name = "MediaFoundation";
     std::atomic<bool> force_idr{false};
     std::vector<uint8_t> cached_param_sets;
+
+    void ensure_dxgi_manager_locked() {
+        if (dxgi_mgr && d3d_dev) return;
+        dxgi_mgr.Reset();
+        d3d_dev.Reset();
+        ComPtr<ID3D11DeviceContext> ctx;
+        const D3D_FEATURE_LEVEL levels[] = {
+            D3D_FEATURE_LEVEL_11_1,
+            D3D_FEATURE_LEVEL_11_0,
+            D3D_FEATURE_LEVEL_10_1,
+        };
+        UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flags,
+                                       levels, static_cast<UINT>(std::size(levels)),
+                                       D3D11_SDK_VERSION, &d3d_dev, nullptr, &ctx);
+        if (FAILED(hr) || !d3d_dev) {
+            hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   levels, static_cast<UINT>(std::size(levels)),
+                                   D3D11_SDK_VERSION, &d3d_dev, nullptr, &ctx);
+        }
+        if (FAILED(hr) || !d3d_dev) return;
+
+        ComPtr<ID3D10Multithread> mt;
+        if (SUCCEEDED(d3d_dev.As(&mt)) && mt) {
+            mt->SetMultithreadProtected(TRUE);
+        }
+        if (FAILED(MFCreateDXGIDeviceManager(&dxgi_reset_token, &dxgi_mgr)) || !dxgi_mgr) {
+            dxgi_mgr.Reset();
+            d3d_dev.Reset();
+            return;
+        }
+        if (FAILED(dxgi_mgr->ResetDevice(d3d_dev.Get(), dxgi_reset_token))) {
+            dxgi_mgr.Reset();
+            d3d_dev.Reset();
+        }
+    }
+
+    ComPtr<IMFMediaBuffer> acquire_input_buffer_locked(DWORD needed_bytes) {
+        if (in_pool_bytes != needed_bytes) {
+            in_buf_pool.clear();
+            in_pool_bytes = needed_bytes;
+            in_pool_cursor = 0;
+        }
+        for (size_t probe = 0; probe < in_buf_pool.size(); ++probe) {
+            size_t idx = (in_pool_cursor + probe) % in_buf_pool.size();
+            IMFMediaBuffer* raw = in_buf_pool[idx].Get();
+            if (!raw) continue;
+            raw->AddRef();
+            ULONG refs = raw->Release();
+            if (refs == 1) {
+                in_pool_cursor = (idx + 1) % std::max<size_t>(1, in_buf_pool.size());
+                return in_buf_pool[idx];
+            }
+        }
+        ComPtr<IMFMediaBuffer> mbuf;
+        if (FAILED(MFCreateMemoryBuffer(needed_bytes, &mbuf)) || !mbuf) {
+            return nullptr;
+        }
+        if (in_buf_pool.size() < kInputPoolSize) {
+            in_buf_pool.push_back(mbuf);
+            in_pool_cursor = 0;
+        }
+        return mbuf;
+    }
 
     void cleanup_locked() {
         if (mft) {
@@ -221,6 +293,9 @@ struct WinMfEncoder::Impl {
         pending_need_input = 0;
         mft_allocates_output = false;
         min_out_size = 0;
+        in_buf_pool.clear();
+        in_pool_bytes = 0;
+        in_pool_cursor = 0;
         cached_param_sets.clear();
     }
 
@@ -247,7 +322,7 @@ struct WinMfEncoder::Impl {
             friendly = (target_codec == VideoCodec::HEVC) ? "MF-HEVC" : "MF-H264";
         }
 
-        // Handle async MFT unlock if needed
+        // Handle async MFT unlock & bind D3D11 DXGI device manager so HW encoders (NVENC/AMF/QSV) work
         bool async_flag = false;
         ComPtr<IMFMediaEventGenerator> ev_gen;
         ComPtr<IMFAttributes> attrs;
@@ -265,6 +340,16 @@ struct WinMfEncoder::Impl {
                     return false;
                 }
                 async_flag = true;
+            }
+            UINT32 d3d11_aware = 0;
+            UINT32 d3d9_aware = 0;
+            if ((SUCCEEDED(attrs->GetUINT32(MF_SA_D3D11_AWARE, &d3d11_aware)) && d3d11_aware != 0) ||
+                (SUCCEEDED(attrs->GetUINT32(MF_SA_D3D_AWARE, &d3d9_aware)) && d3d9_aware != 0)) {
+                ensure_dxgi_manager_locked();
+                if (dxgi_mgr) {
+                    cand->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
+                                         reinterpret_cast<ULONG_PTR>(dxgi_mgr.Get()));
+                }
             }
         }
 
@@ -352,6 +437,8 @@ struct WinMfEncoder::Impl {
         ComPtr<ICodecAPI> capi;
         if (SUCCEEDED(cand.As(&capi)) && capi) {
             set_codec_bool(capi.Get(), CODECAPI_AVLowLatencyMode, true);
+            set_codec_u32(capi.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
+            set_codec_u32(capi.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0u);
             set_codec_u32(capi.Get(), CODECAPI_AVEncCommonRateControlMode,
                           static_cast<UINT32>(eAVEncCommonRateControlMode_CBR));
             set_codec_u32(capi.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000u);
@@ -580,8 +667,8 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     }
 
     const DWORD nv12_bytes = impl_->width * impl_->height * 3u / 2u;
-    ComPtr<IMFMediaBuffer> in_mbuf;
-    if (FAILED(MFCreateMemoryBuffer(nv12_bytes, &in_mbuf)) || !in_mbuf) {
+    ComPtr<IMFMediaBuffer> in_mbuf = impl_->acquire_input_buffer_locked(nv12_bytes);
+    if (!in_mbuf) {
         return false;
     }
 
@@ -612,6 +699,9 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     bool clean_point = false;
 
     if (impl_->is_async && impl_->event_gen) {
+        std::vector<uint8_t> early_bytes;
+        bool early_clean = false;
+
         while (impl_->pending_need_input == 0) {
             ComPtr<IMFMediaEvent> ev;
             HRESULT ehr = impl_->event_gen->GetEvent(0, &ev);
@@ -621,7 +711,7 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
             if (met == METransformNeedInput) {
                 ++impl_->pending_need_input;
             } else if (met == METransformHaveOutput) {
-                impl_->drain_one_output_locked(encoded_bytes, clean_point);
+                impl_->drain_one_output_locked(early_bytes, early_clean);
             } else if (met == METransformDrainComplete || met == MEError) {
                 return false;
             }
@@ -632,27 +722,40 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
         }
         --impl_->pending_need_input;
 
-        encoded_bytes.clear();
-        clean_point = false;
-        uint32_t extra_input_requests = 0;
-        for (;;) {
-            ComPtr<IMFMediaEvent> ev;
-            HRESULT ehr = impl_->event_gen->GetEvent(0, &ev);
-            if (FAILED(ehr) || !ev) break;
-            MediaEventType met = MEUnknown;
-            ev->GetType(&met);
-            if (met == METransformHaveOutput) {
-                impl_->drain_one_output_locked(encoded_bytes, clean_point);
-                break;
-            }
-            if (met == METransformNeedInput) {
-                ++impl_->pending_need_input;
-                if (++extra_input_requests >= 1) {
-                    // Priming frame buffered by encoder; return so caller feeds next frame immediately
+        if (!early_bytes.empty()) {
+            encoded_bytes = std::move(early_bytes);
+            clean_point = early_clean;
+        } else {
+            for (;;) {
+                ComPtr<IMFMediaEvent> ev;
+                HRESULT ehr = impl_->event_gen->GetEvent(0, &ev);
+                if (FAILED(ehr) || !ev) break;
+                MediaEventType met = MEUnknown;
+                ev->GetType(&met);
+                if (met == METransformHaveOutput) {
+                    impl_->drain_one_output_locked(encoded_bytes, clean_point);
                     break;
                 }
-            } else if (met == METransformDrainComplete || met == MEError) {
-                break;
+                if (met == METransformNeedInput) {
+                    ++impl_->pending_need_input;
+                    break;
+                }
+                if (met == METransformDrainComplete || met == MEError) {
+                    break;
+                }
+            }
+        }
+
+        // Non-blocking drain of any ready NeedInput/HaveOutput events so the next frame does not stall
+        for (int k = 0; k < 4; ++k) {
+            ComPtr<IMFMediaEvent> ev;
+            if (FAILED(impl_->event_gen->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)) || !ev) break;
+            MediaEventType met = MEUnknown;
+            ev->GetType(&met);
+            if (met == METransformNeedInput) {
+                ++impl_->pending_need_input;
+            } else if (met == METransformHaveOutput) {
+                impl_->drain_one_output_locked(encoded_bytes, clean_point);
             }
         }
     } else {
