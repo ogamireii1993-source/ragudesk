@@ -39,6 +39,8 @@ mkdir -p \
     %{buildroot}%{_datadir}/icons/hicolor/scalable/apps \
     %{buildroot}%{_datadir}/icons/hicolor/256x256/apps \
     %{buildroot}%{_datadir}/ragudesk/devices \
+    %{buildroot}%{_datadir}/licenses/ragudesk \
+    %{buildroot}%{_datadir}/doc/ragudesk \
     %{buildroot}%{_libexecdir}/ragudesk \
     %{buildroot}/usr/lib/udev/rules.d \
     %{buildroot}/usr/lib/modules-load.d
@@ -85,6 +87,14 @@ if [ -f "%{_srcdir}/scripts/novadesk-vdisplay-helper" ]; then
     install -m 0755 "%{_srcdir}/scripts/novadesk-vdisplay-helper" "%{buildroot}%{_libexecdir}/ragudesk/ragudesk-vdisplay-helper"
     echo "%{_libexecdir}/ragudesk/ragudesk-vdisplay-helper" >> %{_builddir}/files.lst
 fi
+if [ -f "%{_srcdir}/LICENSE" ]; then
+    install -m 0644 "%{_srcdir}/LICENSE" "%{buildroot}%{_datadir}/licenses/ragudesk/LICENSE"
+    echo "%license %{_datadir}/licenses/ragudesk/LICENSE" >> %{_builddir}/files.lst
+fi
+if [ -f "%{_srcdir}/README.md" ]; then
+    install -m 0644 "%{_srcdir}/README.md" "%{buildroot}%{_datadir}/doc/ragudesk/README.md"
+    echo "%doc %{_datadir}/doc/ragudesk/README.md" >> %{_builddir}/files.lst
+fi
 
 %post
 if command -v modprobe >/dev/null 2>&1; then
@@ -112,8 +122,6 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 %files -f %{_builddir}/files.lst
-%license %{_srcdir}/LICENSE
-%doc %{_srcdir}/README.md
 SPEC
 
 rpmbuild -bb \
