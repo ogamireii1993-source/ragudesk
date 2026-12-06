@@ -133,7 +133,7 @@ jobs:
       - name: Verify AppImage inside clean Fedora 44 container (zero FFmpeg SONAME conflicts)
         run: |
           docker run --rm -v "$PWD/dist:/out:ro" fedora:44 bash -lc '
-            dnf install -y -q gtk4 pipewire-libs pulseaudio-libs libva libXtst libXfixes libXrandr wayland-client libxkbcommon
+            dnf install -y -q gtk4 pipewire-libs pulseaudio-libs libva libX11 libXext libXtst libXfixes libXrandr libwayland-client libxkbcommon
             /out/RaguDesk-*.AppImage --appimage-extract-and-run --probe
           '
 
