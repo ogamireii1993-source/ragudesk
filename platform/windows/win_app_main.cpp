@@ -946,11 +946,14 @@ void draw_text_field(AppState* st, TextFieldId id, float x, float y, float w, fl
     st->rt->PushAxisAlignedClip(clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
     ComPtr<IDWriteTextLayout> layout;
-    st->dwrite->CreateTextLayout(val.c_str(), static_cast<UINT32>(val.size()),
-                                 fmt, inner_w, h, &layout);
-    if (layout) {
-        layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        layout->SetTrimming(nullptr, nullptr);
+    if (!val.empty()) {
+        st->dwrite->CreateTextLayout(val.c_str(), static_cast<UINT32>(val.size()),
+                                     fmt, inner_w, h, &layout);
+        if (layout) {
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            DWRITE_TRIMMING no_trim{DWRITE_TRIMMING_GRANULARITY_NONE, 0, 0};
+            layout->SetTrimming(&no_trim, nullptr);
+        }
     }
 
     if (focused && st->select_all && !val.empty() && layout) {
