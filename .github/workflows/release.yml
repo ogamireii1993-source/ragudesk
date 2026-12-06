@@ -40,29 +40,49 @@ jobs:
             dist/RaguDesk-*.dmg.sha256
 
   linux-deb:
-    name: Build Ubuntu/Debian .deb Installer
+    name: Build ${{ matrix.label }} .deb Installer
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: ubuntu:24.04
+            distro_tag: ubuntu24.04
+            label: Ubuntu 24.04 LTS
+          - image: ubuntu:26.04
+            distro_tag: ubuntu26.04
+            label: Ubuntu 26.04 LTS
+          - image: ubuntu:26.10
+            distro_tag: ubuntu26.10
+            label: Ubuntu 26.10
+          - image: debian:trixie
+            distro_tag: debian13
+            label: Debian 13 (Trixie)
+    container:
+      image: ${{ matrix.image }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Ubuntu/Debian build, static SDL3 & packaging dependencies
+      - name: Install ${{ matrix.label }} build, SDL3 & packaging dependencies
         run: |
-          sudo bash scripts/install_linux_deps.sh
-          sudo bash scripts/build_sdl3_static.sh
-          sudo apt-get install -y dpkg-dev
+          export DEBIAN_FRONTEND=noninteractive
+          bash scripts/install_linux_deps.sh
+          bash scripts/build_sdl3_static.sh
+          apt-get install -y dpkg-dev
 
       - name: Build & verify .deb package
         run: |
+          export DEBIAN_FRONTEND=noninteractive
           export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG_VER="${{ github.event.inputs.tag }}"
             TAG_VER="${TAG_VER#v}"
           fi
-          DISTRO_TAG=ubuntu24.04 VERSION="$TAG_VER" bash scripts/package_deb.sh
+          DISTRO_TAG="${{ matrix.distro_tag }}" VERSION="$TAG_VER" bash scripts/package_deb.sh
           dpkg-deb -I dist/RaguDesk-*.deb
           dpkg-deb -c dist/RaguDesk-*.deb
-          sudo apt-get install -y ./dist/RaguDesk-*.deb
+          apt-get install -y ./dist/RaguDesk-*.deb
           /usr/bin/ragudesk-host --probe
           ldd /usr/bin/ragudesk-client
           /usr/bin/ragudesk-client --help
@@ -70,7 +90,7 @@ jobs:
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
         with:
-          name: linux-deb
+          name: linux-deb-${{ matrix.distro_tag }}
           path: |
             dist/RaguDesk-*.deb
             dist/RaguDesk-*.deb.sha256

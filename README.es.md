@@ -31,7 +31,7 @@
 |---|---|---|---|
 | **macOS 12+** (Apple Silicon e Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Disponible** | Arrastra `RaguDesk.app` a `Applications`. Si macOS advierte por firma ad-hoc local en el primer arranque, ejecuta `xattr -cr /Applications/RaguDesk.app`. |
 | **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.AppImage` | **Disponible** | Funciona en **cualquier distro moderna** (incluye `ragudesk`, `ragudesk-host`, `ragudesk-client` con SDL3 estático y FFmpeg sin conflictos de SONAME). |
-| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-ubuntu24.04-amd64.deb` | **Disponible** | `sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb` (incluye reglas `udev` + `ragudesk`, `ragudesk-host` y `ragudesk-client` con SDL3 estático integrado). |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-{ubuntu24.04,ubuntu26.04,ubuntu26.10,debian13}-amd64.deb` | **Disponible** | Elige el de tu versión (o usa `.AppImage` en otras): `sudo apt install ./RaguDesk-1.3.0-ubuntu26.04-amd64.deb` (incluye reglas `udev` + `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
 | **Linux — Fedora 43 / 44 / 45** | `RaguDesk-1.3.0-fc{43,44,45}-x86_64.rpm` | **Disponible** | `sudo dnf install ./RaguDesk-1.3.0-fc44-x86_64.rpm` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client` SDL3, emparejado al SONAME `libavcodec` de cada Fedora). |
 | **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Disponible** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client` SDL3). |
 | **Linux — Portable** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Disponible** | Descomprime y ejecuta `./install.sh` (incluye `ragudesk`, `ragudesk-host` y `ragudesk-client`). |
@@ -142,9 +142,9 @@ ragudesk/
   ./RaguDesk-1.3.0-linux-x86_64.AppImage           # Abrir GUI
   ./RaguDesk-1.3.0-linux-x86_64.AppImage --probe   # Diagnóstico
   ```
-- **Ubuntu / Debian / Pop!_OS / Mint**:
+- **Ubuntu / Debian / Pop!_OS / Mint** *(elige el `.deb` de tu versión: `ubuntu24.04`, `ubuntu26.04`, `ubuntu26.10` o `debian13`)*:
   ```bash
-  sudo apt install ./RaguDesk-1.3.0-ubuntu24.04-amd64.deb
+  sudo apt install ./RaguDesk-1.3.0-ubuntu26.04-amd64.deb   # o ubuntu24.04 / ubuntu26.10 / debian13
   ```
 - **Fedora 43 / 44 / 45** *(elige el `.rpm` de tu versión: `fc43`, `fc44` o `fc45`)*:
   ```bash
