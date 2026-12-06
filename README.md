@@ -23,6 +23,16 @@
 
 ---
 
+## Demo (1080p 60 FPS)
+
+https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
+
+<div align="center">
+<sub><b>Live LAN Demo (macOS Metal → Linux Wayland PipeWire + VAAPI):</b> Launcher, 60 FPS host streaming, live <code>4K UHD</code> virtual display switching, Overwatch Game Mode with real audio, collapsible <code>42×42</code> Favicon HUD bubble, E2EE File Manager, and DualSense <code>/dev/uhid</code> settings. <a href="https://github.com/ogamireii1993-source/ragudesk/releases/download/v1.3.0/RaguDesk-v1.3.0-Promo.mp4">Download full-bitrate 1080p60 MP4 (24.2 MB)</a>.</sub>
+</div>
+
+---
+
 ## Downloads (Releases)
 
 <img src="docs/images/platforms.png" alt="RaguDesk v1.3.0 Platform Availability" width="100%" />
@@ -78,9 +88,9 @@
   - Preserves native **Sony DualSense & DualSense Edge** features end-to-end: **Adaptive Triggers**, **4-channel 48 kHz HD Voice-Coil Haptics** (`IMA-ADPCM 4ch`), 6-axis **Gyroscope/IMU**, capacitive **Touchpad**, player/mute LEDs, and RGB lightbar — alongside **DualShock 4** and **Xbox 360** (`ViGEmBus` / `uinput`).
   - Uses **`IOHIDManager` + CoreAudio AUHAL** (macOS), **`/dev/uhid` + 4ch PipeWire/PulseAudio virtual sink** (Linux), and **Raw HID + 4ch WASAPI + XInput + `usbip-win2`/`ViGEmBus`** (Windows).
   - > **Tip for Steam games (e.g. Overwatch 2 / Devil May Cry 5):** If Steam maps the gyro to the left stick or emulates an Xbox 360 pad (hiding native triggers/haptics), open **Steam → Game Properties → Controller → Disable Steam Input** (or set **Gyro → None** in the game's Steam layout).
-- **Parsec-Style Immersive Mode (`Ctrl+Alt+I`) & Floating Favicon HUD (`Ctrl+Alt+H`) on Windows**:
-  - **Immersive Mode (`Ctrl+Alt+I` or HUD button / Settings)**: Low-level `WH_KEYBOARD_LL` capture forwards `Alt+Tab`, `Alt+Shift+Tab`, `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space`, and `PrintScreen` directly to the remote desktop while keeping RaguDesk escape shortcuts (`Ctrl+Alt+*`, `F11`) and `Ctrl+Shift+Esc` local.
-  - **Floating Favicon HUD**: Drag anywhere on screen (`Drag HUD`), click the favicon or `—` (`Ctrl+Alt+H`) to collapse the top telemetry pill into a tiny **42×42 floating favicon bubble**, and toggle fullscreen with `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
+- **Floating Favicon HUD (`Ctrl+Alt+H`) Across macOS, Linux & Windows + Parsec-Style Immersive Mode (`Ctrl+Alt+I`, Windows)**:
+  - **Floating Favicon HUD (macOS, Linux SDL3 & Windows)**: Drag the telemetry pill anywhere on screen, click the favicon or `—` (`Ctrl+Alt+H`) to collapse it into a compact **42×42 floating favicon bubble** (ideal while gaming), and toggle fullscreen with `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
+  - **Immersive Mode on Windows (`Ctrl+Alt+I` or HUD button / Settings)**: Low-level `WH_KEYBOARD_LL` capture forwards `Alt+Tab`, `Alt+Shift+Tab`, `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space`, and `PrintScreen` directly to the remote desktop while keeping RaguDesk escape shortcuts (`Ctrl+Alt+*`, `F11`) and `Ctrl+Shift+Esc` local.
 - **Unified v1.3 Workspace**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, **Wake-on-LAN (`Wake PC`)**, **Remote Relay & USB/IP Tunnel** page, Quick Connect bar, and 1-click persistent pairing.
 - **Native Wayland & X11 Auto-Detection (`--backend auto|x11|wayland`)**:
   - **PipeWire + `xdg-desktop-portal`** (`RemoteDesktop + ScreenCast`) with persistent `restore_token` on GNOME & KDE Plasma, plus automatic `/dev/uinput` + `wl-clipboard` fallback on Hyprland, Sway, and `labwc`/wlroots.

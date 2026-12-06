@@ -23,6 +23,16 @@
 
 ---
 
+## Demo en vivo (1080p 60 FPS)
+
+https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
+
+<div align="center">
+<sub><b>Demo real en LAN (macOS Metal → Linux Wayland PipeWire + VAAPI):</b> Launcher, Host Linux a 60 FPS, cambio en vivo a pantalla virtual <code>4K UHD</code>, Modo Juego en Overwatch con audio real, burbuja flotante Favicon HUD de <code>42×42</code>, File Manager E2EE y ajustes DualSense <code>/dev/uhid</code>. <a href="https://github.com/ogamireii1993-source/ragudesk/releases/download/v1.3.0/RaguDesk-v1.3.0-Promo.mp4">Descargar MP4 1080p60 bitrate completo (24.2 MB)</a>.</sub>
+</div>
+
+---
+
 ## Descargas (Releases)
 
 <img src="docs/images/platforms.png" alt="Disponibilidad por plataforma en RaguDesk v1.3.0" width="100%" />
@@ -78,9 +88,9 @@
   - Preserva funciones nativas de **Sony DualSense y DualSense Edge**: **gatillos adaptativos**, **háptica HD de 4 canales a 48 kHz** (`IMA-ADPCM 4ch`), **giroscopio/acelerómetro (IMU)**, **touchpad**, LEDs y barra de luz — además de **DualShock 4** y **Xbox 360** (`ViGEmBus` / `uinput`).
   - Usa **`IOHIDManager` + CoreAudio AUHAL** (macOS), **`/dev/uhid` + sink virtual 4ch PipeWire/PulseAudio** (Linux) y **Raw HID + WASAPI 4ch + XInput + `usbip-win2`/`ViGEmBus`** (Windows).
   - > **Consejo en Steam (ej. Overwatch 2 / Devil May Cry 5):** Si Steam convierte el DualSense virtual en Xbox 360 (bloqueando gatillos/háptica nativa) o mapea el giroscopio al stick izquierdo, ve en Steam a **Propiedades del juego → Mando → Desactivar Steam Input** (o desactiva el **Giroscopio** en el perfil del juego).
-- **Modo Inmersivo estilo Parsec (`Ctrl+Alt+I`) y HUD flotante colapsable a favicon (`Ctrl+Alt+H`) en Windows**:
-  - **Modo Inmersivo (`Ctrl+Alt+I` o botón en HUD / Settings)**: Hook `WH_KEYBOARD_LL` que envía `Alt+Tab`, `Alt+Shift+Tab`, tecla `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space` y `PrintScreen` directo al PC remoto, manteniendo locales los atajos de RaguDesk (`Ctrl+Alt+*`, `F11`) y `Ctrl+Shift+Esc`.
-  - **HUD Flotante con Favicon**: Arrástralo a cualquier borde de la pantalla, comprímelo a un **icono flotante de 42×42 con el favicon de RaguDesk** (`Ctrl+Alt+H` o clic en favicon / `—`) y cambia a pantalla completa con `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
+- **HUD flotante colapsable a favicon (`Ctrl+Alt+H`) en macOS, Linux y Windows + Modo Inmersivo estilo Parsec (`Ctrl+Alt+I`, Windows)**:
+  - **HUD Flotante con Favicon (macOS, Linux SDL3 y Windows)**: Arrástralo a cualquier borde de la pantalla, comprímelo a una **burbuja flotante de 42×42 con el favicon de RaguDesk** (`Ctrl+Alt+H` o clic en favicon / `—`, ideal al jugar) y cambia a pantalla completa con `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
+  - **Modo Inmersivo en Windows (`Ctrl+Alt+I` o botón en HUD / Settings)**: Hook `WH_KEYBOARD_LL` que envía `Alt+Tab`, `Alt+Shift+Tab`, tecla `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space` y `PrintScreen` directo al PC remoto, manteniendo locales los atajos de RaguDesk (`Ctrl+Alt+*`, `F11`) y `Ctrl+Shift+Esc`.
 - **Espacio unificado v1.3**: Remote ID (`RD-XXXX-XXXX`), miniaturas de pantalla en vivo por dispositivo, **Wake-on-LAN (`Wake PC`)**, pestaña **Remote Relay / USB-IP**, Quick Connect, emparejamiento 1-Click, cifrado **X25519 + ChaCha20-Poly1305** y File Transfers bidireccionales verificados con **SHA-256**.
 - **Wayland nativo y monitor virtual VKMS en Linux**: Autodetección Wayland/X11 (`PipeWire + Portal` con `restore_token` y fallback `/dev/uinput`), además de monitor virtual dedicado en X11 con modelines **VESA CVT-RBv2** exactos y resincronización `picom`.
 
