@@ -93,7 +93,7 @@ should_keep_on_host() {
         linux-vdso.so*|ld-linux*.so*) return 0 ;;
         libc.so*|libm.so*|libmvec.so*|libpthread.so*|libdl.so*|librt.so*|libresolv.so*|libanl.so*|libutil.so*|libnsl.so*|libcrypt.so*) return 0 ;;
         libstdc++.so*|libgcc_s.so*) return 0 ;;
-        libva*.so*|libdrm*.so*|libvdpau.so*|libcuda*.so*|libnvidia*.so*|libOpenCL.so*) return 0 ;;
+        libva*.so*|libdrm*.so*|libcuda*.so*|libnvidia*.so*) return 0 ;;
         libGL*.so*|libEGL*.so*|libGLES*.so*|libvulkan*.so*|libgbm.so*|libglapi.so*|libwayland-*.so*) return 0 ;;
         libX11*.so*|libXext.so*|libXtst.so*|libXfixes.so*|libXrandr.so*|libXi.so*|libXrender.so*|libXcursor.so*|libXdamage.so*|libXcomposite.so*|libXinerama.so*|libXau.so*|libXdmcp.so*|libxcb*.so*|libxkbcommon*.so*) return 0 ;;
         libpipewire-*.so*|libspa-*.so*|libpulse*.so*|libsndfile*.so*|libasyncns.so*|libapparmor.so*) return 0 ;;
