@@ -49,8 +49,14 @@ HAVE_SDL3 := $(shell pkg-config --exists sdl3 && echo 1 || echo 0)
 HAVE_GTK4 := $(shell pkg-config --exists gtk4 && echo 1 || echo 0)
 
 ifeq ($(HAVE_SDL3),1)
+SDL3_LIBDIR   := $(shell pkg-config --variable=libdir sdl3)
+SDL3_STATIC   := $(shell test -f "$(SDL3_LIBDIR)/libSDL3.a" && ! test -e "$(SDL3_LIBDIR)/libSDL3.so" && echo 1 || echo 0)
 SDL3_CFLAGS   := $(shell pkg-config --cflags sdl3)
+ifeq ($(SDL3_STATIC),1)
+SDL3_LIBS     := $(shell pkg-config --libs --static sdl3)
+else
 SDL3_LIBS     := $(shell pkg-config --libs sdl3)
+endif
 endif
 
 ifeq ($(HAVE_GTK4),1)

@@ -45,13 +45,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Ubuntu/Debian build & packaging dependencies
+      - name: Install Ubuntu/Debian build, static SDL3 & packaging dependencies
         run: |
           sudo bash scripts/install_linux_deps.sh
+          sudo bash scripts/build_sdl3_static.sh
           sudo apt-get install -y dpkg-dev
 
       - name: Build & verify .deb package
         run: |
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG_VER="${{ github.event.inputs.tag }}"
@@ -62,6 +64,8 @@ jobs:
           dpkg-deb -c dist/RaguDesk-*.deb
           sudo apt-get install -y ./dist/RaguDesk-*.deb
           /usr/bin/ragudesk-host --probe
+          ldd /usr/bin/ragudesk-client
+          /usr/bin/ragudesk-client --help
 
       - name: Upload .deb artifact
         uses: actions/upload-artifact@v4
@@ -115,13 +119,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install build & AppImage tools
+      - name: Install build, static SDL3 & AppImage tools
         run: |
           sudo bash scripts/install_linux_deps.sh
+          sudo bash scripts/build_sdl3_static.sh
           sudo apt-get install -y file curl
 
       - name: Build universal Linux AppImage
         run: |
+          export PKG_CONFIG_PATH="/usr/local/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           TAG_VER="${GITHUB_REF_NAME#v}"
           if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
             TAG_VER="${{ github.event.inputs.tag }}"
@@ -129,12 +135,14 @@ jobs:
           fi
           VERSION="$TAG_VER" bash scripts/package_appimage.sh
           ./dist/RaguDesk-*.AppImage --appimage-extract-and-run --probe
+          ./dist/RaguDesk-*.AppImage --appimage-extract-and-run --client --help
 
       - name: Verify AppImage inside clean Fedora 44 container (zero FFmpeg SONAME conflicts)
         run: |
           docker run --rm -v "$PWD/dist:/out:ro" fedora:44 bash -lc '
             dnf install -y -q gtk4 pipewire-libs pulseaudio-libs libva libX11 libXext libXtst libXfixes libXrandr libwayland-client libxkbcommon
             /out/RaguDesk-*.AppImage --appimage-extract-and-run --probe
+            /out/RaguDesk-*.AppImage --appimage-extract-and-run --client --help
           '
 
       - name: Upload AppImage artifact

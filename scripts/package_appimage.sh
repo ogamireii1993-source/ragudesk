@@ -105,7 +105,7 @@ should_keep_on_host() {
 
 copy_ffmpeg_deps() {
     local queue=()
-    for root_bin in "$APPDIR/usr/bin/ragudesk-host" "$APPDIR/usr/bin/ragudesk"; do
+    for root_bin in "$APPDIR/usr/bin/ragudesk-host" "$APPDIR/usr/bin/ragudesk" "$APPDIR/usr/bin/ragudesk-client"; do
         [[ -x "$root_bin" ]] || continue
         while IFS= read -r path; do
             [[ -n "$path" && -f "$path" ]] || continue
