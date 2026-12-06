@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 #include <mutex>
@@ -41,8 +43,259 @@ struct SharedClientState {
     uint32_t host_encode_us = 0;
     uint32_t host_bitrate_kbps = 0;
     uint32_t client_fps = 0;
+    uint16_t stream_w = 0;
+    uint16_t stream_h = 0;
     std::string last_status;
+    std::chrono::steady_clock::time_point last_status_ts{};
 };
+
+void set_client_status(SharedClientState& st, const std::string& msg) {
+    std::lock_guard<std::mutex> lk(st.stats_mu);
+    st.last_status = msg;
+    st.last_status_ts = std::chrono::steady_clock::now();
+}
+
+constexpr SDL_FColor rgba_f(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
+    return SDL_FColor{r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
+}
+
+void draw_filled_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius, SDL_FColor col) {
+    if (!ren || rect.w <= 0.0f || rect.h <= 0.0f) return;
+    float rad = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
+    if (rad < 0.5f) {
+        SDL_SetRenderDrawColorFloat(ren, col.r, col.g, col.b, col.a);
+        SDL_RenderFillRect(ren, &rect);
+        return;
+    }
+
+    constexpr int kArcSegs = 6;
+    constexpr float kHalfPi = 1.57079632679f;
+    const float cx[4] = {rect.x + rect.w - rad, rect.x + rad, rect.x + rad, rect.x + rect.w - rad};
+    const float cy[4] = {rect.y + rad, rect.y + rad, rect.y + rect.h - rad, rect.y + rect.h - rad};
+    const float a0[4] = {-kHalfPi, -2.0f * kHalfPi, -3.0f * kHalfPi, 0.0f};
+
+    std::vector<SDL_Vertex> verts;
+    std::vector<int> indices;
+    verts.reserve(1 + 4 * (kArcSegs + 1));
+
+    SDL_Vertex center{};
+    center.position = {rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f};
+    center.color = col;
+    verts.push_back(center);
+
+    for (int c = 0; c < 4; ++c) {
+        for (int s = 0; s <= kArcSegs; ++s) {
+            float ang = a0[c] - (static_cast<float>(s) / static_cast<float>(kArcSegs)) * kHalfPi;
+            SDL_Vertex v{};
+            v.position = {cx[c] + std::cos(ang) * rad, cy[c] + std::sin(ang) * rad};
+            v.color = col;
+            verts.push_back(v);
+        }
+    }
+
+    int ring = static_cast<int>(verts.size()) - 1;
+    indices.reserve(ring * 3);
+    for (int i = 1; i <= ring; ++i) {
+        int next = (i == ring) ? 1 : (i + 1);
+        indices.push_back(0);
+        indices.push_back(i);
+        indices.push_back(next);
+    }
+    SDL_RenderGeometry(ren, nullptr, verts.data(), static_cast<int>(verts.size()),
+                       indices.data(), static_cast<int>(indices.size()));
+}
+
+void draw_stroked_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius, float thickness, SDL_FColor col) {
+    if (!ren || rect.w <= 0.0f || rect.h <= 0.0f || thickness <= 0.0f) return;
+    float outer_r = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
+    float t = std::min(thickness, std::min(rect.w, rect.h) * 0.5f);
+    float inner_r = std::max(0.0f, outer_r - t);
+
+    constexpr int kArcSegs = 6;
+    constexpr float kHalfPi = 1.57079632679f;
+    const float ox[4] = {rect.x + rect.w - outer_r, rect.x + outer_r, rect.x + outer_r, rect.x + rect.w - outer_r};
+    const float oy[4] = {rect.y + outer_r, rect.y + outer_r, rect.y + rect.h - outer_r, rect.y + rect.h - outer_r};
+    const float a0[4] = {-kHalfPi, -2.0f * kHalfPi, -3.0f * kHalfPi, 0.0f};
+
+    std::vector<SDL_Vertex> verts;
+    std::vector<int> indices;
+    verts.reserve(8 * (kArcSegs + 1));
+
+    for (int c = 0; c < 4; ++c) {
+        for (int s = 0; s <= kArcSegs; ++s) {
+            float ang = a0[c] - (static_cast<float>(s) / static_cast<float>(kArcSegs)) * kHalfPi;
+            float cs = std::cos(ang);
+            float sn = std::sin(ang);
+            SDL_Vertex vo{};
+            vo.position = {ox[c] + cs * outer_r, oy[c] + sn * outer_r};
+            vo.color = col;
+            SDL_Vertex vi{};
+            vi.position = {ox[c] + cs * inner_r, oy[c] + sn * inner_r};
+            vi.color = col;
+            verts.push_back(vo);
+            verts.push_back(vi);
+        }
+    }
+
+    int pts = static_cast<int>(verts.size()) / 2;
+    indices.reserve(pts * 6);
+    for (int i = 0; i < pts; ++i) {
+        int ni = (i + 1) % pts;
+        int o0 = i * 2;
+        int i0 = i * 2 + 1;
+        int o1 = ni * 2;
+        int i1 = ni * 2 + 1;
+        indices.push_back(o0);
+        indices.push_back(i0);
+        indices.push_back(o1);
+        indices.push_back(o1);
+        indices.push_back(i0);
+        indices.push_back(i1);
+    }
+    SDL_RenderGeometry(ren, nullptr, verts.data(), static_cast<int>(verts.size()),
+                       indices.data(), static_cast<int>(indices.size()));
+}
+
+void draw_filled_circle(SDL_Renderer* ren, float cx, float cy, float radius, SDL_FColor col) {
+    if (!ren || radius <= 0.0f) return;
+    constexpr int kSegs = 16;
+    SDL_Vertex verts[kSegs + 2]{};
+    int indices[kSegs * 3]{};
+    verts[0].position = {cx, cy};
+    verts[0].color = col;
+    for (int i = 0; i <= kSegs; ++i) {
+        float ang = (static_cast<float>(i) / static_cast<float>(kSegs)) * 6.28318530718f;
+        verts[i + 1].position = {cx + std::cos(ang) * radius, cy + std::sin(ang) * radius};
+        verts[i + 1].color = col;
+    }
+    for (int i = 0; i < kSegs; ++i) {
+        indices[i * 3 + 0] = 0;
+        indices[i * 3 + 1] = i + 1;
+        indices[i * 3 + 2] = i + 2;
+    }
+    SDL_RenderGeometry(ren, nullptr, verts, kSegs + 2, indices, kSegs * 3);
+}
+
+float sd_round_box(float px, float py, float cx, float cy, float hx, float hy, float r) {
+    float qx = std::fabs(px - cx) - (hx - r);
+    float qy = std::fabs(py - cy) - (hy - r);
+    float mx = std::max(qx, 0.0f);
+    float my = std::max(qy, 0.0f);
+    return std::sqrt(mx * mx + my * my) + std::min(std::max(qx, qy), 0.0f) - r;
+}
+
+float sd_segment(float px, float py, float ax, float ay, float bx, float by) {
+    float pax = px - ax, pay = py - ay;
+    float bax = bx - ax, bay = by - ay;
+    float denom = bax * bax + bay * bay;
+    float h = (denom > 1e-6f) ? std::clamp((pax * bax + pay * bay) / denom, 0.0f, 1.0f) : 0.0f;
+    float dx = pax - bax * h;
+    float dy = pay - bay * h;
+    return std::sqrt(dx * dx + dy * dy);
+}
+
+SDL_Texture* create_ragudesk_favicon_texture(SDL_Renderer* ren) {
+    if (!ren) return nullptr;
+    constexpr int kSz = 96;
+    std::vector<uint8_t> rgba(static_cast<size_t>(kSz) * kSz * 4u, 0);
+
+    auto blend = [&](int x, int y, float sr, float sg, float sb, float sa) {
+        if (sa <= 0.001f) return;
+        sa = std::clamp(sa, 0.0f, 1.0f);
+        size_t off = (static_cast<size_t>(y) * kSz + static_cast<size_t>(x)) * 4u;
+        float da = rgba[off + 3] / 255.0f;
+        float dr = rgba[off + 0] / 255.0f;
+        float dg = rgba[off + 1] / 255.0f;
+        float db = rgba[off + 2] / 255.0f;
+        float out_a = sa + da * (1.0f - sa);
+        float out_r = (out_a > 1e-5f) ? (sr * sa + dr * da * (1.0f - sa)) / out_a : 0.0f;
+        float out_g = (out_a > 1e-5f) ? (sg * sa + dg * da * (1.0f - sa)) / out_a : 0.0f;
+        float out_b = (out_a > 1e-5f) ? (sb * sa + db * da * (1.0f - sa)) / out_a : 0.0f;
+        rgba[off + 0] = static_cast<uint8_t>(std::clamp(out_r * 255.0f + 0.5f, 0.0f, 255.0f));
+        rgba[off + 1] = static_cast<uint8_t>(std::clamp(out_g * 255.0f + 0.5f, 0.0f, 255.0f));
+        rgba[off + 2] = static_cast<uint8_t>(std::clamp(out_b * 255.0f + 0.5f, 0.0f, 255.0f));
+        rgba[off + 3] = static_cast<uint8_t>(std::clamp(out_a * 255.0f + 0.5f, 0.0f, 255.0f));
+    };
+
+    for (int y = 0; y < kSz; ++y) {
+        float fy = y + 0.5f;
+        for (int x = 0; x < kSz; ++x) {
+            float fx = x + 0.5f;
+
+            // Outer Obsidian squircle (#171B24 -> #0B0D11)
+            float d_outer = sd_round_box(fx, fy, 48.0f, 48.0f, 44.0f, 44.0f, 20.0f);
+            float a_outer = std::clamp(0.7f - d_outer, 0.0f, 1.0f);
+            if (a_outer > 0.0f) {
+                float t = std::clamp(fy / static_cast<float>(kSz), 0.0f, 1.0f);
+                blend(x, y,
+                      (23.0f * (1.0f - t) + 11.0f * t) / 255.0f,
+                      (27.0f * (1.0f - t) + 13.0f * t) / 255.0f,
+                      (36.0f * (1.0f - t) + 17.0f * t) / 255.0f,
+                      a_outer);
+                float stroke = std::clamp(1.0f - std::fabs(d_outer + 0.6f), 0.0f, 1.0f) * 0.16f;
+                blend(x, y, 1.0f, 1.0f, 1.0f, stroke);
+            }
+
+            // Stand neck & base
+            float d_neck = sd_round_box(fx, fy, 48.0f, 70.0f, 7.5f, 4.0f, 1.0f);
+            float d_base = sd_round_box(fx, fy, 48.0f, 75.5f, 19.0f, 2.2f, 1.5f);
+            float a_stand = std::clamp(0.7f - std::min(d_neck, d_base), 0.0f, 1.0f);
+            if (a_stand > 0.0f) {
+                blend(x, y, 27.0f / 255.0f, 32.0f / 255.0f, 42.0f / 255.0f, a_stand);
+            }
+
+            // Inner display frame
+            float d_scr = sd_round_box(fx, fy, 48.0f, 43.0f, 32.5f, 24.0f, 5.0f);
+            float a_scr = std::clamp(0.7f - d_scr, 0.0f, 1.0f);
+            if (a_scr > 0.0f) {
+                blend(x, y, 19.0f / 255.0f, 22.0f / 255.0f, 29.0f / 255.0f, a_scr);
+                float stroke = std::clamp(1.0f - std::fabs(d_scr + 0.5f), 0.0f, 1.0f) * 0.14f;
+                blend(x, y, 1.0f, 1.0f, 1.0f, stroke);
+            }
+
+            // Coral monogram plate (#F87171 -> #DC2626)
+            float d_plate = sd_round_box(fx, fy, 48.0f, 44.0f, 23.0f, 14.0f, 4.5f);
+            float a_plate = std::clamp(0.7f - d_plate, 0.0f, 1.0f);
+            if (a_plate > 0.0f) {
+                float tg = std::clamp((fx + fy - 42.0f) / 60.0f, 0.0f, 1.0f);
+                blend(x, y,
+                      (248.0f * (1.0f - tg) + 220.0f * tg) / 255.0f,
+                      (113.0f * (1.0f - tg) + 38.0f * tg) / 255.0f,
+                      (113.0f * (1.0f - tg) + 38.0f * tg) / 255.0f,
+                      a_plate);
+            }
+
+            // White crisp "RD" monogram inside plate (R: x=31..44, D: x=50..64, y=36..52)
+            float dr1 = sd_segment(fx, fy, 33.5f, 36.5f, 33.5f, 51.5f);
+            float dr2 = sd_segment(fx, fy, 33.5f, 36.5f, 40.5f, 36.5f);
+            float dr3 = sd_segment(fx, fy, 40.5f, 36.5f, 42.5f, 38.5f);
+            float dr4 = sd_segment(fx, fy, 42.5f, 38.5f, 42.5f, 41.8f);
+            float dr5 = sd_segment(fx, fy, 42.5f, 41.8f, 40.5f, 43.8f);
+            float dr6 = sd_segment(fx, fy, 33.5f, 43.8f, 40.5f, 43.8f);
+            float dr7 = sd_segment(fx, fy, 38.5f, 43.8f, 43.0f, 51.5f);
+            float dd1 = sd_segment(fx, fy, 50.5f, 36.5f, 50.5f, 51.5f);
+            float dd2 = sd_segment(fx, fy, 50.5f, 36.5f, 57.5f, 36.5f);
+            float dd3 = sd_segment(fx, fy, 57.5f, 36.5f, 61.5f, 40.5f);
+            float dd4 = sd_segment(fx, fy, 61.5f, 40.5f, 61.5f, 47.5f);
+            float dd5 = sd_segment(fx, fy, 61.5f, 47.5f, 57.5f, 51.5f);
+            float dd6 = sd_segment(fx, fy, 57.5f, 51.5f, 50.5f, 51.5f);
+            float d_txt = std::min({dr1, dr2, dr3, dr4, dr5, dr6, dr7,
+                                    dd1, dd2, dd3, dd4, dd5, dd6}) - 1.45f;
+            float a_txt = std::clamp(0.75f - d_txt, 0.0f, 1.0f);
+            if (a_txt > 0.0f) {
+                blend(x, y, 1.0f, 1.0f, 1.0f, a_txt);
+            }
+        }
+    }
+
+    SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, kSz, kSz);
+    if (tex) {
+        SDL_UpdateTexture(tex, nullptr, rgba.data(), kSz * 4);
+        SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+        SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
+    }
+    return tex;
+}
 
 } // namespace
 
@@ -124,13 +377,13 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     gamepad_client.on_connect = [&](const GamepadInfo& info) {
         if (!running.load()) return;
         tcp_ch.send_msg(TcpMsgType::GAMEPAD_CONNECT, serialize_gamepad_info(info));
-        std::lock_guard<std::mutex> lk(state.stats_mu);
-        state.last_status = "Gamepad: " + info.name +
-                            (info.transport == GamepadTransport::RAW_HID_BT
-                                 ? " (Raw HID BT)"
-                                 : (info.transport == GamepadTransport::RAW_HID_USB
-                                        ? " (Raw HID USB)"
-                                        : " (SDL3)"));
+        set_client_status(state,
+                          "Gamepad: " + info.name +
+                          (info.transport == GamepadTransport::RAW_HID_BT
+                               ? " (Raw HID BT)"
+                               : (info.transport == GamepadTransport::RAW_HID_USB
+                                      ? " (Raw HID USB)"
+                                      : " (SDL3)")));
     };
     gamepad_client.on_disconnect = [&](uint8_t slot) {
         if (!running.load()) return;
@@ -434,8 +687,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     r.read_bytes(digest, 32);
                     std::string saved;
                     if (r.ok() && file_rx.on_done(tid, digest, saved)) {
-                        std::lock_guard<std::mutex> lk(state.stats_mu);
-                        state.last_status = "Saved: " + saved;
+                        set_client_status(state, "Saved: " + saved);
                     }
                     break;
                 }
@@ -444,8 +696,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     uint8_t ok = r.read_u8();
                     std::string p = r.read_str16();
                     if (r.ok() && ok) {
-                        std::lock_guard<std::mutex> lk(state.stats_mu);
-                        state.last_status = "Uploaded -> " + p;
+                        set_client_status(state, "Uploaded -> " + p);
                     }
                     break;
                 }
@@ -470,8 +721,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         }
                     }
                     if (r.ok()) {
-                        std::lock_guard<std::mutex> lk(state.stats_mu);
-                        state.last_status = summary;
+                        set_client_status(state, summary);
                     }
                     break;
                 }
@@ -489,8 +739,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         dev.port = opts.port;
                         dev.token = tok;
                         upsert_saved_device(dev);
-                        std::lock_guard<std::mutex> lk(state.stats_mu);
-                        state.last_status = "Device paired for PIN-free login";
+                        set_client_status(state, "Device paired for PIN-free login");
                     }
                     break;
                 }
@@ -587,9 +836,58 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     SDL_Texture* tex = nullptr;
     uint32_t tex_w = 0, tex_h = 0;
     bool tex_nv12 = true;
+    SDL_Texture* favicon_tex = create_ragudesk_favicon_texture(ren);
     SDL_Cursor* active_cursor = nullptr;
+    SDL_Cursor* cur_pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
+    SDL_Cursor* cur_move = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_MOVE);
+    SDL_Cursor* cur_default = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_DEFAULT);
+    bool remote_cursor_visible = true;
 
-    bool show_hud = true;
+    enum class HudMode { Expanded, Bubble };
+    enum HudBtnId {
+        kHudBtnNone = 0,
+        kHudBtnBubble,
+        kHudBtnFavicon,
+        kHudBtnFullscreen,
+        kHudBtnGameMode,
+        kHudBtnAudio,
+        kHudBtnDisplay,
+        kHudBtnDisconnect,
+        kHudBtnMinimize,
+    };
+    struct HudBtn {
+        SDL_FRect rect{};
+        std::string label;
+        int id = kHudBtnNone;
+        bool active = false;
+        bool danger = false;
+    };
+
+    static constexpr float kHudMargin = 10.0f;
+    static constexpr float kHudPillH = 38.0f;
+    static constexpr float kHudBubbleSize = 42.0f;
+
+    HudMode hud_mode = HudMode::Expanded;
+    float hud_anchor_nx = 0.5f;
+    float hud_anchor_ny = 0.0f;
+    SDL_FRect hud_rect{0, 0, 0, 0};
+    SDL_FRect hud_favicon_rect{0, 0, 0, 0};
+    SDL_FRect hud_telem_rect{0, 0, 0, 0};
+    float hud_grip_x = 0.0f;
+    SDL_FPoint hud_dot_pt{0, 0};
+    bool hud_favicon_on_right = false;
+    std::vector<HudBtn> hud_buttons;
+    bool hud_pointer_down = false;
+    bool hud_dragging = false;
+    float hud_drag_start_x = 0.0f;
+    float hud_drag_start_y = 0.0f;
+    float hud_drag_orig_left = 0.0f;
+    float hud_drag_orig_top = 0.0f;
+    int hud_down_btn = kHudBtnNone;
+    bool hovered_hud_area = false;
+    int hovered_hud_btn = kHudBtnNone;
+    uint32_t held_remote_buttons = 0;
+
     bool relative_mouse = false;
     bool is_fullscreen = opts.fullscreen;
     uint16_t current_display = opts.stream.display_index;
@@ -600,6 +898,162 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     std::string last_local_clip;
     auto last_clip_poll = std::chrono::steady_clock::now();
     SDL_FRect video_dst{0, 0, static_cast<float>(init_w), static_cast<float>(init_h)};
+
+    auto compute_hud_layout = [&](float cw, float ch) {
+        hud_buttons.clear();
+        if (hud_mode == HudMode::Bubble) {
+            float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - kHudBubbleSize);
+            float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudBubbleSize);
+            float bx = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
+            float by = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
+            hud_rect = SDL_FRect{bx, by, kHudBubbleSize, kHudBubbleSize};
+            hud_favicon_rect = hud_rect;
+            hud_telem_rect = SDL_FRect{0, 0, 0, 0};
+            hud_grip_x = 0.0f;
+            hud_dot_pt = SDL_FPoint{bx + kHudBubbleSize - 6.5f, by + kHudBubbleSize - 6.5f};
+            hud_buttons.push_back({hud_rect, "", kHudBtnBubble, false, false});
+            return;
+        }
+
+        bool compact = (cw < 880.0f);
+        bool has_multi_disp = (hs.displays.size() > 1);
+        float min_w = 24.0f;
+        float exit_w = compact ? 46.0f : 94.0f;
+        float disp_w = has_multi_disp ? (compact ? 46.0f : 70.0f) : 0.0f;
+        float aud_w = compact ? 52.0f : 56.0f;
+        float game_w = compact ? 46.0f : 110.0f;
+        float full_w = compact ? 46.0f : (is_fullscreen ? 110.0f : 96.0f);
+        float btns_w = min_w + exit_w + disp_w + aud_w + game_w + full_w +
+                       (has_multi_disp ? 25.0f : 20.0f);
+
+        float ideal_pill_w = (compact ? 210.0f : 310.0f) + btns_w;
+        float max_avail = std::max(300.0f, cw - 2.0f * kHudMargin);
+        float pill_w = std::clamp(ideal_pill_w, std::min(500.0f, max_avail), max_avail);
+
+        float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - pill_w);
+        float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudPillH);
+        float px = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
+        float py = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
+        hud_rect = SDL_FRect{px, py, pill_w, kHudPillH};
+        hud_favicon_on_right = (hud_anchor_nx > 0.65f);
+
+        std::string full_lbl = compact ? "Full" : (is_fullscreen ? "Window [F11]" : "Full [F11]");
+        std::string game_lbl = compact ? "Game" : "Game [C+A+G]";
+        std::string aud_lbl = audio_muted.load() ? "Muted" : "Audio";
+        std::string disp_lbl = compact ? "Disp" : "Display";
+        std::string exit_lbl = compact ? "Exit" : "Disconnect";
+
+        if (!hud_favicon_on_right) {
+            hud_favicon_rect = SDL_FRect{px + 5.0f, py + 4.0f, 30.0f, 30.0f};
+            hud_buttons.push_back({hud_favicon_rect, "", kHudBtnFavicon, false, false});
+            hud_grip_x = px + 42.0f;
+            hud_dot_pt = SDL_FPoint{px + 57.0f, py + kHudPillH * 0.5f};
+
+            float rx = px + pill_w - 6.0f;
+            auto push_btn = [&](float bw, const std::string& lbl, int id, bool active, bool danger) {
+                float bx0 = rx - bw;
+                hud_buttons.push_back({SDL_FRect{bx0, py + 7.0f, bw, kHudPillH - 14.0f}, lbl, id, active, danger});
+                rx = bx0 - 5.0f;
+            };
+            push_btn(min_w, "", kHudBtnMinimize, false, false);
+            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
+            if (has_multi_disp) {
+                push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
+            }
+            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
+
+            float tx0 = px + 66.0f;
+            hud_telem_rect = SDL_FRect{tx0, py, std::max(0.0f, rx - 6.0f - tx0), kHudPillH};
+        } else {
+            hud_favicon_rect = SDL_FRect{px + pill_w - 35.0f, py + 4.0f, 30.0f, 30.0f};
+            hud_buttons.push_back({hud_favicon_rect, "", kHudBtnFavicon, false, false});
+            hud_buttons.push_back({SDL_FRect{px + 6.0f, py + 7.0f, min_w, kHudPillH - 14.0f},
+                                   "", kHudBtnMinimize, false, false});
+            hud_grip_x = px + 12.0f + min_w;
+            hud_dot_pt = SDL_FPoint{hud_grip_x + 15.0f, py + kHudPillH * 0.5f};
+
+            float rx = px + pill_w - 41.0f;
+            auto push_btn = [&](float bw, const std::string& lbl, int id, bool active, bool danger) {
+                float bx0 = rx - bw;
+                hud_buttons.push_back({SDL_FRect{bx0, py + 7.0f, bw, kHudPillH - 14.0f}, lbl, id, active, danger});
+                rx = bx0 - 5.0f;
+            };
+            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
+            if (has_multi_disp) {
+                push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
+            }
+            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
+            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
+
+            float tx0 = hud_dot_pt.x + 9.0f;
+            hud_telem_rect = SDL_FRect{tx0, py, std::max(0.0f, rx - 6.0f - tx0), kHudPillH};
+        }
+    };
+
+    auto point_in_rect = [](float x, float y, const SDL_FRect& r) {
+        return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+    };
+
+    auto hit_test_hud_button = [&](float x, float y) -> int {
+        if (!point_in_rect(x, y, hud_rect)) return kHudBtnNone;
+        if (hud_mode == HudMode::Bubble) return kHudBtnBubble;
+        for (const auto& b : hud_buttons) {
+            if (point_in_rect(x, y, b.rect)) return b.id;
+        }
+        return kHudBtnNone;
+    };
+
+    auto sync_hud_cursor = [&]() {
+        if (relative_mouse) return;
+        if (hud_dragging) {
+            SDL_ShowCursor();
+            if (cur_move) SDL_SetCursor(cur_move);
+        } else if (hovered_hud_area) {
+            SDL_ShowCursor();
+            if (hud_mode == HudMode::Bubble || hovered_hud_btn != kHudBtnNone) {
+                if (cur_pointer) SDL_SetCursor(cur_pointer);
+            } else {
+                if (cur_move) SDL_SetCursor(cur_move);
+            }
+        } else {
+            if (!remote_cursor_visible) {
+                SDL_HideCursor();
+            } else {
+                SDL_ShowCursor();
+                if (active_cursor) SDL_SetCursor(active_cursor);
+                else if (cur_default) SDL_SetCursor(cur_default);
+            }
+        }
+    };
+
+    auto switch_next_display = [&]() {
+        if (hs.displays.size() <= 1) return;
+        current_display = static_cast<uint16_t>((current_display + 1) % hs.displays.size());
+        live_cfg.display_index = current_display;
+        ByteWriter cw;
+        cw.write_u16(live_cfg.display_index);
+        cw.write_u16(live_cfg.target_fps);
+        cw.write_u32(live_cfg.bitrate_kbps);
+        cw.write_u8(static_cast<uint8_t>(live_cfg.video_codec));
+        cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
+        cw.write_u8(live_cfg.audio_enabled);
+        cw.write_u8(live_cfg.low_latency_mode);
+        tcp_ch.send_msg(TcpMsgType::STREAM_CONFIG, cw.data());
+    };
+
+    auto toggle_game_mode = [&]() {
+        relative_mouse = !relative_mouse;
+        hud_pointer_down = false;
+        hud_dragging = false;
+        hud_down_btn = kHudBtnNone;
+        hovered_hud_area = false;
+        hovered_hud_btn = kHudBtnNone;
+        SDL_SetWindowRelativeMouseMode(win, relative_mouse);
+        set_client_status(state, relative_mouse ? "Game Mode ON (Ctrl+Alt+G)" : "Game Mode OFF");
+    };
 
     auto map_window_to_norm = [&](float wx, float wy, float& nx, float& ny) {
         int out_w = 1, out_h = 1, win_w = 1, win_h = 1;
@@ -626,11 +1080,25 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
 
     uint64_t bench_start_frames = 0;
     while (running) {
+        int win_w = 1, win_h = 1;
+        SDL_GetWindowSize(win, &win_w, &win_h);
+        compute_hud_layout(static_cast<float>(std::max(1, win_w)),
+                           static_cast<float>(std::max(1, win_h)));
+
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
                 case SDL_EVENT_QUIT:
                     running = false;
+                    break;
+                case SDL_EVENT_WINDOW_FOCUS_LOST:
+                    hud_pointer_down = false;
+                    hud_dragging = false;
+                    hud_down_btn = kHudBtnNone;
+                    held_remote_buttons = 0;
+                    if (relative_mouse) {
+                        toggle_game_mode();
+                    }
                     break;
                 case SDL_EVENT_KEY_DOWN:
                 case SDL_EVENT_KEY_UP: {
@@ -645,30 +1113,29 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_G) {
-                        relative_mouse = !relative_mouse;
-                        SDL_SetWindowRelativeMouseMode(win, relative_mouse);
+                        toggle_game_mode();
+                        sync_hud_cursor();
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_H) {
-                        show_hud = !show_hud;
+                        hud_mode = (hud_mode == HudMode::Expanded) ? HudMode::Bubble : HudMode::Expanded;
+                        SDL_GetWindowSize(win, &win_w, &win_h);
+                        compute_hud_layout(static_cast<float>(std::max(1, win_w)),
+                                           static_cast<float>(std::max(1, win_h)));
+                        if (hud_mode == HudMode::Bubble) {
+                            set_client_status(state, "HUD minimized to icon (Ctrl+Alt+H)");
+                        }
+                        sync_hud_cursor();
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_M) {
-                        audio_muted = !audio_muted;
+                        bool next_mute = !audio_muted.load();
+                        audio_muted = next_mute;
+                        set_client_status(state, next_mute ? "Audio Muted" : "Audio Unmuted");
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_D && hs.displays.size() > 1) {
-                        current_display = static_cast<uint16_t>((current_display + 1) % hs.displays.size());
-                        live_cfg.display_index = current_display;
-                        ByteWriter cw;
-                        cw.write_u16(live_cfg.display_index);
-                        cw.write_u16(live_cfg.target_fps);
-                        cw.write_u32(live_cfg.bitrate_kbps);
-                        cw.write_u8(static_cast<uint8_t>(live_cfg.video_codec));
-                        cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
-                        cw.write_u8(live_cfg.audio_enabled);
-                        cw.write_u8(live_cfg.low_latency_mode);
-                        tcp_ch.send_msg(TcpMsgType::STREAM_CONFIG, cw.data());
+                        switch_next_display();
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_Q) {
@@ -684,6 +1151,41 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     break;
                 }
                 case SDL_EVENT_MOUSE_MOTION: {
+                    if (hud_pointer_down) {
+                        float dx = ev.motion.x - hud_drag_start_x;
+                        float dy = ev.motion.y - hud_drag_start_y;
+                        bool draggable = (hud_mode == HudMode::Bubble) ||
+                                         (hud_down_btn == kHudBtnNone) ||
+                                         (hud_down_btn == kHudBtnFavicon);
+                        if (draggable && !hud_dragging && (dx * dx + dy * dy >= 25.0f)) {
+                            hud_dragging = true;
+                        }
+                        if (hud_dragging) {
+                            SDL_GetWindowSize(win, &win_w, &win_h);
+                            float cw = static_cast<float>(std::max(1, win_w));
+                            float ch = static_cast<float>(std::max(1, win_h));
+                            float rw = std::max(1.0f, hud_rect.w);
+                            float rh = std::max(1.0f, hud_rect.h);
+                            float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - rw);
+                            float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - rh);
+                            float nl = std::clamp(hud_drag_orig_left + dx, kHudMargin, kHudMargin + avail_x);
+                            float nt = std::clamp(hud_drag_orig_top + dy, kHudMargin, kHudMargin + avail_y);
+                            hud_anchor_nx = (avail_x > 1.0f) ? std::clamp((nl - kHudMargin) / avail_x, 0.0f, 1.0f) : 0.5f;
+                            hud_anchor_ny = (avail_y > 1.0f) ? std::clamp((nt - kHudMargin) / avail_y, 0.0f, 1.0f) : 0.0f;
+                            compute_hud_layout(cw, ch);
+                            sync_hud_cursor();
+                        }
+                        break;
+                    }
+
+                    hovered_hud_area = (!relative_mouse && held_remote_buttons == 0 &&
+                                        point_in_rect(ev.motion.x, ev.motion.y, hud_rect));
+                    hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(ev.motion.x, ev.motion.y) : kHudBtnNone;
+                    sync_hud_cursor();
+                    if (hovered_hud_area) {
+                        break;
+                    }
+
                     ByteWriter mw;
                     mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
                     mw.write_u32(mouse_seq++);
@@ -703,19 +1205,91 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 }
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 case SDL_EVENT_MOUSE_BUTTON_UP: {
+                    bool is_down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
+                    if (is_down && ev.button.button == SDL_BUTTON_LEFT &&
+                        !relative_mouse && held_remote_buttons == 0 &&
+                        point_in_rect(ev.button.x, ev.button.y, hud_rect)) {
+                        hud_pointer_down = true;
+                        hud_dragging = false;
+                        hud_drag_start_x = ev.button.x;
+                        hud_drag_start_y = ev.button.y;
+                        hud_drag_orig_left = hud_rect.x;
+                        hud_drag_orig_top = hud_rect.y;
+                        hud_down_btn = (hud_mode == HudMode::Bubble)
+                                           ? kHudBtnBubble
+                                           : hit_test_hud_button(ev.button.x, ev.button.y);
+                        sync_hud_cursor();
+                        break;
+                    }
+                    if (!is_down && ev.button.button == SDL_BUTTON_LEFT && hud_pointer_down) {
+                        bool was_drag = hud_dragging;
+                        int down_btn = hud_down_btn;
+                        hud_pointer_down = false;
+                        hud_dragging = false;
+                        hud_down_btn = kHudBtnNone;
+                        SDL_GetWindowSize(win, &win_w, &win_h);
+                        float cw = static_cast<float>(std::max(1, win_w));
+                        float ch = static_cast<float>(std::max(1, win_h));
+                        if (!was_drag) {
+                            if (hud_mode == HudMode::Bubble) {
+                                if (point_in_rect(ev.button.x, ev.button.y, hud_rect)) {
+                                    hud_mode = HudMode::Expanded;
+                                    compute_hud_layout(cw, ch);
+                                }
+                            } else {
+                                int up_btn = hit_test_hud_button(ev.button.x, ev.button.y);
+                                if (up_btn != kHudBtnNone && up_btn == down_btn) {
+                                    if (up_btn == kHudBtnFavicon || up_btn == kHudBtnMinimize) {
+                                        hud_mode = HudMode::Bubble;
+                                        compute_hud_layout(cw, ch);
+                                        set_client_status(state, "HUD minimized to icon (Ctrl+Alt+H)");
+                                    } else if (up_btn == kHudBtnFullscreen) {
+                                        is_fullscreen = !is_fullscreen;
+                                        SDL_SetWindowFullscreen(win, is_fullscreen);
+                                    } else if (up_btn == kHudBtnGameMode) {
+                                        toggle_game_mode();
+                                    } else if (up_btn == kHudBtnAudio) {
+                                        bool next_mute = !audio_muted.load();
+                                        audio_muted = next_mute;
+                                        set_client_status(state, next_mute ? "Audio Muted" : "Audio Unmuted");
+                                    } else if (up_btn == kHudBtnDisplay) {
+                                        switch_next_display();
+                                    } else if (up_btn == kHudBtnDisconnect) {
+                                        running = false;
+                                    }
+                                }
+                            }
+                        }
+                        hovered_hud_area = (!relative_mouse && point_in_rect(ev.button.x, ev.button.y, hud_rect));
+                        hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(ev.button.x, ev.button.y) : kHudBtnNone;
+                        sync_hud_cursor();
+                        break;
+                    }
+                    if (!relative_mouse && held_remote_buttons == 0 &&
+                        point_in_rect(ev.button.x, ev.button.y, hud_rect)) {
+                        break;
+                    }
+
+                    uint32_t bit = (ev.button.button < 16) ? (1u << ev.button.button) : 0u;
+                    if (is_down) held_remote_buttons |= bit;
+                    else held_remote_buttons &= ~bit;
+
                     float nx = -1.0f, ny = -1.0f;
                     if (!relative_mouse) {
                         map_window_to_norm(ev.button.x, ev.button.y, nx, ny);
                     }
                     ByteWriter bw;
                     bw.write_u8(map_sdl_button(ev.button.button));
-                    bw.write_u8(ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? 1 : 0);
+                    bw.write_u8(is_down ? 1 : 0);
                     bw.write_f32(nx);
                     bw.write_f32(ny);
                     tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_BUTTON, bw.data());
                     break;
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
+                    if (!relative_mouse && hovered_hud_area) {
+                        break;
+                    }
                     ByteWriter ww;
                     ww.write_f32(ev.wheel.x);
                     ww.write_f32(ev.wheel.y);
@@ -789,9 +1363,9 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             }
             if (upd) {
                 if (!ci.visible || ci.rgba.empty()) {
-                    SDL_HideCursor();
+                    remote_cursor_visible = false;
                 } else {
-                    SDL_ShowCursor();
+                    remote_cursor_visible = true;
                     SDL_Surface* surf = SDL_CreateSurfaceFrom(
                         ci.width, ci.height, SDL_PIXELFORMAT_RGBA32,
                         ci.rgba.data(), ci.width * 4);
@@ -799,12 +1373,12 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         SDL_Cursor* nc = SDL_CreateColorCursor(surf, ci.hot_x, ci.hot_y);
                         SDL_DestroySurface(surf);
                         if (nc) {
-                            SDL_SetCursor(nc);
                             if (active_cursor) SDL_DestroyCursor(active_cursor);
                             active_cursor = nc;
                         }
                     }
                 }
+                sync_hud_cursor();
             }
         }
 
@@ -868,34 +1442,188 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             SDL_RenderTexture(ren, tex, nullptr, &video_dst);
         }
 
-        if (show_hud) {
-            uint32_t cfps = 0, rtt = 0, henc = 0, kbps = 0;
+        // Render Coral-Obsidian Movable/Collapsible HUD Pill or Floating Favicon Bubble
+        {
+            SDL_GetWindowSize(win, &win_w, &win_h);
+            float cw = static_cast<float>(std::max(1, win_w));
+            float ch = static_cast<float>(std::max(1, win_h));
+            float sx = static_cast<float>(out_w) / cw;
+            float sy = static_cast<float>(out_h) / ch;
+            SDL_SetRenderScale(ren, sx, sy);
+            compute_hud_layout(cw, ch);
+
+            uint32_t cfps = 0, rtt = 0;
             std::string st_txt;
+            std::chrono::steady_clock::time_point st_ts{};
             {
                 std::lock_guard<std::mutex> lk(state.stats_mu);
                 cfps = state.client_fps;
                 rtt = state.rtt_us;
-                henc = state.host_encode_us;
-                kbps = state.host_bitrate_kbps;
                 st_txt = state.last_status;
+                st_ts = state.last_status_ts;
             }
-            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
-            SDL_FRect pill{12.0f, 10.0f, 640.0f, st_txt.empty() ? 26.0f : 44.0f};
-            SDL_SetRenderDrawColor(ren, 15, 20, 30, 205);
-            SDL_RenderFillRect(ren, &pill);
-            SDL_SetRenderDrawColor(ren, 59, 130, 246, 220);
-            SDL_RenderRect(ren, &pill);
+            bool toast_active = !st_txt.empty() &&
+                (std::chrono::steady_clock::now() - st_ts < std::chrono::milliseconds(3500));
 
-            SDL_SetRenderDrawColor(ren, 235, 242, 255, 255);
-            SDL_RenderDebugTextFormat(
-                ren, 22.0f, 18.0f,
-                "RaguDesk | %u FPS | RTT %.1fms | Enc %.1fms | %.1f Mbps | %s | F11 Full | Ctrl+Alt+G Lock | Ctrl+Alt+H HUD",
-                cfps, rtt / 1000.0, henc / 1000.0, kbps / 1000.0,
-                audio_muted ? "Muted" : "Audio");
-            if (!st_txt.empty()) {
-                SDL_SetRenderDrawColor(ren, 52, 211, 153, 255);
-                SDL_RenderDebugText(ren, 22.0f, 34.0f, st_txt.c_str());
+            constexpr SDL_FColor kColBg         = rgba_f(17, 23, 34, 235);
+            constexpr SDL_FColor kColBgDark     = rgba_f(10, 12, 18, 255);
+            constexpr SDL_FColor kColBorder     = rgba_f(255, 255, 255, 36);
+            constexpr SDL_FColor kColCoral      = rgba_f(233, 83, 79, 255);
+            constexpr SDL_FColor kColCoralGlow  = rgba_f(244, 162, 132, 210);
+            constexpr SDL_FColor kColEmerald    = rgba_f(52, 211, 153, 255);
+            constexpr SDL_FColor kColBtn        = rgba_f(28, 36, 52, 230);
+            constexpr SDL_FColor kColBtnHover   = rgba_f(42, 54, 76, 245);
+            constexpr SDL_FColor kColDanger     = rgba_f(153, 27, 27, 230);
+            constexpr SDL_FColor kColText       = rgba_f(248, 250, 252, 255);
+            constexpr SDL_FColor kColMuted      = rgba_f(135, 149, 170, 255);
+
+            SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
+
+            if (hud_mode == HudMode::Bubble) {
+                bool hi = hovered_hud_area || hud_dragging;
+                draw_filled_rounded_rect(ren, hud_rect, 11.0f, kColBg);
+                draw_stroked_rounded_rect(ren, hud_rect, 11.0f, hi ? 1.75f : 1.1f,
+                                          hi ? kColCoralGlow : kColBorder);
+
+                SDL_FRect icon_dst{hud_rect.x + 3.0f, hud_rect.y + 3.0f,
+                                   hud_rect.w - 6.0f, hud_rect.h - 6.0f};
+                if (favicon_tex) {
+                    SDL_SetTextureAlphaMod(favicon_tex, hi ? 255 : 225);
+                    SDL_RenderTexture(ren, favicon_tex, nullptr, &icon_dst);
+                } else {
+                    draw_filled_rounded_rect(ren, icon_dst, 8.0f, kColCoral);
+                }
+
+                draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 5.2f, kColBgDark);
+                draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 3.6f,
+                                   relative_mouse ? kColCoral : kColEmerald);
+
+                if (hovered_hud_area && !hud_dragging && !toast_active && !relative_mouse) {
+                    char tip_buf[128];
+                    std::snprintf(tip_buf, sizeof(tip_buf),
+                                  "%u FPS | %.1fms | Click: Menu | Drag: Move",
+                                  cfps, static_cast<double>(rtt) / 1000.0);
+                    float tip_w = static_cast<float>(std::strlen(tip_buf)) * 8.0f + 24.0f;
+                    float tip_x = std::clamp(
+                        hud_rect.x + (hud_rect.w - tip_w) * 0.5f,
+                        kHudMargin, std::max(kHudMargin, cw - kHudMargin - tip_w));
+                    float tip_y = (hud_rect.y + hud_rect.h + 34.0f <= ch)
+                        ? (hud_rect.y + hud_rect.h + 6.0f)
+                        : std::max(kHudMargin, hud_rect.y - 28.0f);
+                    SDL_FRect tr{tip_x, tip_y, tip_w, 22.0f};
+                    draw_filled_rounded_rect(ren, tr, 11.0f, kColBg);
+                    draw_stroked_rounded_rect(ren, tr, 11.0f, 0.8f, kColBorder);
+                    SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
+                    SDL_RenderDebugText(ren, tr.x + 12.0f, tr.y + 7.0f, tip_buf);
+                }
+            } else {
+                draw_filled_rounded_rect(ren, hud_rect, kHudPillH * 0.5f, kColBg);
+                draw_stroked_rounded_rect(ren, hud_rect, kHudPillH * 0.5f,
+                                          hud_dragging ? 1.5f : 1.0f,
+                                          hud_dragging ? kColCoralGlow : kColBorder);
+
+                // 6-dot vertical drag grip
+                for (int row = 0; row < 3; ++row) {
+                    float gy = hud_rect.y + 13.0f + static_cast<float>(row) * 6.0f;
+                    for (int col = 0; col < 2; ++col) {
+                        float gx = hud_grip_x + static_cast<float>(col) * 4.5f;
+                        draw_filled_circle(ren, gx, gy, 1.2f, kColMuted);
+                    }
+                }
+
+                // Live status dot
+                draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 3.5f,
+                                   relative_mouse ? kColCoral : kColEmerald);
+
+                if (hud_telem_rect.w >= 40.0f) {
+                    uint32_t sw = tex_w;
+                    uint32_t sh = tex_h;
+                    char telem_buf[96];
+                    if (hud_telem_rect.w >= 210.0f && sw > 0 && sh > 0) {
+                        std::snprintf(telem_buf, sizeof(telem_buf),
+                                      "%u FPS | %.1fms | %ux%u",
+                                      cfps, static_cast<double>(rtt) / 1000.0, sw, sh);
+                    } else {
+                        std::snprintf(telem_buf, sizeof(telem_buf),
+                                      "%u FPS | %.1fms",
+                                      cfps, static_cast<double>(rtt) / 1000.0);
+                    }
+                    std::string tstr(telem_buf);
+                    size_t max_chars = static_cast<size_t>(std::max(0.0f, hud_telem_rect.w) / 8.0f);
+                    if (tstr.size() > max_chars && max_chars >= 4) {
+                        tstr = tstr.substr(0, max_chars - 3) + "...";
+                    } else if (tstr.size() > max_chars) {
+                        tstr.resize(max_chars);
+                    }
+                    if (!tstr.empty()) {
+                        SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
+                        SDL_RenderDebugText(ren, hud_telem_rect.x,
+                                            hud_rect.y + (kHudPillH - 8.0f) * 0.5f, tstr.c_str());
+                    }
+                }
+
+                for (const auto& b : hud_buttons) {
+                    if (b.id == kHudBtnFavicon) {
+                        SDL_FRect ir{b.rect.x + 1.0f, b.rect.y + 1.0f,
+                                     b.rect.w - 2.0f, b.rect.h - 2.0f};
+                        if (favicon_tex) {
+                            SDL_SetTextureAlphaMod(favicon_tex, 255);
+                            SDL_RenderTexture(ren, favicon_tex, nullptr, &ir);
+                        } else {
+                            draw_filled_rounded_rect(ren, ir, 7.0f, kColCoral);
+                        }
+                        if (hovered_hud_btn == kHudBtnFavicon) {
+                            draw_stroked_rounded_rect(ren, b.rect, 8.0f, 1.4f, kColCoralGlow);
+                        }
+                        continue;
+                    }
+
+                    SDL_FColor fill = kColBtn;
+                    if (b.active) fill = kColCoral;
+                    else if (b.danger) fill = (hovered_hud_btn == b.id) ? kColCoral : kColDanger;
+                    else if (hovered_hud_btn == b.id) fill = kColBtnHover;
+
+                    draw_filled_rounded_rect(ren, b.rect, 11.0f, fill);
+                    draw_stroked_rounded_rect(ren, b.rect, 11.0f, 0.75f, kColBorder);
+
+                    if (b.id == kHudBtnMinimize) {
+                        SDL_FRect dash{b.rect.x + (b.rect.w - 10.0f) * 0.5f,
+                                       b.rect.y + (b.rect.h - 2.0f) * 0.5f,
+                                       10.0f, 2.0f};
+                        SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
+                        SDL_RenderFillRect(ren, &dash);
+                    } else if (!b.label.empty()) {
+                        float lw = static_cast<float>(b.label.size()) * 8.0f;
+                        float lx = b.rect.x + (b.rect.w - lw) * 0.5f;
+                        float ly = b.rect.y + (b.rect.h - 8.0f) * 0.5f;
+                        SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
+                        SDL_RenderDebugText(ren, lx, ly, b.label.c_str());
+                    }
+                }
             }
+
+            if (toast_active) {
+                float tw = std::clamp(static_cast<float>(st_txt.size()) * 8.0f + 28.0f,
+                                      180.0f, std::max(180.0f, cw - 2.0f * kHudMargin));
+                float tx = std::clamp(
+                    hud_rect.x + (hud_rect.w - tw) * 0.5f,
+                    kHudMargin, std::max(kHudMargin, cw - kHudMargin - tw));
+                float ty = (hud_rect.y + hud_rect.h + 34.0f <= ch)
+                    ? (hud_rect.y + hud_rect.h + 6.0f)
+                    : std::max(kHudMargin, hud_rect.y - 28.0f);
+                SDL_FRect tr{tx, ty, tw, 22.0f};
+                draw_filled_rounded_rect(ren, tr, 11.0f, kColBg);
+                draw_stroked_rounded_rect(ren, tr, 11.0f, 0.8f, kColBorder);
+                size_t max_chars = static_cast<size_t>(std::max(0.0f, (tw - 20.0f) / 8.0f));
+                std::string shown = (st_txt.size() > max_chars && max_chars >= 4)
+                    ? (st_txt.substr(0, max_chars - 3) + "...")
+                    : st_txt.substr(0, std::min(st_txt.size(), max_chars));
+                SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, kColEmerald.a);
+                SDL_RenderDebugText(ren, tx + (tw - static_cast<float>(shown.size()) * 8.0f) * 0.5f,
+                                    ty + 7.0f, shown.c_str());
+            }
+
+            SDL_SetRenderScale(ren, 1.0f, 1.0f);
         }
 
         SDL_RenderPresent(ren);
@@ -917,7 +1645,11 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     tcp_thread.join();
     if (audio_ok) audio_out.close();
 
+    if (cur_pointer) SDL_DestroyCursor(cur_pointer);
+    if (cur_move) SDL_DestroyCursor(cur_move);
+    if (cur_default) SDL_DestroyCursor(cur_default);
     if (active_cursor) SDL_DestroyCursor(active_cursor);
+    if (favicon_tex) SDL_DestroyTexture(favicon_tex);
     if (tex) SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);

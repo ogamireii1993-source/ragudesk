@@ -45,6 +45,25 @@ NSColor* kTextSec()     { return ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.
 NSColor* kTextMuted()   { return ndColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255.0); }
 NSColor* kCoral()       { return ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0); }
 NSColor* kEmerald()     { return ndColor(0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0); }
+NSColor* kBtnChip()     { return ndColor(1.0, 1.0, 1.0, 0.08); }
+
+NSImage* loadRaguDeskFaviconImage() {
+    static NSImage* cached = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString* resPath = [[NSBundle mainBundle] pathForResource:@"ragudesk-icon" ofType:@"png"];
+        if (resPath.length > 0) {
+            cached = [[NSImage alloc] initWithContentsOfFile:resPath];
+        }
+        if (!cached) {
+            NSImage* appIcon = [NSApp applicationIconImage];
+            if (appIcon && appIcon.isValid && appIcon.size.width > 16) {
+                cached = appIcon;
+            }
+        }
+    });
+    return cached;
+}
 
 NSString* safeNSString(const std::string& s) {
     if (s.empty()) return @"";
@@ -60,16 +79,171 @@ NSString* safeNSString(const std::string& s) {
 }
 } // namespace
 
+@interface NDHudDragView : NSView
+@property(nonatomic, copy) void (^onDragStart)(void);
+@property(nonatomic, copy) void (^onDragDelta)(CGFloat dx, CGFloat dyDown);
+@property(nonatomic, copy) void (^onDragEnd)(BOOL didDrag);
+@property(nonatomic, copy) void (^onClick)(NSPoint localPoint);
+@property(nonatomic, copy) void (^onHoverChanged)(BOOL hovered);
+@end
+
+@implementation NDHudDragView {
+    BOOL _mouseDown;
+    BOOL _didDrag;
+    NSPoint _downWinPt;
+    NSTrackingArea* _trackArea;
+}
+
+- (NSView*)hitTest:(NSPoint)point {
+    if (self.hidden || self.alphaValue <= 0.01) return nil;
+    return NSPointInRect(point, self.frame) ? self : nil;
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+    (void)event;
+    return YES;
+}
+
+- (void)resetCursorRects {
+    [self addCursorRect:self.bounds cursor:[NSCursor arrowCursor]];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (_trackArea) {
+        [self removeTrackingArea:_trackArea];
+    }
+    NSTrackingAreaOptions opts = NSTrackingMouseEnteredAndExited | NSTrackingActiveInKeyWindow |
+                                 NSTrackingInVisibleRect;
+    _trackArea = [[NSTrackingArea alloc] initWithRect:self.bounds options:opts owner:self userInfo:nil];
+    [self addTrackingArea:_trackArea];
+}
+
+- (void)mouseEntered:(NSEvent*)event {
+    (void)event;
+    [[NSCursor arrowCursor] set];
+    if (_onHoverChanged) _onHoverChanged(YES);
+}
+
+- (void)mouseExited:(NSEvent*)event {
+    (void)event;
+    if (_onHoverChanged) _onHoverChanged(NO);
+}
+
+- (void)mouseDown:(NSEvent*)event {
+    _mouseDown = YES;
+    _didDrag = NO;
+    _downWinPt = event.locationInWindow;
+    if (_onDragStart) _onDragStart();
+}
+
+- (void)mouseDragged:(NSEvent*)event {
+    if (!_mouseDown) return;
+    CGFloat dx = event.locationInWindow.x - _downWinPt.x;
+    CGFloat dyDown = -(event.locationInWindow.y - _downWinPt.y);
+    if (!_didDrag && (dx * dx + dyDown * dyDown >= 25.0)) {
+        _didDrag = YES;
+    }
+    if (_didDrag) {
+        [[NSCursor closedHandCursor] set];
+        if (_onDragDelta) _onDragDelta(dx, dyDown);
+    }
+}
+
+- (void)mouseUp:(NSEvent*)event {
+    BOOL wasDown = _mouseDown;
+    BOOL wasDrag = _didDrag;
+    _mouseDown = NO;
+    _didDrag = NO;
+    if (!wasDown) return;
+    if (wasDrag) {
+        [[NSCursor arrowCursor] set];
+    }
+    if (_onDragEnd) _onDragEnd(wasDrag);
+    if (!wasDrag && _onClick) {
+        NSPoint lp = [self convertPoint:event.locationInWindow fromView:nil];
+        _onClick(lp);
+    }
+}
+
+- (void)rightMouseDown:(NSEvent*)event { (void)event; }
+- (void)rightMouseUp:(NSEvent*)event { (void)event; }
+- (void)rightMouseDragged:(NSEvent*)event { (void)event; }
+- (void)otherMouseDown:(NSEvent*)event { (void)event; }
+- (void)otherMouseUp:(NSEvent*)event { (void)event; }
+- (void)otherMouseDragged:(NSEvent*)event { (void)event; }
+- (void)scrollWheel:(NSEvent*)event { (void)event; }
+
+@end
+
+@interface NDHudIconView : NSView
+@end
+
+@implementation NDHudIconView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    NSImage* img = loadRaguDeskFaviconImage();
+    if (img) {
+        NSBezierPath* clip = [NSBezierPath bezierPathWithRoundedRect:b
+                                                             xRadius:std::max<CGFloat>(4.0, b.size.width * 0.22)
+                                                             yRadius:std::max<CGFloat>(4.0, b.size.height * 0.22)];
+        [clip addClip];
+        [img drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        return;
+    }
+    CGFloat rad = std::max<CGFloat>(5.0, b.size.width * 0.24);
+    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:rad yRadius:rad];
+    [kCoral() setFill];
+    [bg fill];
+
+    NSDictionary* attrs = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:std::max<CGFloat>(9.0, b.size.width * 0.42)
+                                                          weight:NSFontWeightHeavy],
+        NSForegroundColorAttributeName: [NSColor whiteColor]
+    };
+    NSString* txt = @"RD";
+    NSSize ts = [txt sizeWithAttributes:attrs];
+    [txt drawAtPoint:NSMakePoint((b.size.width - ts.width) * 0.5, (b.size.height - ts.height) * 0.5)
+      withAttributes:attrs];
+}
+@end
+
+@interface NDHudGripView : NSView
+@end
+
+@implementation NDHudGripView
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    NSRect b = self.bounds;
+    [kTextMuted() setFill];
+    CGFloat cx = b.size.width * 0.5;
+    CGFloat cy = b.size.height * 0.5;
+    for (int row = -1; row <= 1; ++row) {
+        CGFloat py = cy + row * 4.5 - 1.1;
+        for (int col = 0; col < 2; ++col) {
+            CGFloat px = cx + (col == 0 ? -2.8 : 0.8);
+            [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(px, py, 2.2, 2.2)] fill];
+        }
+    }
+}
+@end
+
 @implementation NDStreamWindowController {
     novadesk::MacConnectOptions _opts;
     void (^_onClosed)(NSString*);
 
     NDMetalView* _metalView;
 
-    // Obsidian Floating Pill + Expandable Control Center
-    NSView* _orbPill;
+    // Obsidian Floating Pill + Collapsible Favicon Bubble + Expandable Control Center
+    NDHudDragView* _orbPill;
+    NDHudIconView* _orbFaviconBox;
+    NDHudGripView* _orbGripView;
     NSView* _orbDot;
-    NSButton* _orbButton;
+    NSTextField* _orbLabel;
+    NSView* _orbMinChip;
+    NDHudDragView* _faviconBubble;
+    NSView* _bubbleDot;
     NSView* _controlPanel;
     NSTextField* _tileFpsVal;
     NSTextField* _tileRttVal;
@@ -87,7 +261,19 @@ NSString* safeNSString(const std::string& s) {
     NSButton* _btnCmdCtrl;
     NSButton* _btnLock;
     NSButton* _btnPrivacy;
-    BOOL _hudVisible;
+    BOOL _hudCollapsed;
+    BOOL _hudDragging;
+    BOOL _hudHovered;
+    CGFloat _hudAnchorNX;
+    CGFloat _hudAnchorNY;
+    CGFloat _dragOrigLeft;
+    CGFloat _dragOrigTop;
+    NSLayoutConstraint* _pillLeadingC;
+    NSLayoutConstraint* _pillTopC;
+    NSLayoutConstraint* _bubbleLeadingC;
+    NSLayoutConstraint* _bubbleTopC;
+    NSLayoutConstraint* _panelLeadingC;
+    NSLayoutConstraint* _panelTopC;
     BOOL _panelExpanded;
     BOOL _audioMuted;
     BOOL _privacyOn;
@@ -173,7 +359,13 @@ NSString* safeNSString(const std::string& s) {
     if (self) {
         _opts = opts;
         _onClosed = [onClosed copy];
-        _hudVisible = YES;
+        _hudCollapsed = NO;
+        _hudDragging = NO;
+        _hudHovered = NO;
+        _hudAnchorNX = 0.5;
+        _hudAnchorNY = 0.0;
+        _dragOrigLeft = 10.0;
+        _dragOrigTop = 10.0;
         _panelExpanded = NO;
         _audioMuted = (opts.stream.audio_enabled == 0);
         _privacyOn = NO;
@@ -236,15 +428,25 @@ NSString* safeNSString(const std::string& s) {
     _metalView.mapCmdToCtrl = _opts.map_cmd_to_ctrl ? YES : NO;
     [content addSubview:_metalView];
 
-    // 1. Ultra-Slim Coral-Obsidian HUD Pill
-    _orbPill = [[NSView alloc] init];
+    // 1. Movable Coral-Obsidian HUD Pill + Collapsible Floating Favicon Bubble
+    _orbPill = [[NDHudDragView alloc] init];
     _orbPill.wantsLayer = YES;
     _orbPill.layer.backgroundColor = [kBgSidebar() colorWithAlphaComponent:0.92].CGColor;
-    _orbPill.layer.cornerRadius = 15.0;
+    _orbPill.layer.cornerRadius = 17.0;
     _orbPill.layer.borderWidth = 1.0;
-    _orbPill.layer.borderColor = kBorderHair(0.12).CGColor;
+    _orbPill.layer.borderColor = kBorderHair(0.14).CGColor;
+    _orbPill.toolTip = @"Drag to move · Click telemetry for Controls · Click icon or — to minimize (Ctrl+Opt+H)";
     _orbPill.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbPill setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     [content addSubview:_orbPill];
+
+    _orbFaviconBox = [[NDHudIconView alloc] init];
+    _orbFaviconBox.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbPill addSubview:_orbFaviconBox];
+
+    _orbGripView = [[NDHudGripView alloc] init];
+    _orbGripView.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbPill addSubview:_orbGripView];
 
     _orbDot = [[NSView alloc] init];
     _orbDot.wantsLayer = YES;
@@ -253,28 +455,115 @@ NSString* safeNSString(const std::string& s) {
     _orbDot.translatesAutoresizingMaskIntoConstraints = NO;
     [_orbPill addSubview:_orbDot];
 
-    _orbButton = [NSButton buttonWithTitle:@"Connecting...  ▾" target:self action:@selector(toggleControlPanel:)];
-    _orbButton.bezelStyle = NSBezelStyleInline;
-    _orbButton.bordered = NO;
-    _orbButton.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold];
-    _orbButton.contentTintColor = kTextPrimary();
-    _orbButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [_orbPill addSubview:_orbButton];
+    _orbLabel = [NSTextField labelWithString:@"Connecting...  ▾"];
+    _orbLabel.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightSemibold];
+    _orbLabel.textColor = kTextPrimary();
+    _orbLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbLabel setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_orbPill addSubview:_orbLabel];
 
+    _orbMinChip = [[NSView alloc] init];
+    _orbMinChip.wantsLayer = YES;
+    _orbMinChip.layer.backgroundColor = kBtnChip().CGColor;
+    _orbMinChip.layer.cornerRadius = 10.0;
+    _orbMinChip.layer.borderWidth = 0.75;
+    _orbMinChip.layer.borderColor = kBorderHair(0.12).CGColor;
+    _orbMinChip.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbPill addSubview:_orbMinChip];
+
+    NSTextField* minTxt = [NSTextField labelWithString:@"—"];
+    minTxt.font = [NSFont systemFontOfSize:11 weight:NSFontWeightBold];
+    minTxt.textColor = kTextSec();
+    minTxt.alignment = NSTextAlignmentCenter;
+    minTxt.translatesAutoresizingMaskIntoConstraints = NO;
+    [_orbMinChip addSubview:minTxt];
+
+    _pillLeadingC = [_orbPill.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10];
+    _pillTopC = [_orbPill.topAnchor constraintEqualToAnchor:content.topAnchor constant:10];
     [NSLayoutConstraint activateConstraints:@[
-        [_orbPill.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
-        [_orbPill.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
-        [_orbPill.heightAnchor constraintEqualToConstant:30],
+        _pillLeadingC,
+        _pillTopC,
+        [_orbPill.heightAnchor constraintEqualToConstant:34],
 
-        [_orbDot.leadingAnchor constraintEqualToAnchor:_orbPill.leadingAnchor constant:12],
+        [_orbFaviconBox.leadingAnchor constraintEqualToAnchor:_orbPill.leadingAnchor constant:5],
+        [_orbFaviconBox.centerYAnchor constraintEqualToAnchor:_orbPill.centerYAnchor],
+        [_orbFaviconBox.widthAnchor constraintEqualToConstant:24],
+        [_orbFaviconBox.heightAnchor constraintEqualToConstant:24],
+
+        [_orbGripView.leadingAnchor constraintEqualToAnchor:_orbFaviconBox.trailingAnchor constant:6],
+        [_orbGripView.centerYAnchor constraintEqualToAnchor:_orbPill.centerYAnchor],
+        [_orbGripView.widthAnchor constraintEqualToConstant:8],
+        [_orbGripView.heightAnchor constraintEqualToConstant:16],
+
+        [_orbDot.leadingAnchor constraintEqualToAnchor:_orbGripView.trailingAnchor constant:6],
         [_orbDot.centerYAnchor constraintEqualToAnchor:_orbPill.centerYAnchor],
         [_orbDot.widthAnchor constraintEqualToConstant:6],
         [_orbDot.heightAnchor constraintEqualToConstant:6],
 
-        [_orbButton.leadingAnchor constraintEqualToAnchor:_orbDot.trailingAnchor constant:8],
-        [_orbButton.trailingAnchor constraintEqualToAnchor:_orbPill.trailingAnchor constant:-12],
-        [_orbButton.topAnchor constraintEqualToAnchor:_orbPill.topAnchor],
-        [_orbButton.bottomAnchor constraintEqualToAnchor:_orbPill.bottomAnchor]
+        [_orbLabel.leadingAnchor constraintEqualToAnchor:_orbDot.trailingAnchor constant:7],
+        [_orbLabel.centerYAnchor constraintEqualToAnchor:_orbPill.centerYAnchor],
+
+        [_orbMinChip.leadingAnchor constraintEqualToAnchor:_orbLabel.trailingAnchor constant:8],
+        [_orbMinChip.trailingAnchor constraintEqualToAnchor:_orbPill.trailingAnchor constant:-6],
+        [_orbMinChip.centerYAnchor constraintEqualToAnchor:_orbPill.centerYAnchor],
+        [_orbMinChip.widthAnchor constraintEqualToConstant:22],
+        [_orbMinChip.heightAnchor constraintEqualToConstant:22],
+
+        [minTxt.centerXAnchor constraintEqualToAnchor:_orbMinChip.centerXAnchor],
+        [minTxt.centerYAnchor constraintEqualToAnchor:_orbMinChip.centerYAnchor]
+    ]];
+
+    _faviconBubble = [[NDHudDragView alloc] init];
+    _faviconBubble.wantsLayer = YES;
+    _faviconBubble.layer.backgroundColor = [kBgSidebar() colorWithAlphaComponent:0.92].CGColor;
+    _faviconBubble.layer.cornerRadius = 11.0;
+    _faviconBubble.layer.borderWidth = 1.1;
+    _faviconBubble.layer.borderColor = kBorderHair(0.16).CGColor;
+    _faviconBubble.toolTip = @"RaguDesk · Click: Expand HUD · Drag: Move (Ctrl+Opt+H)";
+    _faviconBubble.hidden = YES;
+    _faviconBubble.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:_faviconBubble];
+
+    NDHudIconView* bubbleIcon = [[NDHudIconView alloc] init];
+    bubbleIcon.translatesAutoresizingMaskIntoConstraints = NO;
+    [_faviconBubble addSubview:bubbleIcon];
+
+    NSView* bubbleHalo = [[NSView alloc] init];
+    bubbleHalo.wantsLayer = YES;
+    bubbleHalo.layer.backgroundColor = ndColor(10 / 255.0, 12 / 255.0, 18 / 255.0, 1.0).CGColor;
+    bubbleHalo.layer.cornerRadius = 5.0;
+    bubbleHalo.translatesAutoresizingMaskIntoConstraints = NO;
+    [_faviconBubble addSubview:bubbleHalo];
+
+    _bubbleDot = [[NSView alloc] init];
+    _bubbleDot.wantsLayer = YES;
+    _bubbleDot.layer.backgroundColor = kEmerald().CGColor;
+    _bubbleDot.layer.cornerRadius = 3.5;
+    _bubbleDot.translatesAutoresizingMaskIntoConstraints = NO;
+    [bubbleHalo addSubview:_bubbleDot];
+
+    _bubbleLeadingC = [_faviconBubble.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10];
+    _bubbleTopC = [_faviconBubble.topAnchor constraintEqualToAnchor:content.topAnchor constant:10];
+    [NSLayoutConstraint activateConstraints:@[
+        _bubbleLeadingC,
+        _bubbleTopC,
+        [_faviconBubble.widthAnchor constraintEqualToConstant:42],
+        [_faviconBubble.heightAnchor constraintEqualToConstant:42],
+
+        [bubbleIcon.centerXAnchor constraintEqualToAnchor:_faviconBubble.centerXAnchor],
+        [bubbleIcon.centerYAnchor constraintEqualToAnchor:_faviconBubble.centerYAnchor],
+        [bubbleIcon.widthAnchor constraintEqualToConstant:34],
+        [bubbleIcon.heightAnchor constraintEqualToConstant:34],
+
+        [bubbleHalo.trailingAnchor constraintEqualToAnchor:_faviconBubble.trailingAnchor constant:-2],
+        [bubbleHalo.bottomAnchor constraintEqualToAnchor:_faviconBubble.bottomAnchor constant:-2],
+        [bubbleHalo.widthAnchor constraintEqualToConstant:10],
+        [bubbleHalo.heightAnchor constraintEqualToConstant:10],
+
+        [_bubbleDot.centerXAnchor constraintEqualToAnchor:bubbleHalo.centerXAnchor],
+        [_bubbleDot.centerYAnchor constraintEqualToAnchor:bubbleHalo.centerYAnchor],
+        [_bubbleDot.widthAnchor constraintEqualToConstant:7],
+        [_bubbleDot.heightAnchor constraintEqualToConstant:7]
     ]];
 
     // 2. Coral-Obsidian Control Center Panel
@@ -288,9 +577,11 @@ NSString* safeNSString(const std::string& s) {
     _controlPanel.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_controlPanel];
 
+    _panelLeadingC = [_controlPanel.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:10];
+    _panelTopC = [_controlPanel.topAnchor constraintEqualToAnchor:content.topAnchor constant:52];
     [NSLayoutConstraint activateConstraints:@[
-        [_controlPanel.topAnchor constraintEqualToAnchor:_orbPill.bottomAnchor constant:8],
-        [_controlPanel.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        _panelLeadingC,
+        _panelTopC,
         [_controlPanel.widthAnchor constraintEqualToConstant:408]
     ]];
 
@@ -551,8 +842,71 @@ NSString* safeNSString(const std::string& s) {
     [btnDisc.widthAnchor constraintEqualToConstant:376].active = YES;
     [pStack addArrangedSubview:btnDisc];
 
-    // Bind MetalView callbacks (all non-blocking!)
+    // Bind HUD drag/collapse handlers + MetalView callbacks (all non-blocking!)
     __weak NDStreamWindowController* weakSelf = self;
+    auto bindHudView = ^(NDHudDragView* hudView, BOOL isBubble) {
+        hudView.onHoverChanged = ^(BOOL hovered) {
+            __strong NDStreamWindowController* s = weakSelf;
+            if (!s) return;
+            s->_hudHovered = hovered;
+            [s refreshHudBorder];
+        };
+        hudView.onDragStart = ^{
+            __strong NDStreamWindowController* s = weakSelf;
+            if (!s) return;
+            s->_dragOrigLeft = isBubble ? s->_bubbleLeadingC.constant : s->_pillLeadingC.constant;
+            s->_dragOrigTop = isBubble ? s->_bubbleTopC.constant : s->_pillTopC.constant;
+        };
+        hudView.onDragDelta = ^(CGFloat dx, CGFloat dyDown) {
+            __strong NDStreamWindowController* s = weakSelf;
+            if (!s) return;
+            s->_hudDragging = YES;
+            [s refreshHudBorder];
+            NSSize cs = s.window.contentView.bounds.size;
+            CGFloat cw = std::max<CGFloat>(1.0, cs.width);
+            CGFloat ch = std::max<CGFloat>(1.0, cs.height);
+            CGFloat rw = isBubble ? 42.0 : std::max<CGFloat>(160.0, s->_orbPill.fittingSize.width);
+            CGFloat rh = isBubble ? 42.0 : 34.0;
+            CGFloat availX = std::max<CGFloat>(0.0, cw - 20.0 - rw);
+            CGFloat availY = std::max<CGFloat>(0.0, ch - 20.0 - rh);
+            CGFloat nl = std::clamp<CGFloat>(s->_dragOrigLeft + dx, 10.0, 10.0 + availX);
+            CGFloat nt = std::clamp<CGFloat>(s->_dragOrigTop + dyDown, 10.0, 10.0 + availY);
+            s->_hudAnchorNX = (availX > 1.0) ? std::clamp<CGFloat>((nl - 10.0) / availX, 0.0, 1.0) : 0.5;
+            s->_hudAnchorNY = (availY > 1.0) ? std::clamp<CGFloat>((nt - 10.0) / availY, 0.0, 1.0) : 0.0;
+            [s layoutHudOverlay];
+        };
+        hudView.onDragEnd = ^(BOOL didDrag) {
+            __strong NDStreamWindowController* s = weakSelf;
+            if (!s) return;
+            (void)didDrag;
+            s->_hudDragging = NO;
+            [s refreshHudBorder];
+            if (!s->_panelExpanded && (!s->_customResRow || s->_customResRow.hidden)) {
+                [s.window makeFirstResponder:s->_metalView];
+            }
+        };
+    };
+    bindHudView(_orbPill, NO);
+    bindHudView(_faviconBubble, YES);
+    _orbPill.onClick = ^(NSPoint localPt) {
+        __strong NDStreamWindowController* s = weakSelf;
+        if (!s) return;
+        NSRect favHit = NSInsetRect(s->_orbFaviconBox.frame, -3.0, -3.0);
+        NSRect minHit = NSInsetRect(s->_orbMinChip.frame, -4.0, -4.0);
+        if (NSPointInRect(localPt, favHit) || NSPointInRect(localPt, minHit)) {
+            [s setHudCollapsed:YES];
+        } else {
+            [s toggleControlPanel:nil];
+        }
+    };
+    _faviconBubble.onClick = ^(NSPoint localPt) {
+        __strong NDStreamWindowController* s = weakSelf;
+        (void)localPt;
+        if (!s) return;
+        [s setHudCollapsed:NO];
+    };
+    [self layoutHudOverlay];
+
     _metalView.onMouseMove = ^(float x, float y, BOOL relative) {
         __strong NDStreamWindowController* s = weakSelf;
         if (!s || !s->_running) return;
@@ -711,6 +1065,7 @@ NSString* safeNSString(const std::string& s) {
                 [self showWindow:nil];
                 [self.window makeKeyAndOrderFront:nil];
                 [self.window makeFirstResponder:self->_metalView];
+                [self layoutHudOverlay];
 
                 self->_running = true;
                 self->_txThread = std::thread([self]() { [self txLoop]; });
@@ -1365,22 +1720,90 @@ NSString* safeNSString(const std::string& s) {
     }
 }
 
+- (void)refreshHudBorder {
+    BOOL hi = (_hudDragging || _hudHovered);
+    if (_orbPill) {
+        _orbPill.layer.borderColor = hi ? kCoralBorder(0.75).CGColor : kBorderHair(0.14).CGColor;
+        _orbPill.layer.borderWidth = hi ? 1.5 : 1.0;
+    }
+    if (_faviconBubble) {
+        _faviconBubble.layer.borderColor = hi ? kCoralBorder(0.85).CGColor : kBorderHair(0.16).CGColor;
+        _faviconBubble.layer.borderWidth = hi ? 1.6 : 1.1;
+    }
+}
+
+- (void)layoutHudOverlay {
+    NSView* content = self.window.contentView;
+    if (!content) return;
+    NSSize cs = content.bounds.size;
+    if (cs.width < 40 || cs.height < 40) return;
+
+    CGFloat cw = cs.width;
+    CGFloat ch = cs.height;
+    CGFloat nx = std::clamp<CGFloat>(_hudAnchorNX, 0.0, 1.0);
+    CGFloat ny = std::clamp<CGFloat>(_hudAnchorNY, 0.0, 1.0);
+
+    CGFloat pillW = std::max<CGFloat>(160.0, _orbPill ? _orbPill.fittingSize.width : 240.0);
+    CGFloat pillH = 34.0;
+    CGFloat pAvailX = std::max<CGFloat>(0.0, cw - 20.0 - pillW);
+    CGFloat pAvailY = std::max<CGFloat>(0.0, ch - 20.0 - pillH);
+    CGFloat pLeft = 10.0 + nx * pAvailX;
+    CGFloat pTop = 10.0 + ny * pAvailY;
+    _pillLeadingC.constant = pLeft;
+    _pillTopC.constant = pTop;
+
+    CGFloat bAvailX = std::max<CGFloat>(0.0, cw - 20.0 - 42.0);
+    CGFloat bAvailY = std::max<CGFloat>(0.0, ch - 20.0 - 42.0);
+    _bubbleLeadingC.constant = 10.0 + nx * bAvailX;
+    _bubbleTopC.constant = 10.0 + ny * bAvailY;
+
+    CGFloat panelW = 408.0;
+    CGFloat panelH = std::max<CGFloat>(240.0, _controlPanel ? _controlPanel.fittingSize.height : 360.0);
+    CGFloat panelLeft = std::clamp<CGFloat>(pLeft + (pillW - panelW) * 0.5, 10.0,
+                                          std::max<CGFloat>(10.0, cw - 10.0 - panelW));
+    CGFloat panelTop = (pTop + pillH + 8.0 + panelH + 10.0 <= ch)
+        ? (pTop + pillH + 8.0)
+        : std::max<CGFloat>(10.0, pTop - 8.0 - panelH);
+    _panelLeadingC.constant = panelLeft;
+    _panelTopC.constant = panelTop;
+}
+
+- (void)setHudCollapsed:(BOOL)collapsed {
+    _hudCollapsed = collapsed;
+    _orbPill.hidden = collapsed;
+    _faviconBubble.hidden = !collapsed;
+    if (collapsed) {
+        _panelExpanded = NO;
+        _controlPanel.hidden = YES;
+        [self.window makeFirstResponder:_metalView];
+    }
+    [self refreshHudBorder];
+    [self layoutHudOverlay];
+    [self updateHudTimer];
+}
+
 - (void)updateHudTimer {
     BOOL locked = _metalView ? _metalView.relativeMouseMode : NO;
-    std::lock_guard<std::mutex> lk(_statsMu);
-    NSString* resTag = (_streamWidth > 0 && _streamHeight > 0)
-        ? [NSString stringWithFormat:@"  ·  %u×%u", _streamWidth, _streamHeight]
-        : @"";
-    NSString* lockTag = locked ? @"  ·  GAME MODE (Ctrl+Opt+G)" : @"";
-    if (_orbDot) {
-        _orbDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+    {
+        std::lock_guard<std::mutex> lk(_statsMu);
+        NSString* resTag = (_streamWidth > 0 && _streamHeight > 0)
+            ? [NSString stringWithFormat:@"  ·  %u×%u", _streamWidth, _streamHeight]
+            : @"";
+        NSString* lockTag = locked ? @"  ·  GAME MODE (Ctrl+Opt+G)" : @"";
+        if (_orbDot) {
+            _orbDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+        }
+        if (_bubbleDot) {
+            _bubbleDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+        }
+        _orbLabel.stringValue = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@%@  %@",
+                                 _clientFps, _rttUs / 1000.0, resTag, lockTag, _panelExpanded ? @"▴" : @"▾"];
+        _tileFpsVal.stringValue = [NSString stringWithFormat:@"%u", _clientFps];
+        _tileRttVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _rttUs / 1000.0];
+        _tileEncVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _hostEncUs / 1000.0];
+        _tileBwVal.stringValue = [NSString stringWithFormat:@"%.1f M", _hostBitrateKbps / 1000.0];
     }
-    _orbButton.title = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@%@  %@",
-                        _clientFps, _rttUs / 1000.0, resTag, lockTag, _panelExpanded ? @"▴" : @"▾"];
-    _tileFpsVal.stringValue = [NSString stringWithFormat:@"%u", _clientFps];
-    _tileRttVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _rttUs / 1000.0];
-    _tileEncVal.stringValue = [NSString stringWithFormat:@"%.1f ms", _hostEncUs / 1000.0];
-    _tileBwVal.stringValue = [NSString stringWithFormat:@"%.1f M", _hostBitrateKbps / 1000.0];
+    [self layoutHudOverlay];
 }
 
 - (void)pollClipboardTimer {
@@ -1444,10 +1867,12 @@ NSString* safeNSString(const std::string& s) {
             }
         }
         _customResRow.hidden = NO;
+        [self layoutHudOverlay];
         [self.window makeFirstResponder:_customWField];
         return;
     }
     _customResRow.hidden = YES;
+    [self layoutHudOverlay];
     [self streamSettingsChanged:sender];
     [self.window makeFirstResponder:_metalView];
 }
@@ -1671,8 +2096,13 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)toggleControlPanel:(id)sender {
     (void)sender;
+    if (_hudCollapsed) {
+        [self setHudCollapsed:NO];
+        return;
+    }
     _panelExpanded = !_panelExpanded;
     _controlPanel.hidden = !_panelExpanded;
+    [self layoutHudOverlay];
     if (!_panelExpanded) {
         [self.window makeFirstResponder:_metalView];
     }
@@ -1723,13 +2153,7 @@ NSString* safeNSString(const std::string& s) {
 }
 
 - (void)toggleHud {
-    _hudVisible = !_hudVisible;
-    _orbPill.hidden = !_hudVisible;
-    if (!_hudVisible) {
-        _panelExpanded = NO;
-        _controlPanel.hidden = YES;
-        [self.window makeFirstResponder:_metalView];
-    }
+    [self setHudCollapsed:!_hudCollapsed];
 }
 
 - (void)toggleFull:(id)sender {
@@ -1750,8 +2174,14 @@ NSString* safeNSString(const std::string& s) {
     }
 }
 
+- (void)windowDidResize:(NSNotification*)notification {
+    (void)notification;
+    [self layoutHudOverlay];
+}
+
 - (void)windowDidEnterFullScreen:(NSNotification*)notification {
     (void)notification;
+    [self layoutHudOverlay];
     if (_metalView && (!_customResRow || _customResRow.hidden)) {
         [self.window makeFirstResponder:_metalView];
     }
@@ -1759,6 +2189,7 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)windowDidExitFullScreen:(NSNotification*)notification {
     (void)notification;
+    [self layoutHudOverlay];
     if (_metalView && (!_customResRow || _customResRow.hidden)) {
         [self.window makeFirstResponder:_metalView];
     }
@@ -1766,6 +2197,9 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
+    _hudDragging = NO;
+    _hudHovered = NO;
+    [self refreshHudBorder];
     _manualMouseLock = NO;
     _autoLockedByHost = NO;
     if (_metalView.relativeMouseMode) {

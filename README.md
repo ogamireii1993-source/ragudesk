@@ -230,8 +230,8 @@ pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
 |---|---|---|---|
 | Toggle Fullscreen | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` | `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter` |
 | Immersive Mode (`Alt+Tab` & `Win` → Remote) | — | — | `Ctrl+Alt+I` or HUD **Immersive** button |
-| Collapse / Expand HUD Pill (Favicon Bubble) | `Ctrl+Alt+H` | `Ctrl+Opt+H` | `Ctrl+Alt+H` or click favicon / `—` |
-| Move HUD Overlay | — | Drag HUD pill | Drag HUD pill or favicon bubble |
+| Collapse / Expand HUD Pill (Favicon Bubble) | `Ctrl+Alt+H` or click favicon / `—` | `Ctrl+Opt+H` or click favicon / `—` | `Ctrl+Alt+H` or click favicon / `—` |
+| Move HUD Overlay | Drag HUD pill or favicon bubble | Drag HUD pill or favicon bubble | Drag HUD pill or favicon bubble |
 | Game Mode (Raw Relative Mouse) | `Ctrl+Alt+G` | `Ctrl+Opt+G` (`Ctrl+Opt+Esc` to unlock) | `Ctrl+Alt+G` |
 | Mute / Unmute Audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` | `Ctrl+Alt+M` |
 | Switch Remote Monitor | `Ctrl+Alt+D` | HUD Display picker | `Ctrl+Alt+D` |
@@ -248,7 +248,7 @@ pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
 
 ### What's New in v1.3.0
 - **Native Windows x64 Port (Beta)**: Pure Win32 + Direct2D Coral-Obsidian launcher, DXGI Desktop Duplication capture, D3D11 NV12 viewer shader, Media Foundation hardware encoding/decoding (`NVENC`/`AMF`/`QSV`), WASAPI audio, native Direct2D PIN/text fields (fixing unusable GDI edit inputs), high-FPS `timeBeginPeriod(1)` pacing, non-blocking input-first event loop, and standalone Inno Setup x64 installer with bundled **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`), and static-CRT `ViGEmClient.dll`.
-- **Parsec-Style Immersive Mode (`Ctrl+Alt+I`) & Movable/Collapsible Favicon HUD (`Ctrl+Alt+H`)** on Windows.
+- **Movable & Collapsible Favicon HUD (`Ctrl+Alt+H` / `Ctrl+Opt+H`) + Windows Immersive Mode (`Ctrl+Alt+I`)**: Drag the floating HUD pill anywhere across **Linux (SDL3)**, **macOS (Metal)**, and **Windows (D3D11)**, and collapse/expand it into a floating RaguDesk favicon bubble.
 - **Full DualSense, DualShock 4 & Xbox Gamepad Passthrough**:
   - Complete USB/BT HID descriptor replication (`RGF1` Feature Reports `0x05`/`0x09`/`0x20`), 4-channel 48 kHz IMA-ADPCM voice-coil haptics, Adaptive Triggers, gyro/accel IMU, touchpad, lightbar/LEDs across macOS, Linux, and Windows.
   - Linux `/dev/uhid` virtual DualSense + PulseAudio/PipeWire 4ch haptic sink, plus XWayland Steam Proton focus fixes (`WM_TAKE_FOCUS` + `WM_HINTS.input=True`).

@@ -224,8 +224,8 @@ pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
 |---|---|---|---|
 | Pantalla completa | `F11` / `Ctrl+Alt+F` | `Ctrl+Opt+F` | `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter` |
 | Modo Inmersivo (`Alt+Tab` y `Win` → Remoto) | — | — | `Ctrl+Alt+I` o botón **Immersive** en HUD |
-| Comprimir / expandir píldora HUD (Favicon) | `Ctrl+Alt+H` | `Ctrl+Opt+H` | `Ctrl+Alt+H` o clic en favicon / `—` |
-| Mover HUD flotante | — | Arrastrar barra HUD | Arrastrar píldora HUD o burbuja favicon |
+| Comprimir / expandir píldora HUD (Favicon) | `Ctrl+Alt+H` o clic en favicon / `—` | `Ctrl+Opt+H` o clic en favicon / `—` | `Ctrl+Alt+H` o clic en favicon / `—` |
+| Mover HUD flotante | Arrastrar píldora HUD o burbuja favicon | Arrastrar píldora HUD o burbuja favicon | Arrastrar píldora HUD o burbuja favicon |
 | Modo Juego (Ratón relativo) | `Ctrl+Alt+G` | `Ctrl+Opt+G` (`Ctrl+Opt+Esc` salir) | `Ctrl+Alt+G` |
 | Silenciar / activar audio | `Ctrl+Alt+M` | `Ctrl+Opt+M` | `Ctrl+Alt+M` |
 | Cambiar monitor remoto | `Ctrl+Alt+D` | Selector en barra HUD | `Ctrl+Alt+D` |
@@ -242,7 +242,7 @@ pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
 
 ### Novedades en v1.3.0
 - **Versión nativa para Windows x64 (Beta)**: UI Coral-Obsidian en Win32 + Direct2D sin WebView, captura DXGI, render D3D11 NV12, códecs hardware Media Foundation (`NVENC`/`AMF`/`QSV`), audio WASAPI, cuadros de texto Direct2D nativos (corrigiendo escritura en PIN), pacing con `timeBeginPeriod(1)`, loop GUI priorizando input e instalador Inno Setup con **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`) y `ViGEmClient.dll` incluidos.
-- **Modo Inmersivo estilo Parsec (`Ctrl+Alt+I`) y HUD colapsable a favicon movible (`Ctrl+Alt+H`)** en Windows.
+- **HUD movible y colapsable a burbuja favicon (`Ctrl+Alt+H` / `Ctrl+Opt+H`) + Modo Inmersivo (`Ctrl+Alt+I`)**: Arrastra la barra HUD flotante a cualquier borde/esquina y comprímela en un favicon flotante en **Linux (SDL3)**, **macOS (Metal)** y **Windows (D3D11)** (con Modo Inmersivo en Windows).
 - **Passthrough completo de DualSense, DualShock 4 y Xbox 360**: Descriptores reales `RGF1` (`0x05`/`0x09`/`0x20`), háptica 4ch IMA-ADPCM a 48 kHz, gatillos adaptativos, IMU y touchpad en macOS, Linux (`/dev/uhid` + sink 4ch) y Windows.
 - **Interfaz v1.3 unificada**: Remote ID (`RD-XXXX-XXXX`), miniaturas de pantalla por equipo, Wake-on-LAN (`Wake PC`) y pestaña **Remote Relay / USB-IP**.
 
