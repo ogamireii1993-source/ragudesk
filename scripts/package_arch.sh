@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT_DIR/dist"
 ARCH_STAGE="$DIST_DIR/_archpkg"
@@ -77,7 +77,7 @@ package() {
                "\$pkgdir/usr/lib/udev/rules.d" \
                "\$pkgdir/usr/lib/modules-load.d"
 
-    for b in ragudesk ragudesk-host ragudesk-client; do
+    for b in ragudesk ragudesk-host ragudesk-client ragudesk-relay; do
         if [[ -f "\$src/build/\$b" ]]; then
             install -m 0755 "\$src/build/\$b" "\$pkgdir/usr/bin/\$b"
         fi

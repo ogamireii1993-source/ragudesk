@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "1.3.0",
+    [string]$Version = "2.0.0",
     [string]$Configuration = "Release",
     [string]$BuildDir = "build-win",
     [switch]$SkipTests,
@@ -205,6 +205,10 @@ try {
             throw "Missing built executable: $src"
         }
         Copy-Item -Force $src (Join-Path $StageDir $exe)
+    }
+    $relaySrc = Join-Path $binDir "ragudesk-relay.exe"
+    if (Test-Path $relaySrc) {
+        Copy-Item -Force $relaySrc (Join-Path $StageDir "ragudesk-relay.exe")
     }
 
     $assetsSrc = Join-Path $RootDir "assets"

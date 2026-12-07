@@ -1,4 +1,5 @@
 #include "../platform/linux/linux_backend.hpp"
+#include "../platform/linux/vulkan_dmabuf.hpp"
 #include "../platform/linux/wayland_capture.hpp"
 #include "../platform/linux/wayland_input.hpp"
 #include "../platform/linux/wayland_portal.hpp"
@@ -161,6 +162,14 @@ int main() {
         inp.release_all();
         WaylandClipboard clip;
         clip.stop();
+    }
+    // 7. Verify Vulkan single-plane DRM format modifier query prioritizes LINEAR (0)
+    {
+        auto mods = query_vulkan_drm_modifiers(0);
+        assert(!mods.empty());
+        assert(mods.front() == 0ULL);
+        std::cout << "[PASS] Vulkan DRM format modifier query returned " << mods.size()
+                  << " single-plane candidate(s) (linear first)\n";
     }
     std::cout << "[PASS] Lazy Wayland backend lifecycle (zero popup on construction/destruction)\n";
     return 0;

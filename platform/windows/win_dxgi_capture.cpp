@@ -13,6 +13,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -475,6 +476,55 @@ std::vector<RemoteDisplayInfo> WinDxgiCapture::list_displays() {
     return impl_->refresh_displays_locked();
 }
 
+WinVddStatus WinDxgiCapture::query_vdd_status() {
+    WinVddStatus st{};
+    auto contains_ci = [](const std::string& hay, const char* needle) -> bool {
+        std::string lo = hay;
+        for (char& ch : lo) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return lo.find(needle) != std::string::npos;
+    };
+
+    std::vector<std::pair<std::string, std::string>> vdds; // {DeviceName, DeviceString}
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); ++i) {
+        if ((dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0) continue;
+        std::string dname = wide_to_utf8(dd.DeviceName);
+        std::string dstr = wide_to_utf8(dd.DeviceString);
+        if (contains_ci(dstr, "virtual display") ||
+            contains_ci(dstr, "iddsampledriver") ||
+            contains_ci(dstr, "mttvdd") ||
+            contains_ci(dstr, "sudomaker") ||
+            contains_ci(dstr, "parsec virtual") ||
+            contains_ci(dstr, "mikethetech")) {
+            vdds.emplace_back(dname, dstr);
+        }
+        dd.cb = sizeof(dd);
+    }
+    if (vdds.empty()) return st;
+
+    st.detected = true;
+    st.driver_name = vdds[0].second;
+    WinDxgiCapture probe;
+    auto disps = probe.list_displays();
+    for (size_t i = 0; i < disps.size(); ++i) {
+        if (disps[i].name == vdds[0].first) {
+            st.display_index = static_cast<int>(i);
+            break;
+        }
+    }
+    return st;
+}
+
+bool WinDxgiCapture::select_virtual_display(bool prefer_virtual) {
+    if (!prefer_virtual) return select_display(0);
+    WinVddStatus vdd = query_vdd_status();
+    if (vdd.detected && vdd.display_index >= 0) {
+        return select_display(static_cast<uint16_t>(vdd.display_index));
+    }
+    return select_display(0);
+}
+
 bool WinDxgiCapture::select_display(uint16_t index) {
     std::lock_guard<std::mutex> lk(impl_->mu);
     if (impl_->displays.empty()) {
@@ -705,33 +755,51 @@ bool WinDxgiCapture::set_resolution(uint16_t width, uint16_t height) {
         return true;
     }
 
-    // Pick best matching enumerated mode (preferring current refresh rate)
+    // Pick best matching enumerated mode (preferring exact resolution + current refresh rate,
+    // then closest >= resolution / matching aspect ratio fallback for VDD / headless displays)
     DEVMODEW best_dm{};
     bool found_mode = false;
     DWORD best_hz_diff = 0xFFFFFFFFu;
+    DEVMODEW fallback_dm{};
+    bool found_fallback = false;
+    uint64_t best_area_diff = ~0ULL;
     DEVMODEW enum_dm{};
     enum_dm.dmSize = sizeof(enum_dm);
     for (DWORD mode_idx = 0; EnumDisplaySettingsExW(dev.c_str(), mode_idx, &enum_dm, 0); ++mode_idx) {
-        if (enum_dm.dmPelsWidth == target_w && enum_dm.dmPelsHeight == target_h &&
-            enum_dm.dmBitsPerPel >= 32) {
-            DWORD diff = (enum_dm.dmDisplayFrequency >= cur_dm.dmDisplayFrequency)
-                             ? (enum_dm.dmDisplayFrequency - cur_dm.dmDisplayFrequency)
-                             : (cur_dm.dmDisplayFrequency - enum_dm.dmDisplayFrequency);
-            if (!found_mode || diff < best_hz_diff) {
-                best_dm = enum_dm;
-                best_hz_diff = diff;
-                found_mode = true;
+        if (enum_dm.dmBitsPerPel >= 32) {
+            if (enum_dm.dmPelsWidth == target_w && enum_dm.dmPelsHeight == target_h) {
+                DWORD diff = (enum_dm.dmDisplayFrequency >= cur_dm.dmDisplayFrequency)
+                                 ? (enum_dm.dmDisplayFrequency - cur_dm.dmDisplayFrequency)
+                                 : (cur_dm.dmDisplayFrequency - enum_dm.dmDisplayFrequency);
+                if (!found_mode || diff < best_hz_diff) {
+                    best_dm = enum_dm;
+                    best_hz_diff = diff;
+                    found_mode = true;
+                }
+            } else if (!found_mode) {
+                uint64_t aw = static_cast<uint64_t>(enum_dm.dmPelsWidth);
+                uint64_t ah = static_cast<uint64_t>(enum_dm.dmPelsHeight);
+                uint64_t dw = (aw > target_w) ? (aw - target_w) : (target_w - aw);
+                uint64_t dh = (ah > target_h) ? (ah - target_h) : (target_h - ah);
+                uint64_t score = dw * dw + dh * dh;
+                if (!found_fallback || score < best_area_diff) {
+                    best_area_diff = score;
+                    fallback_dm = enum_dm;
+                    found_fallback = true;
+                }
             }
         }
         enum_dm.dmSize = sizeof(enum_dm);
     }
 
-    DEVMODEW new_dm = found_mode ? best_dm : cur_dm;
+    DEVMODEW new_dm = found_mode ? best_dm : (found_fallback ? fallback_dm : cur_dm);
     new_dm.dmSize = sizeof(new_dm);
-    new_dm.dmPelsWidth = target_w;
-    new_dm.dmPelsHeight = target_h;
+    if (found_mode || !found_fallback) {
+        new_dm.dmPelsWidth = target_w;
+        new_dm.dmPelsHeight = target_h;
+    }
     new_dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-    if (found_mode && best_dm.dmDisplayFrequency > 1) {
+    if ((found_mode ? best_dm.dmDisplayFrequency : new_dm.dmDisplayFrequency) > 1) {
         new_dm.dmFields |= DM_DISPLAYFREQUENCY;
     }
 

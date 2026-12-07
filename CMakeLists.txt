@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(RaguDesk VERSION 1.3.0 LANGUAGES CXX)
+project(RaguDesk VERSION 2.0.0 LANGUAGES CXX)
 
 if(WIN32)
     enable_language(RC)
@@ -16,6 +16,10 @@ add_library(ragudesk_core STATIC
     core/audio_codec.cpp
     core/net_socket.cpp
     core/discovery.cpp
+    core/fec.cpp
+    core/congestion.cpp
+    core/stun.cpp
+    core/relay.cpp
     core/video_transport.cpp
     core/session.cpp
     core/trust_store.cpp
@@ -50,6 +54,13 @@ if(WIN32)
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(ragudesk_core PUBLIC Threads::Threads)
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(AVFILTER QUIET libavfilter)
+        if(AVFILTER_FOUND)
+            target_compile_definitions(ragudesk_core INTERFACE RAGUDESK_HAVE_AVFILTER=1)
+        endif()
+    endif()
 endif()
 
 # Cross-platform core & portable protocol tests
@@ -60,6 +71,17 @@ add_test(NAME test_crypto COMMAND test_crypto)
 add_executable(test_transport tests/test_transport.cpp)
 target_link_libraries(test_transport PRIVATE ragudesk_core)
 add_test(NAME test_transport COMMAND test_transport)
+
+add_executable(test_v2_core tests/test_v2_core.cpp)
+target_link_libraries(test_v2_core PRIVATE ragudesk_core)
+add_test(NAME test_v2_core COMMAND test_v2_core)
+
+add_executable(test_v2_relay tests/test_v2_relay.cpp)
+target_link_libraries(test_v2_relay PRIVATE ragudesk_core)
+add_test(NAME test_v2_relay COMMAND test_v2_relay)
+
+add_executable(ragudesk-relay relay/relay_main.cpp)
+target_link_libraries(ragudesk-relay PRIVATE ragudesk_core)
 
 add_executable(test_gamepad tests/test_gamepad.cpp)
 target_link_libraries(test_gamepad PRIVATE ragudesk_core)
@@ -74,6 +96,7 @@ add_test(NAME test_usbip_dualsense COMMAND test_usbip_dualsense)
 
 if(WIN32)
     set(WIN_BACKEND_SRCS
+        platform/common/opus_codec.cpp
         platform/windows/win_dxgi_capture.cpp
         platform/windows/win_mf_encoder.cpp
         platform/windows/win_mf_decoder.cpp
@@ -141,6 +164,14 @@ if(WIN32)
     )
     target_compile_definitions(ragudesk-client PRIVATE _UNICODE UNICODE)
     target_link_libraries(ragudesk-client PRIVATE ragudesk_core ${WIN_LIBS})
+
+    add_executable(test_win_smoke
+        tests/test_win_smoke.cpp
+        ${WIN_BACKEND_SRCS}
+    )
+    target_compile_definitions(test_win_smoke PRIVATE _UNICODE UNICODE)
+    target_link_libraries(test_win_smoke PRIVATE ragudesk_core ${WIN_LIBS})
+    add_test(NAME test_win_smoke COMMAND test_win_smoke)
 
     add_custom_command(TARGET RaguDesk POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_directory

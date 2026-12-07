@@ -10,8 +10,10 @@
 #include "../../core/discovery.hpp"
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
+#include "../../core/relay.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
+#include "../common/opus_codec.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1439,11 +1441,16 @@ struct NDDisplayDevice {
     NSTimer* _hostStatusTimer;
 
     // Settings page
+    NSPopUpButton* _presetPopup;
     NSPopUpButton* _codecPopup;
     NSPopUpButton* _fpsPopup;
+    NSPopUpButton* _fecPopup;
     NSSlider* _bitrateSlider;
     NSTextField* _bitrateLabel;
     NDToggleSwitch* _audioCheck;
+    NDToggleSwitch* _muteHostCheck;
+    NDToggleSwitch* _chroma444Check;
+    NDToggleSwitch* _hdr10Check;
     NDToggleSwitch* _cmdCtrlCheck;
     NDToggleSwitch* _matchResCheck;
     NSPopUpButton* _resScalePopup;
@@ -2857,14 +2864,14 @@ struct NDDisplayDevice {
     NSView* rcv = relayBox.contentView;
 
     NSTextField* rKicker = [self makeSectionKicker:@"SIGNALING & RELAY COORDINATOR"];
-    _relayServerField = [self makeDarkTextFieldWithPlaceholder:@"relay.ragudesk.net:47990 (or self-hosted IP:port)"
+    _relayServerField = [self makeDarkTextFieldWithPlaceholder:@"relay.ragudesk.net:47998 (or self-hosted IP:port)"
                                                           font:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium]];
     NSString* savedEndpoint = [[NSUserDefaults standardUserDefaults] stringForKey:@"pref_relay_endpoint"];
     if (savedEndpoint.length > 0) _relayServerField.stringValue = savedEndpoint;
     _relayServerField.delegate = self;
 
     _relayStatusLabel = [NSTextField labelWithString:
-        @"LAN Discovery & Direct UDP streaming are active. WAN NAT traversal & multi-hop QUIC/UDP relay activate in Phase 2."];
+        @"LAN Discovery, Direct UDP & STUN WAN P2P / Zero-Knowledge Relay are active."];
     _relayStatusLabel.font = [NSFont systemFontOfSize:11.5];
     _relayStatusLabel.textColor = kTextSec();
     _relayStatusLabel.lineBreakMode = NSLineBreakByWordWrapping;
@@ -3328,8 +3335,19 @@ struct NDDisplayDevice {
     [doc addSubview:videoBox];
     NSView* vcv = videoBox.contentView;
 
+    _presetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 240, 26) pullsDown:NO];
+    [_presetPopup addItemsWithTitles:@[
+        @"Custom",
+        @"Desktop 4:4:4 (Crisp Text)",
+        @"Gaming ULL (120 FPS)",
+        @"Cinema 4K HDR",
+        @"WAN Saver (Opus + FEC)"
+    ]];
+    _presetPopup.target = self;
+    _presetPopup.action = @selector(presetChanged:);
+
     _codecPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 240, 26) pullsDown:NO];
-    [_codecPopup addItemsWithTitles:@[@"H.264 Hardware", @"HEVC (H.265) Hardware"]];
+    [_codecPopup addItemsWithTitles:@[@"H.264 Hardware", @"HEVC (H.265) Hardware", @"AV1 (M3+ / Fallback)"]];
     _codecPopup.target = self;
     _codecPopup.action = @selector(streamPrefChanged:);
 
@@ -3339,10 +3357,15 @@ struct NDDisplayDevice {
     _fpsPopup.target = self;
     _fpsPopup.action = @selector(streamPrefChanged:);
 
+    _fecPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 240, 26) pullsDown:NO];
+    [_fecPopup addItemsWithTitles:@[@"Auto (Adaptive RS)", @"Off (Lowest Overhead)", @"Strong (WAN Protection)"]];
+    _fecPopup.target = self;
+    _fecPopup.action = @selector(streamPrefChanged:);
+
     _bitrateLabel = [NSTextField labelWithString:@"Default Bitrate: 15 Mbps"];
     _bitrateLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightMedium];
     _bitrateLabel.textColor = kTextSec();
-    _bitrateSlider = [NSSlider sliderWithValue:15 minValue:5 maxValue:60 target:self action:@selector(bitrateChanged:)];
+    _bitrateSlider = [NSSlider sliderWithValue:15 minValue:2 maxValue:150 target:self action:@selector(bitrateChanged:)];
     if (@available(macOS 10.12.2, *)) {
         _bitrateSlider.trackFillColor = kCoralStart();
     }
@@ -3429,8 +3452,10 @@ struct NDDisplayDevice {
         r.spacing = 12;
         [parent addArrangedSubview:r];
     };
+    addPair(vStack, @"Stream Preset", _presetPopup);
     addPair(vStack, @"Video Codec", _codecPopup);
     addPair(vStack, @"Target Refresh Rate", _fpsPopup);
+    addPair(vStack, @"Packet FEC", _fecPopup);
 
     [_bitrateSlider.widthAnchor constraintEqualToConstant:280].active = YES;
     [_bitrateLabel.widthAnchor constraintEqualToConstant:152].active = YES;
@@ -3449,6 +3474,9 @@ struct NDDisplayDevice {
 
     _matchResCheck = [NDToggleSwitch switchWithOn:YES emerald:NO target:self action:@selector(streamPrefChanged:)];
     _audioCheck = [NDToggleSwitch switchWithOn:YES emerald:YES target:self action:@selector(streamPrefChanged:)];
+    _muteHostCheck = [NDToggleSwitch switchWithOn:NO emerald:NO target:self action:@selector(streamPrefChanged:)];
+    _chroma444Check = [NDToggleSwitch switchWithOn:NO emerald:NO target:self action:@selector(streamPrefChanged:)];
+    _hdr10Check = [NDToggleSwitch switchWithOn:NO emerald:NO target:self action:@selector(streamPrefChanged:)];
     _cmdCtrlCheck = [NDToggleSwitch switchWithOn:YES emerald:NO target:self action:@selector(streamPrefChanged:)];
 
     auto makeSwitchRow = ^NSView*(NSString* title, NDToggleSwitch* sw) {
@@ -3485,7 +3513,10 @@ struct NDDisplayDevice {
     [aStack addArrangedSubview:audioKicker];
     [audioKicker.leadingAnchor constraintEqualToAnchor:aStack.leadingAnchor].active = YES;
     [aStack addArrangedSubview:makeSwitchRow(@"Match Linux display resolution to MacBook on connect", _matchResCheck)];
-    [aStack addArrangedSubview:makeSwitchRow(@"Stream System Audio (48 kHz Stereo)", _audioCheck)];
+    [aStack addArrangedSubview:makeSwitchRow(@"Stream System Audio (Opus 48 kHz Stereo)", _audioCheck)];
+    [aStack addArrangedSubview:makeSwitchRow(@"Mute Remote Host Physical Speakers", _muteHostCheck)];
+    [aStack addArrangedSubview:makeSwitchRow(@"YUV 4:4:4 Chroma (Sharp Text Mode)", _chroma444Check)];
+    [aStack addArrangedSubview:makeSwitchRow(@"10-bit HDR (P010 -> Metal EDR)", _hdr10Check)];
     [aStack addArrangedSubview:makeSwitchRow(@"Map macOS Cmd → Linux Ctrl (Cmd+C/V/W)", _cmdCtrlCheck)];
     [aStack addArrangedSubview:[self makeHairline]];
 
@@ -4178,6 +4209,10 @@ struct NDDisplayDevice {
     if (lastIp.length > 0) _ipField.stringValue = lastIp;
     if (lastPort.length > 0) _portField.stringValue = lastPort;
 
+    if ([ud objectForKey:@"pref_preset"]) {
+        NSInteger p = [ud integerForKey:@"pref_preset"];
+        if (p >= 0 && p < _presetPopup.numberOfItems) [_presetPopup selectItemAtIndex:p];
+    }
     if ([ud objectForKey:@"pref_codec"]) {
         NSInteger c = [ud integerForKey:@"pref_codec"];
         if (c >= 0 && c < _codecPopup.numberOfItems) [_codecPopup selectItemAtIndex:c];
@@ -4186,14 +4221,27 @@ struct NDDisplayDevice {
         NSInteger f = [ud integerForKey:@"pref_fps_idx"];
         if (f >= 0 && f < _fpsPopup.numberOfItems) [_fpsPopup selectItemAtIndex:f];
     }
+    if ([ud objectForKey:@"pref_fec"]) {
+        NSInteger f = [ud integerForKey:@"pref_fec"];
+        if (f >= 0 && f < _fecPopup.numberOfItems) [_fecPopup selectItemAtIndex:f];
+    }
     if ([ud objectForKey:@"pref_bitrate_mbps"]) {
         int br = static_cast<int>([ud integerForKey:@"pref_bitrate_mbps"]);
-        br = std::clamp(br, 5, 60);
+        br = std::clamp(br, 2, 150);
         _bitrateSlider.intValue = br;
         _bitrateLabel.stringValue = [NSString stringWithFormat:@"Default Bitrate: %d Mbps", br];
     }
     if ([ud objectForKey:@"pref_audio_enabled"]) {
         _audioCheck.state = [ud boolForKey:@"pref_audio_enabled"] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if ([ud objectForKey:@"pref_mute_host"]) {
+        _muteHostCheck.state = [ud boolForKey:@"pref_mute_host"] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if ([ud objectForKey:@"pref_chroma_444"]) {
+        _chroma444Check.state = [ud boolForKey:@"pref_chroma_444"] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if ([ud objectForKey:@"pref_hdr10"]) {
+        _hdr10Check.state = [ud boolForKey:@"pref_hdr10"] ? NSControlStateValueOn : NSControlStateValueOff;
     }
     if ([ud objectForKey:@"pref_cmd_to_ctrl"]) {
         _cmdCtrlCheck.state = [ud boolForKey:@"pref_cmd_to_ctrl"] ? NSControlStateValueOn : NSControlStateValueOff;
@@ -4229,10 +4277,15 @@ struct NDDisplayDevice {
 
 - (void)saveStreamPrefs {
     NSUserDefaults* ud = [NSUserDefaults standardUserDefaults];
+    [ud setInteger:_presetPopup.indexOfSelectedItem forKey:@"pref_preset"];
     [ud setInteger:_codecPopup.indexOfSelectedItem forKey:@"pref_codec"];
     [ud setInteger:_fpsPopup.indexOfSelectedItem forKey:@"pref_fps_idx"];
+    [ud setInteger:_fecPopup.indexOfSelectedItem forKey:@"pref_fec"];
     [ud setInteger:_bitrateSlider.intValue forKey:@"pref_bitrate_mbps"];
     [ud setBool:(_audioCheck.state == NSControlStateValueOn) forKey:@"pref_audio_enabled"];
+    [ud setBool:(_muteHostCheck.state == NSControlStateValueOn) forKey:@"pref_mute_host"];
+    [ud setBool:(_chroma444Check.state == NSControlStateValueOn) forKey:@"pref_chroma_444"];
+    [ud setBool:(_hdr10Check.state == NSControlStateValueOn) forKey:@"pref_hdr10"];
     [ud setBool:(_cmdCtrlCheck.state == NSControlStateValueOn) forKey:@"pref_cmd_to_ctrl"];
     [ud setBool:(_matchResCheck.state == NSControlStateValueOn) forKey:@"pref_match_res"];
     [ud setInteger:_resScalePopup.indexOfSelectedItem forKey:@"pref_res_preset_v3"];
@@ -4351,6 +4404,36 @@ struct NDDisplayDevice {
     _scanner.send_probe();
 }
 
+- (void)presetChanged:(id)sender {
+    (void)sender;
+    NSInteger pidx = _presetPopup.indexOfSelectedItem;
+    if (pidx > 0) {
+        novadesk::StreamConfig tmp{};
+        novadesk::StreamPreset pr = novadesk::StreamPreset::CUSTOM;
+        if (pidx == 1) pr = novadesk::StreamPreset::DESKTOP_444;
+        else if (pidx == 2) pr = novadesk::StreamPreset::GAMING_ULL;
+        else if (pidx == 3) pr = novadesk::StreamPreset::CINEMA_4K_HDR;
+        else if (pidx == 4) pr = novadesk::StreamPreset::WAN_SAVER;
+        novadesk::apply_stream_preset(tmp, pr);
+
+        NSInteger ci = (tmp.video_codec == novadesk::VideoCodec::AV1) ? 2 :
+                       ((tmp.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0);
+        [_codecPopup selectItemAtIndex:ci];
+        NSInteger fi = (tmp.target_fps >= 100) ? 3 :
+                       (tmp.target_fps >= 70 ? 2 : (tmp.target_fps >= 50 ? 1 : 0));
+        [_fpsPopup selectItemAtIndex:fi];
+        int br = std::clamp<int>(static_cast<int>(tmp.bitrate_kbps / 1000), 2, 150);
+        _bitrateSlider.intValue = br;
+        _bitrateLabel.stringValue = [NSString stringWithFormat:@"Default Bitrate: %d Mbps", br];
+        _chroma444Check.state = (tmp.chroma == novadesk::ChromaFormat::YUV444) ? NSControlStateValueOn : NSControlStateValueOff;
+        _hdr10Check.state = (tmp.color_depth == novadesk::ColorDepth::BIT10_HDR) ? NSControlStateValueOn : NSControlStateValueOff;
+        NSInteger fci = (tmp.fec_mode == novadesk::FecMode::OFF) ? 1 :
+                        ((tmp.fec_mode == novadesk::FecMode::STRONG) ? 2 : 0);
+        [_fecPopup selectItemAtIndex:fci];
+    }
+    [self saveStreamPrefs];
+}
+
 - (void)streamPrefChanged:(id)sender {
     (void)sender;
     _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
@@ -4376,15 +4459,43 @@ struct NDDisplayDevice {
     opts.trusted_token = token ? token.UTF8String : "";
     opts.request_pair = true;
 
+    NSString* trimHost = [ip stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString* relaySpec = _relayServerField
+        ? [_relayServerField.stringValue stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    if (relaySpec.length > 0 && trimHost.length >= 3) {
+        NSString* up = [trimHost uppercaseString];
+        if ([up hasPrefix:@"RD-"]) {
+            novadesk::parse_host_port(relaySpec.UTF8String, novadesk::kRelayTcpPort,
+                                      opts.relay_server, opts.relay_port);
+            opts.remote_id = trimHost.UTF8String;
+        }
+    }
+
     int fpsVals[4] = {30, 60, 75, 120};
     NSInteger fidx = _fpsPopup.indexOfSelectedItem;
     opts.stream.target_fps = static_cast<uint16_t>(fpsVals[(fidx >= 0 && fidx < 4) ? fidx : 1]);
     opts.stream.bitrate_kbps = static_cast<uint32_t>(_bitrateSlider.intValue * 1000);
-    opts.stream.video_codec = (_codecPopup.indexOfSelectedItem == 1)
-                                  ? novadesk::VideoCodec::HEVC
-                                  : novadesk::VideoCodec::H264;
-    opts.stream.audio_codec = novadesk::AudioCodec::IMA_ADPCM;
+    NSInteger cidx = _codecPopup.indexOfSelectedItem;
+    if (cidx == 2) opts.stream.video_codec = novadesk::VideoCodec::AV1;
+    else if (cidx == 1) opts.stream.video_codec = novadesk::VideoCodec::HEVC;
+    else opts.stream.video_codec = novadesk::VideoCodec::H264;
+    opts.stream.audio_codec = novadesk::OpusAudioEncoder::is_compiled()
+                                  ? novadesk::AudioCodec::OPUS
+                                  : novadesk::AudioCodec::IMA_ADPCM;
     opts.stream.audio_enabled = (_audioCheck.state == NSControlStateValueOn) ? 1 : 0;
+    opts.stream.mute_host_audio = (_muteHostCheck && _muteHostCheck.state == NSControlStateValueOn) ? 1 : 0;
+    opts.stream.chroma = (_chroma444Check && _chroma444Check.state == NSControlStateValueOn)
+                             ? novadesk::ChromaFormat::YUV444
+                             : novadesk::ChromaFormat::YUV420;
+    opts.stream.color_depth = (_hdr10Check && _hdr10Check.state == NSControlStateValueOn)
+                                  ? novadesk::ColorDepth::BIT10_HDR
+                                  : novadesk::ColorDepth::BIT8_SDR;
+    NSInteger fci = _fecPopup ? _fecPopup.indexOfSelectedItem : 0;
+    opts.stream.fec_mode = (fci == 1) ? novadesk::FecMode::OFF
+                                      : ((fci == 2) ? novadesk::FecMode::STRONG : novadesk::FecMode::AUTO);
+    opts.stream.audio_bitrate_kbps = 128;
+    opts.stream.abr_enabled = 1;
     opts.stream.low_latency_mode = 1;
 
     NSInteger vidx = _vdispModePopup ? _vdispModePopup.indexOfSelectedItem : 0;
@@ -4736,6 +4847,7 @@ struct NDDisplayDevice {
 
     _hostEngine = std::make_unique<novadesk::HostEngine>(
         std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
+    _hostEngine->set_audio_encoder(std::make_unique<novadesk::OpusAudioEncoder>());
     __weak NDAppDelegate* weakSelf = self;
     _hostEngine->on_file_transfer = [weakSelf](const novadesk::FileTransferEvent& ev) {
         @autoreleasepool {
@@ -4765,6 +4877,10 @@ struct NDDisplayDevice {
     opts.virtual_display_mode = 0;
     opts.tcp_port = novadesk::kControlPort;
     opts.udp_port = novadesk::kMediaPort;
+    if (_relayServerField && _relayServerField.stringValue.length > 0) {
+        std::string rspec = _relayServerField.stringValue.UTF8String;
+        novadesk::parse_host_port(rspec, novadesk::kRelayTcpPort, opts.relay_server, opts.relay_port);
+    }
     BOOL started = _hostEngine->start(opts) ? YES : NO;
     if (!started) {
         opts.tcp_port = 47995;

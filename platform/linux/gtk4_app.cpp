@@ -1,12 +1,16 @@
 #include "../../core/discovery.hpp"
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
+#include "../../core/relay.hpp"
 #include "../../core/session.hpp"
+#include "../../core/stun.hpp"
 #include "../../core/trust_store.hpp"
+#include "../common/opus_codec.hpp"
 #include "ffmpeg_encoder.hpp"
 #include "linux_backend.hpp"
 #include "linux_gamepad_host.hpp"
 #include "pulse_audio.hpp"
+#include "vulkan_dmabuf.hpp"
 
 #include <gtk/gtk.h>
 #include <glib-unix.h>
@@ -24,10 +28,13 @@
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -889,15 +896,47 @@ struct AppState {
     GtkWidget* host_custom_res_box = nullptr;
     GtkWidget* host_custom_w_entry = nullptr;
     GtkWidget* host_custom_h_entry = nullptr;
+    GtkWidget* host_preset_dd = nullptr;
+    GtkWidget* host_backend_dd = nullptr;
     GtkWidget* host_codec_dd = nullptr;
     GtkWidget* host_fps_dd = nullptr;
     GtkWidget* host_bitrate_label = nullptr;
     GtkWidget* host_bitrate_scale = nullptr;
+    GtkWidget* host_chroma_dd = nullptr;
+    GtkWidget* host_hdr_switch = nullptr;
+    GtkWidget* host_rc_dd = nullptr;
+    GtkWidget* host_abr_switch = nullptr;
+    GtkWidget* host_fec_dd = nullptr;
     GtkWidget* host_audio_switch = nullptr;
+    GtkWidget* host_mute_speakers_switch = nullptr;
+    GtkWidget* host_intra_refresh_switch = nullptr;
+    GtkWidget* host_audio_bitrate_dd = nullptr;
+    GtkWidget* host_tcp_port_entry = nullptr;
+    GtkWidget* host_udp_port_entry = nullptr;
+    GtkWidget* host_hw_probe_label = nullptr;
+    bool updating_host_preset = false;
 
-    // Settings summary labels
+    // Settings summary, Unattended Service, Diagnostics & Client Permissions controls
     GtkWidget* settings_vdisp_label = nullptr;
+    GtkWidget* settings_vk_label = nullptr;
     GtkWidget* settings_trusted_label = nullptr;
+    GtkWidget* settings_trusted_list_box = nullptr;
+    std::string last_trusted_sig;
+    GtkWidget* settings_unattended_sw = nullptr;
+    GtkWidget* settings_unattended_label = nullptr;
+    bool updating_unattended = false;
+    GtkWidget* diag_report_label = nullptr;
+    GtkWidget* diag_copy_btn = nullptr;
+    std::string cached_diag_report;
+    GtkWidget* perm_input_sw = nullptr;
+    GtkWidget* perm_clip_sw = nullptr;
+    GtkWidget* perm_files_sw = nullptr;
+    GtkWidget* perm_audio_sw = nullptr;
+    GtkWidget* perm_mic_sw = nullptr;
+    GtkWidget* perm_gp_sw = nullptr;
+    uint32_t default_permissions = novadesk::kPermAll;
+    bool updating_perms = false;
+    std::string vk_hw_summary;
 
     // Native Gamepad & DualSense (/dev/uhid + /dev/uinput) widgets
     GtkWidget* host_uhid_banner = nullptr;
@@ -921,16 +960,29 @@ struct AppState {
     GtkWidget* client_ip_entry = nullptr;
     GtkWidget* client_port_entry = nullptr;
     GtkWidget* client_pin_entry = nullptr;
+    GtkWidget* client_preset_dd = nullptr;
     GtkWidget* client_codec_dd = nullptr;
+    GtkWidget* client_decoder_dd = nullptr;
     GtkWidget* client_fps_dd = nullptr;
     GtkWidget* client_bitrate_label = nullptr;
     GtkWidget* client_bitrate_scale = nullptr;
     GtkWidget* client_audio_switch = nullptr;
+    GtkWidget* client_444_sw = nullptr;
+    GtkWidget* client_hdr_sw = nullptr;
+    GtkWidget* client_mic_sw = nullptr;
+    GtkWidget* client_ptt_sw = nullptr;
+    GtkWidget* client_mute_host_sw = nullptr;
+    GtkWidget* client_pacing_dd = nullptr;
+    GtkWidget* client_mouse_sens_label = nullptr;
+    GtkWidget* client_mouse_sens_scale = nullptr;
+    bool updating_client_preset = false;
     GtkWidget* client_status_label = nullptr;
 
     GtkWidget* relay_status_label = nullptr;
     GtkWidget* relay_transport_label = nullptr;
     GtkWidget* relay_server_entry = nullptr;
+    GtkWidget* relay_token_entry = nullptr;
+    GtkWidget* relay_stun_btn = nullptr;
     GtkWidget* relay_rid_copy_btn = nullptr;
     GtkWidget* drawer_rid_copy_btn = nullptr;
 
@@ -1329,26 +1381,91 @@ void spawn_client_process(AppState* st, const std::string& ip, const std::string
         client_bin = std::filesystem::exists(alt) ? alt : "ragudesk-client";
     }
 
+    guint preset_idx = st->client_preset_dd
+                           ? gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_preset_dd))
+                           : 0;
     guint codec_idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_codec_dd));
+    guint dec_idx = st->client_decoder_dd
+                        ? gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_decoder_dd))
+                        : 0;
     guint fps_idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_fps_dd));
-    int fps_vals[4] = {30, 60, 75, 120};
-    int fps = fps_vals[fps_idx < 4 ? fps_idx : 1];
+    int fps_vals[5] = {30, 60, 75, 120, 144};
+    int fps = fps_vals[fps_idx < 5 ? fps_idx : 1];
     int mbps = static_cast<int>(gtk_range_get_value(GTK_RANGE(st->client_bitrate_scale)));
     bool audio = gtk_switch_get_active(GTK_SWITCH(st->client_audio_switch));
+    bool c444 = st->client_444_sw && gtk_switch_get_active(GTK_SWITCH(st->client_444_sw));
+    bool chdr = st->client_hdr_sw && gtk_switch_get_active(GTK_SWITCH(st->client_hdr_sw));
+    bool cmic = st->client_mic_sw && gtk_switch_get_active(GTK_SWITCH(st->client_mic_sw));
+    bool cptt = st->client_ptt_sw && gtk_switch_get_active(GTK_SWITCH(st->client_ptt_sw));
+    bool cmute_host = st->client_mute_host_sw && gtk_switch_get_active(GTK_SWITCH(st->client_mute_host_sw));
+    guint pacing_idx = st->client_pacing_dd ? gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_pacing_dd)) : 0;
+    double msens = st->client_mouse_sens_scale ? gtk_range_get_value(GTK_RANGE(st->client_mouse_sens_scale)) : 1.0;
 
-    std::string fps_s = std::to_string(fps);
-    std::string mbps_s = std::to_string(mbps);
-    const char* codec_s = (codec_idx == 1) ? "hevc" : "h264";
+    static constexpr const char* kCodecNames[] = {"h264", "hevc", "av1"};
+    static constexpr const char* kDecNames[] = {"auto", "vulkan", "vaapi", "nvdec", "sw"};
+    static constexpr const char* kPresetCliNames[] = {"custom", "desktop444", "gaming", "hdr", "wan"};
+    const char* codec_s = kCodecNames[codec_idx < 3 ? codec_idx : 0];
+    const char* dec_s = kDecNames[dec_idx < 5 ? dec_idx : 0];
+    const char* preset_s = kPresetCliNames[preset_idx < 5 ? preset_idx : 0];
 
-    std::vector<const char*> argv = {
-        client_bin.c_str(), ip.c_str(), "--port", port.c_str(),
-        "--fps", fps_s.c_str(), "--bitrate", mbps_s.c_str(), "--codec", codec_s
-    };
-    if (!pin.empty()) {
-        argv.push_back("--pin");
-        argv.push_back(pin.c_str());
+    std::string rel_spec = st->relay_server_entry
+                               ? gtk_editable_get_text(GTK_EDITABLE(st->relay_server_entry))
+                               : "";
+    std::string rel_tok = st->relay_token_entry
+                              ? gtk_editable_get_text(GTK_EDITABLE(st->relay_token_entry))
+                              : "";
+    std::string rel_host;
+    uint16_t rel_port = novadesk::kRelayTcpPort;
+    bool has_relay = novadesk::parse_host_port(rel_spec, novadesk::kRelayTcpPort, rel_host, rel_port);
+    bool target_is_rid = (ip.rfind("RD-", 0) == 0 || ip.rfind("rd-", 0) == 0);
+
+    std::vector<std::string> args = {client_bin};
+    if (target_is_rid && has_relay) {
+        args.push_back("--relay");
+        args.push_back(rel_host + ":" + std::to_string(rel_port));
+        args.push_back("--remote-id");
+        args.push_back(ip);
+        if (!rel_tok.empty()) {
+            args.push_back("--relay-token");
+            args.push_back(rel_tok);
+        }
+    } else {
+        args.push_back(ip);
+        args.push_back("--port");
+        args.push_back(port);
     }
-    if (!audio) argv.push_back("--no-audio");
+    char sens_buf[24]{};
+    std::snprintf(sens_buf, sizeof(sens_buf), "%.2f", std::clamp(msens, 0.25, 3.0));
+    args.insert(args.end(), {
+        "--fps", std::to_string(fps),
+        "--bitrate", std::to_string(mbps),
+        "--codec", codec_s,
+        "--decoder", dec_s,
+        "--audio-codec", novadesk::OpusAudioEncoder::is_compiled() ? "opus" : "adpcm",
+        "--fec", (preset_idx == 4) ? "strong" : "auto",
+        "--pacing", (pacing_idx == 1) ? "smooth" : "min",
+        "--mouse-sens", sens_buf
+    });
+    if (preset_idx > 0) {
+        args.push_back("--preset");
+        args.push_back(preset_s);
+        if (preset_idx == 2) args.push_back("--intra-refresh");
+    }
+    args.push_back("--chroma");
+    args.push_back(c444 ? "444" : "420");
+    if (chdr) args.push_back("--hdr");
+    if (cmic) args.push_back("--mic");
+    if (cptt) args.push_back("--ptt");
+    if (cmute_host) args.push_back("--mute-host");
+    if (!pin.empty()) {
+        args.push_back("--pin");
+        args.push_back(pin);
+    }
+    if (!audio) args.push_back("--no-audio");
+
+    std::vector<const char*> argv;
+    argv.reserve(args.size() + 1);
+    for (const auto& s : args) argv.push_back(s.c_str());
     argv.push_back(nullptr);
 
     GError* err = nullptr;
@@ -1447,6 +1564,159 @@ void on_client_bitrate_changed(GtkRange* range, gpointer user_data) {
         std::snprintf(buf, sizeof(buf), "Bitrate (%d Mbps)", mbps);
         gtk_label_set_text(GTK_LABEL(st->client_bitrate_label), buf);
     }
+}
+
+void on_client_mouse_sens_changed(GtkRange* range, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    double val = gtk_range_get_value(range);
+    if (st->client_mouse_sens_label) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Mouse Sens (%.2fx)", val);
+        gtk_label_set_text(GTK_LABEL(st->client_mouse_sens_label), buf);
+    }
+}
+
+void on_host_preset_changed(GObject*, GParamSpec*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (!st->host_preset_dd || st->updating_host_preset) return;
+    guint idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_preset_dd));
+    if (idx == 0) return;
+
+    novadesk::StreamPreset preset = novadesk::StreamPreset::CUSTOM;
+    if (idx == 1) preset = novadesk::StreamPreset::DESKTOP_444;
+    else if (idx == 2) preset = novadesk::StreamPreset::GAMING_ULL;
+    else if (idx == 3) preset = novadesk::StreamPreset::CINEMA_4K_HDR;
+    else if (idx == 4) preset = novadesk::StreamPreset::WAN_SAVER;
+
+    novadesk::StreamConfig tmp{};
+    novadesk::apply_stream_preset(tmp, preset);
+    st->updating_host_preset = true;
+    if (st->host_codec_dd) {
+        guint ci = (tmp.video_codec == novadesk::VideoCodec::AV1) ? 2 :
+                   ((tmp.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_codec_dd), ci);
+    }
+    if (st->host_fps_dd) {
+        guint fi = (tmp.target_fps >= 144) ? 4 :
+                   (tmp.target_fps >= 120) ? 3 :
+                   (tmp.target_fps >= 75) ? 2 :
+                   (tmp.target_fps >= 60) ? 1 : 0;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_fps_dd), fi);
+    }
+    if (st->host_bitrate_scale) {
+        gtk_range_set_value(GTK_RANGE(st->host_bitrate_scale), std::clamp<double>(tmp.bitrate_kbps / 1000.0, 2.0, 150.0));
+    }
+    if (st->host_chroma_dd) {
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_chroma_dd), tmp.chroma == novadesk::ChromaFormat::YUV444 ? 1 : 0);
+    }
+    if (st->host_hdr_switch) {
+        gtk_switch_set_active(GTK_SWITCH(st->host_hdr_switch), tmp.color_depth == novadesk::ColorDepth::BIT10_HDR ? TRUE : FALSE);
+    }
+    if (st->host_intra_refresh_switch) {
+        gtk_switch_set_active(GTK_SWITCH(st->host_intra_refresh_switch), tmp.intra_refresh ? TRUE : FALSE);
+    }
+    if (st->host_rc_dd) {
+        guint ri = (tmp.rc_mode == novadesk::RateControlMode::VBR) ? 1 :
+                   ((tmp.rc_mode == novadesk::RateControlMode::CQP) ? 2 : 0);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_rc_dd), ri);
+    }
+    if (st->host_fec_dd) {
+        guint fci = (tmp.fec_mode == novadesk::FecMode::OFF) ? 1 :
+                    ((tmp.fec_mode == novadesk::FecMode::STRONG) ? 2 : 0);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_fec_dd), fci);
+    }
+    if (st->host_audio_bitrate_dd && tmp.audio_bitrate_kbps > 0) {
+        guint abi = (tmp.audio_bitrate_kbps >= 192) ? 3 :
+                    (tmp.audio_bitrate_kbps >= 128 ? 2 : (tmp.audio_bitrate_kbps >= 96 ? 1 : 0));
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_audio_bitrate_dd), abi);
+    }
+    if (st->host_abr_switch) {
+        gtk_switch_set_active(GTK_SWITCH(st->host_abr_switch), tmp.abr_enabled ? TRUE : FALSE);
+    }
+    st->updating_host_preset = false;
+}
+
+void on_client_preset_changed(GObject*, GParamSpec*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (!st->client_preset_dd || st->updating_client_preset) return;
+    guint idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->client_preset_dd));
+    if (idx == 0) return;
+
+    novadesk::StreamPreset preset = novadesk::StreamPreset::CUSTOM;
+    if (idx == 1) preset = novadesk::StreamPreset::DESKTOP_444;
+    else if (idx == 2) preset = novadesk::StreamPreset::GAMING_ULL;
+    else if (idx == 3) preset = novadesk::StreamPreset::CINEMA_4K_HDR;
+    else if (idx == 4) preset = novadesk::StreamPreset::WAN_SAVER;
+
+    novadesk::StreamConfig tmp{};
+    novadesk::apply_stream_preset(tmp, preset);
+    st->updating_client_preset = true;
+    if (st->client_codec_dd) {
+        guint ci = (tmp.video_codec == novadesk::VideoCodec::AV1) ? 2 :
+                   ((tmp.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0);
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->client_codec_dd), ci);
+    }
+    if (st->client_fps_dd) {
+        guint fi = (tmp.target_fps >= 144) ? 4 :
+                   (tmp.target_fps >= 120) ? 3 :
+                   (tmp.target_fps >= 75) ? 2 :
+                   (tmp.target_fps >= 60) ? 1 : 0;
+        gtk_drop_down_set_selected(GTK_DROP_DOWN(st->client_fps_dd), fi);
+    }
+    if (st->client_bitrate_scale) {
+        gtk_range_set_value(GTK_RANGE(st->client_bitrate_scale), std::clamp<double>(tmp.bitrate_kbps / 1000.0, 2.0, 150.0));
+    }
+    if (st->client_444_sw) {
+        gtk_switch_set_active(GTK_SWITCH(st->client_444_sw), tmp.chroma == novadesk::ChromaFormat::YUV444 ? TRUE : FALSE);
+    }
+    if (st->client_hdr_sw) {
+        gtk_switch_set_active(GTK_SWITCH(st->client_hdr_sw), tmp.color_depth == novadesk::ColorDepth::BIT10_HDR ? TRUE : FALSE);
+    }
+    st->updating_client_preset = false;
+}
+
+uint32_t read_ui_permissions_mask(AppState* st) {
+    uint32_t m = 0;
+    if (!st->perm_input_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_input_sw))) m |= novadesk::kPermInput;
+    if (!st->perm_clip_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_clip_sw))) m |= novadesk::kPermClipboard;
+    if (!st->perm_files_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_files_sw))) m |= novadesk::kPermFiles;
+    if (!st->perm_audio_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_audio_sw))) m |= novadesk::kPermAudio;
+    if (!st->perm_mic_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_mic_sw))) m |= novadesk::kPermMic;
+    if (!st->perm_gp_sw || gtk_switch_get_active(GTK_SWITCH(st->perm_gp_sw))) m |= novadesk::kPermGamepad;
+    return m;
+}
+
+void apply_ui_permissions_mask(AppState* st, uint32_t mask) {
+    st->updating_perms = true;
+    st->default_permissions = mask;
+    if (st->perm_input_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_input_sw), (mask & novadesk::kPermInput) != 0);
+    if (st->perm_clip_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_clip_sw), (mask & novadesk::kPermClipboard) != 0);
+    if (st->perm_files_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_files_sw), (mask & novadesk::kPermFiles) != 0);
+    if (st->perm_audio_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_audio_sw), (mask & novadesk::kPermAudio) != 0);
+    if (st->perm_mic_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_mic_sw), (mask & novadesk::kPermMic) != 0);
+    if (st->perm_gp_sw) gtk_switch_set_active(GTK_SWITCH(st->perm_gp_sw), (mask & novadesk::kPermGamepad) != 0);
+    st->updating_perms = false;
+    if (st->host && st->host->is_running()) {
+        st->host->set_client_permissions(mask);
+    }
+}
+
+void on_perm_switch_changed(GObject*, GParamSpec*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->updating_perms) return;
+    uint32_t m = read_ui_permissions_mask(st);
+    st->default_permissions = m;
+    if (st->host && st->host->is_running()) {
+        st->host->set_client_permissions(m);
+    }
+}
+
+void on_perm_full_clicked(GtkButton*, gpointer user_data) {
+    apply_ui_permissions_mask(static_cast<AppState*>(user_data), novadesk::kPermAll);
+}
+
+void on_perm_guest_clicked(GtkButton*, gpointer user_data) {
+    apply_ui_permissions_mask(static_cast<AppState*>(user_data), novadesk::kPermGuestGamepadOnly);
 }
 
 static const char* kDefaultUhidBannerText =
@@ -1815,6 +2085,9 @@ void start_or_stop_host(AppState* st, bool enable) {
         }
     });
     st->host->set_gamepad_host(std::move(gp_host));
+    st->host->set_audio_encoder(std::make_unique<novadesk::OpusAudioEncoder>());
+    st->host->set_mic_sink(std::make_unique<novadesk::PulseVirtualMicSink>());
+    st->host->set_mic_decoder(std::make_unique<novadesk::OpusAudioDecoder>());
     st->host->on_file_transfer = [st](const novadesk::FileTransferEvent& ev) {
         handle_file_transfer_event(st, ev);
     };
@@ -1823,23 +2096,64 @@ void start_or_stop_host(AppState* st, bool enable) {
     opts.os_name = "linux";
     opts.pin = st->current_pin.empty() ? novadesk::load_or_create_host_pin() : st->current_pin;
     opts.display_index = static_cast<uint16_t>(gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_disp_dd)));
-    int fps_vals[4] = {30, 60, 75, 120};
+    int fps_vals[5] = {30, 60, 75, 120, 144};
     guint fps_idx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_fps_dd));
-    opts.default_fps = static_cast<uint16_t>(fps_vals[fps_idx < 4 ? fps_idx : 1]);
+    opts.default_fps = static_cast<uint16_t>(fps_vals[fps_idx < 5 ? fps_idx : 1]);
     opts.default_bitrate_kbps =
         static_cast<uint32_t>(gtk_range_get_value(GTK_RANGE(st->host_bitrate_scale)) * 1000);
     guint cidx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_codec_dd));
-    if (cidx == 1) {
-        opts.default_codec = novadesk::VideoCodec::HEVC;
-        opts.prefer_hw = true;
-    } else if (cidx == 2) {
-        opts.default_codec = novadesk::VideoCodec::H264;
+    if (cidx == 1) opts.default_codec = novadesk::VideoCodec::HEVC;
+    else if (cidx == 2) opts.default_codec = novadesk::VideoCodec::AV1;
+    else opts.default_codec = novadesk::VideoCodec::H264;
+
+    guint bidx = st->host_backend_dd ? gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_backend_dd)) : 0;
+    if (bidx == 1) opts.encoder_pref = novadesk::EncoderBackendPref::VULKAN;
+    else if (bidx == 2) opts.encoder_pref = novadesk::EncoderBackendPref::VAAPI;
+    else if (bidx == 3) opts.encoder_pref = novadesk::EncoderBackendPref::NVENC;
+    else if (bidx == 4) {
+        opts.encoder_pref = novadesk::EncoderBackendPref::SOFTWARE;
         opts.prefer_hw = false;
     } else {
-        opts.default_codec = novadesk::VideoCodec::H264;
+        opts.encoder_pref = novadesk::EncoderBackendPref::AUTO;
         opts.prefer_hw = true;
     }
+
+    if (st->host_chroma_dd) {
+        opts.chroma = (gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_chroma_dd)) == 1)
+                          ? novadesk::ChromaFormat::YUV444
+                          : novadesk::ChromaFormat::YUV420;
+    }
+    if (st->host_hdr_switch && gtk_switch_get_active(GTK_SWITCH(st->host_hdr_switch))) {
+        opts.color_depth = novadesk::ColorDepth::BIT10_HDR;
+    }
+    if (st->host_rc_dd) {
+        guint ridx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_rc_dd));
+        if (ridx == 1) opts.rc_mode = novadesk::RateControlMode::VBR;
+        else if (ridx == 2) opts.rc_mode = novadesk::RateControlMode::CQP;
+        else opts.rc_mode = novadesk::RateControlMode::CBR;
+    }
+    if (st->host_abr_switch) {
+        opts.abr_enabled = gtk_switch_get_active(GTK_SWITCH(st->host_abr_switch));
+    }
+    if (st->host_fec_dd) {
+        guint fidx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_fec_dd));
+        if (fidx == 1) opts.fec_mode = novadesk::FecMode::OFF;
+        else if (fidx == 2) opts.fec_mode = novadesk::FecMode::STRONG;
+        else opts.fec_mode = novadesk::FecMode::AUTO;
+    }
     opts.enable_audio = gtk_switch_get_active(GTK_SWITCH(st->host_audio_switch));
+    opts.mute_host_audio = st->host_mute_speakers_switch &&
+                           gtk_switch_get_active(GTK_SWITCH(st->host_mute_speakers_switch));
+    opts.intra_refresh = st->host_intra_refresh_switch &&
+                         gtk_switch_get_active(GTK_SWITCH(st->host_intra_refresh_switch));
+    opts.default_permissions = st->default_permissions;
+    if (st->relay_server_entry) {
+        std::string rspec = gtk_editable_get_text(GTK_EDITABLE(st->relay_server_entry));
+        novadesk::parse_host_port(rspec, novadesk::kRelayTcpPort, opts.relay_server, opts.relay_port);
+    }
+    if (st->relay_token_entry) {
+        opts.relay_token = gtk_editable_get_text(GTK_EDITABLE(st->relay_token_entry));
+    }
     if (st->host_vdisp_mode_dd) {
         guint vidx = gtk_drop_down_get_selected(GTK_DROP_DOWN(st->host_vdisp_mode_dd));
         if (vidx == 1) opts.virtual_display_mode = 1;
@@ -1848,10 +2162,15 @@ void start_or_stop_host(AppState* st, bool enable) {
     }
     resolve_host_override(st, opts.override_width, opts.override_height);
 
-    opts.tcp_port = novadesk::kControlPort;
-    opts.udp_port = novadesk::kMediaPort;
+    auto parse_port_or = [](GtkWidget* entry, uint16_t fallback) -> uint16_t {
+        if (!entry) return fallback;
+        long p = std::strtol(gtk_editable_get_text(GTK_EDITABLE(entry)), nullptr, 10);
+        return (p >= 1024 && p <= 65535) ? static_cast<uint16_t>(p) : fallback;
+    };
+    opts.tcp_port = parse_port_or(st->host_tcp_port_entry, novadesk::kControlPort);
+    opts.udp_port = parse_port_or(st->host_udp_port_entry, novadesk::kMediaPort);
     bool started = st->host->start(opts);
-    if (!started) {
+    if (!started && opts.tcp_port == novadesk::kControlPort) {
         opts.tcp_port = 47995;
         opts.udp_port = 47996;
         started = st->host->start(opts);
@@ -1864,6 +2183,11 @@ void start_or_stop_host(AppState* st, bool enable) {
         std::string hdr_sub = st->local_remote_id_str + " · " + lan;
         if (st->host_sub_label) gtk_label_set_text(GTK_LABEL(st->host_sub_label), hdr_sub.c_str());
         if (st->ip_label) gtk_label_set_text(GTK_LABEL(st->ip_label), "Downloads · ~/Downloads/RaguDesk");
+        if (st->bottom_bar_label) {
+            std::string bbar = "LAN Direct: Ready  ·  NAT: Direct UDP  ·  ChaCha20-Poly1305  ·  Port " +
+                               std::to_string(opts.tcp_port) + "/" + std::to_string(opts.udp_port);
+            gtk_label_set_text(GTK_LABEL(st->bottom_bar_label), bbar.c_str());
+        }
 
         std::string pill = "● Online · " + std::to_string(opts.tcp_port);
         set_status_pill(st->host_status_label, pill.c_str(), true);
@@ -1898,12 +2222,222 @@ void on_regen_pin_clicked(GtkButton*, gpointer user_data) {
     if (st->host) st->host->set_pin(np);
 }
 
+void rebuild_trusted_clients_list(AppState* st, bool force = false);
+
+std::string systemd_user_unit_path() {
+    const char* xdg_cfg = std::getenv("XDG_CONFIG_HOME");
+    std::string cfg_root;
+    if (xdg_cfg && *xdg_cfg) {
+        cfg_root = xdg_cfg;
+    } else if (const char* home = std::getenv("HOME")) {
+        cfg_root = std::string(home) + "/.config";
+    }
+    if (cfg_root.empty()) return {};
+    return cfg_root + "/systemd/user/ragudesk-host.service";
+}
+
+bool is_systemd_user_service_enabled() {
+    int rc = std::system("systemctl --user is-enabled ragudesk-host.service >/dev/null 2>&1");
+    return rc == 0;
+}
+
+std::string build_diagnostic_probe_report(AppState* st, bool full_encoder_probe) {
+    std::ostringstream oss;
+    struct utsname uts{};
+    if (::uname(&uts) == 0) {
+        oss << "OS / Kernel   : " << uts.sysname << " " << uts.release << " (" << uts.machine << ")\n";
+    }
+    const char* xsess = std::getenv("XDG_SESSION_TYPE");
+    const char* wdisp = std::getenv("WAYLAND_DISPLAY");
+    const char* disp = std::getenv("DISPLAY");
+    oss << "Session       : " << (xsess ? xsess : "unknown")
+        << " | WAYLAND_DISPLAY=" << (wdisp ? wdisp : "none")
+        << " | DISPLAY=" << (disp ? disp : "none") << "\n";
+
+    auto vk = novadesk::probe_vulkan_gpu();
+    if (vk.vulkan_available && vk.hw_device_index >= 0) {
+        oss << "Vulkan GPU    : " << vk.device_name << " (idx=" << vk.hw_device_index << ")\n";
+        oss << "Vulkan Video  : Enc[h264=" << (vk.has_encode_h264 ? "yes" : "no")
+            << ", hevc=" << (vk.has_encode_hevc ? "yes" : "no")
+            << ", av1=" << (vk.has_encode_av1 ? "yes" : "no")
+            << ", intra=" << (vk.has_encode_intra_refresh ? "yes" : "no")
+            << "] Dec[h264=" << (vk.has_decode_h264 ? "yes" : "no")
+            << ", hevc=" << (vk.has_decode_hevc ? "yes" : "no")
+            << ", av1=" << (vk.has_decode_av1 ? "yes" : "no")
+            << "] DMA-BUF=" << (vk.has_dmabuf_import ? "ready" : "no") << "\n";
+    } else {
+        oss << "Vulkan GPU    : Unavailable (" << (vk.detail.empty() ? "no HW adapter" : vk.detail) << ")\n";
+    }
+
+    auto va_nodes = novadesk::enumerate_vaapi_render_nodes();
+    oss << "DRM/VAAPI     : ";
+    if (va_nodes.empty()) {
+        oss << "none\n";
+    } else {
+        for (size_t i = 0; i < va_nodes.size(); ++i) {
+            if (i > 0) oss << ", ";
+            oss << va_nodes[i] << (::access(va_nodes[i].c_str(), R_OK | W_OK) == 0 ? "(rw)" : "(ro/denied)");
+        }
+        oss << "\n";
+    }
+    oss << "Input/Gamepad : /dev/uinput=" << (::access("/dev/uinput", R_OK | W_OK) == 0 ? "rw" : "denied")
+        << " | /dev/uhid=" << (::access("/dev/uhid", R_OK | W_OK) == 0 ? "rw" : "denied")
+        << " | Opus=" << (novadesk::OpusAudioEncoder::is_compiled() ? "yes" : "no") << "\n";
+
+    if (st && !st->displays.empty()) {
+        oss << "Displays      : " << st->displays.size() << " output(s)";
+        for (size_t i = 0; i < st->displays.size(); ++i) {
+            oss << " [" << st->displays[i].name << " " << st->displays[i].width << "x" << st->displays[i].height << "]";
+        }
+        oss << "\n";
+    }
+
+    if (full_encoder_probe) {
+        auto probes = novadesk::probe_linux_encoders(1280, 720, 60);
+        oss << "Encoders      : ";
+        bool first = true;
+        for (const auto& p : probes) {
+            if (p.init_ok) {
+                if (!first) oss << ", ";
+                oss << p.name << (p.is_hardware ? "[HW]" : "[SW]");
+                first = false;
+            }
+        }
+        if (first) oss << "none";
+        oss << "\n";
+    } else {
+        oss << "Encoders      : Click 'Run Probe' to run full live init test across Vulkan/VAAPI/NVENC/x264.\n";
+    }
+    return oss.str();
+}
+
+void on_run_diag_probe_clicked(GtkButton*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    st->cached_diag_report = build_diagnostic_probe_report(st, true);
+    if (st->diag_report_label) {
+        gtk_label_set_text(GTK_LABEL(st->diag_report_label), st->cached_diag_report.c_str());
+    }
+}
+
+void on_copy_diag_report_clicked(GtkButton* btn, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    st->cached_diag_report = build_diagnostic_probe_report(st, true);
+    if (st->diag_report_label) {
+        gtk_label_set_text(GTK_LABEL(st->diag_report_label), st->cached_diag_report.c_str());
+    }
+    GdkClipboard* cb = gdk_display_get_clipboard(gdk_display_get_default());
+    gdk_clipboard_set_text(cb, st->cached_diag_report.c_str());
+    gtk_button_set_label(btn, "Copied!");
+    if (st->copy_reset_timer) g_source_remove(st->copy_reset_timer);
+    st->copy_reset_timer = g_timeout_add_seconds(2, +[](gpointer ud) -> gboolean {
+        auto* s = static_cast<AppState*>(ud);
+        s->copy_reset_timer = 0;
+        if (s->drawer_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(s->drawer_rid_copy_btn), "Copy");
+        if (s->relay_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(s->relay_rid_copy_btn), "Copy ID");
+        if (s->diag_copy_btn) gtk_button_set_label(GTK_BUTTON(s->diag_copy_btn), "Copy Report");
+        return G_SOURCE_REMOVE;
+    }, st);
+}
+
+gboolean on_unattended_switch_state(GtkSwitch*, gboolean state, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->updating_unattended) return FALSE;
+    std::string unit_path = systemd_user_unit_path();
+    if (unit_path.empty()) return FALSE;
+
+    if (state) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(unit_path).parent_path(), ec);
+        std::string host_bin = (std::filesystem::path(st->exe_dir) / "ragudesk-host").string();
+        if (!std::filesystem::exists(host_bin)) host_bin = "ragudesk-host";
+
+        std::ofstream ofs(unit_path, std::ios::trunc);
+        if (ofs.is_open()) {
+            ofs << "[Unit]\n"
+                << "Description=RaguDesk Unattended Remote Host Service\n"
+                << "After=graphical-session.target\n\n"
+                << "[Service]\n"
+                << "ExecStart=" << host_bin << "\n"
+                << "Restart=on-failure\n"
+                << "RestartSec=3\n\n"
+                << "[Install]\n"
+                << "WantedBy=default.target\n";
+            ofs.close();
+            (void)std::system("systemctl --user daemon-reload >/dev/null 2>&1 && systemctl --user enable ragudesk-host.service >/dev/null 2>&1");
+        }
+    } else {
+        (void)std::system("systemctl --user disable --now ragudesk-host.service >/dev/null 2>&1");
+        std::error_code ec;
+        std::filesystem::remove(unit_path, ec);
+        (void)std::system("systemctl --user daemon-reload >/dev/null 2>&1");
+    }
+
+    if (st->settings_unattended_label) {
+        bool en = is_systemd_user_service_enabled();
+        gtk_label_set_text(GTK_LABEL(st->settings_unattended_label),
+                           en ? "Enabled (systemd --user)" : "Disabled");
+    }
+    return FALSE;
+}
+
+void on_revoke_single_client_clicked(GtkButton* btn, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    const char* cid = static_cast<const char*>(g_object_get_data(G_OBJECT(btn), "client-id"));
+    if (!cid || !*cid) return;
+    if (st->host) (void)st->host->revoke_trusted_client(cid);
+    else (void)novadesk::remove_trusted_client(cid);
+    rebuild_trusted_clients_list(st, true);
+}
+
+void rebuild_trusted_clients_list(AppState* st, bool force) {
+    if (!st) return;
+    auto tc = novadesk::list_trusted_clients();
+    std::string tstr = std::to_string(tc.size()) + (tc.size() == 1 ? " paired device" : " paired devices");
+    if (st->trusted_label) gtk_label_set_text(GTK_LABEL(st->trusted_label), tstr.c_str());
+    if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), tstr.c_str());
+
+    if (!st->settings_trusted_list_box) return;
+    std::string sig;
+    for (const auto& c : tc) {
+        sig += c.client_id + "|" + c.client_name + ";";
+    }
+    if (!force && sig == st->last_trusted_sig) return;
+    st->last_trusted_sig = sig;
+
+    while (GtkWidget* ch = gtk_widget_get_first_child(st->settings_trusted_list_box)) {
+        gtk_box_remove(GTK_BOX(st->settings_trusted_list_box), ch);
+    }
+    if (tc.empty()) {
+        gtk_widget_set_visible(st->settings_trusted_list_box, FALSE);
+        return;
+    }
+    gtk_widget_set_visible(st->settings_trusted_list_box, TRUE);
+    for (const auto& c : tc) {
+        GtkWidget* row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+        std::string short_id = (c.client_id.size() > 12) ? (c.client_id.substr(0, 12) + "…") : c.client_id;
+        std::string lbl_txt = (c.client_name.empty() ? "Unknown Device" : c.client_name) + " · " + short_id;
+        GtkWidget* lbl = gtk_label_new(lbl_txt.c_str());
+        gtk_widget_add_css_class(lbl, "mono-info");
+        gtk_widget_set_halign(lbl, GTK_ALIGN_START);
+        gtk_widget_set_hexpand(lbl, TRUE);
+        gtk_label_set_ellipsize(GTK_LABEL(lbl), PANGO_ELLIPSIZE_END);
+
+        GtkWidget* btn = gtk_button_new_with_label("Revoke");
+        gtk_widget_add_css_class(btn, "action-btn");
+        g_object_set_data_full(G_OBJECT(btn), "client-id", g_strdup(c.client_id.c_str()), g_free);
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_revoke_single_client_clicked), st);
+
+        gtk_box_append(GTK_BOX(row), lbl);
+        gtk_box_append(GTK_BOX(row), btn);
+        gtk_box_append(GTK_BOX(st->settings_trusted_list_box), row);
+    }
+}
+
 void on_revoke_paired_clicked(GtkButton*, gpointer user_data) {
     auto* st = static_cast<AppState*>(user_data);
     if (st->host) st->host->revoke_trusted_clients();
     else novadesk::clear_trusted_clients();
-    if (st->trusted_label) gtk_label_set_text(GTK_LABEL(st->trusted_label), "0 paired devices");
-    if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), "0 paired devices");
+    rebuild_trusted_clients_list(st, true);
 }
 
 void on_copy_pin_clicked(GtkButton*, gpointer user_data) {
@@ -1928,6 +2462,41 @@ void on_connect_clicked(GtkButton*, gpointer user_data) {
 
 void on_refresh_disc_clicked(GtkButton*, gpointer user_data) {
     static_cast<AppState*>(user_data)->scanner.send_probe();
+}
+
+struct StunUiResult {
+    AppState* st;
+    std::shared_ptr<std::atomic<bool>> alive;
+    std::string text;
+};
+
+void on_test_stun_clicked(GtkButton*, gpointer user_data) {
+    auto* st = static_cast<AppState*>(user_data);
+    if (st->relay_transport_label) {
+        gtk_label_set_text(GTK_LABEL(st->relay_transport_label), "Probing STUN NAT mapping...");
+    }
+    auto alive = st->alive;
+    std::thread([st, alive]() {
+        novadesk::UdpSocket sock;
+        novadesk::NatProbeResult np{};
+        if (sock.bind_any(0)) {
+            np = novadesk::probe_nat_type(sock, "stun.l.google.com", 19302,
+                                          "stun.cloudflare.com", 3478, 1500);
+        }
+        auto* ctx = new StunUiResult{
+            st, alive,
+            np.ok ? ("Public UDP: " + np.public_ip + ":" + std::to_string(np.public_port) +
+                     " — " + np.summary)
+                  : "STUN UDP unreachable (Zero-Knowledge Relay TCP/UDP bridge ready)"
+        };
+        g_idle_add(+[](gpointer p) -> gboolean {
+            std::unique_ptr<StunUiResult> res(static_cast<StunUiResult*>(p));
+            if (res->alive && res->alive->load() && res->st && res->st->relay_transport_label) {
+                gtk_label_set_text(GTK_LABEL(res->st->relay_transport_label), res->text.c_str());
+            }
+            return G_SOURCE_REMOVE;
+        }, ctx);
+    }).detach();
 }
 
 std::string to_lower_str(std::string s) {
@@ -2497,6 +3066,7 @@ gboolean on_copy_label_reset(gpointer ud) {
     st->copy_reset_timer = 0;
     if (st->drawer_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(st->drawer_rid_copy_btn), "Copy");
     if (st->relay_rid_copy_btn) gtk_button_set_label(GTK_BUTTON(st->relay_rid_copy_btn), "Copy ID");
+    if (st->diag_copy_btn) gtk_button_set_label(GTK_BUTTON(st->diag_copy_btn), "Copy Report");
     return G_SOURCE_REMOVE;
 }
 
@@ -2790,7 +3360,7 @@ gboolean on_ui_tick(gpointer user_data) {
             std::snprintf(buf, sizeof(buf), "%.1f ms", enc_ms);
             if (st->metric_enc_val) gtk_label_set_text(GTK_LABEL(st->metric_enc_val), buf);
 
-            double mbps = hs.bitrate_kbps / 1000.0;
+            double mbps = (hs.abr_target_kbps > 0 ? hs.abr_target_kbps : hs.bitrate_kbps) / 1000.0;
             std::snprintf(buf, sizeof(buf), "%.1f Mbps", mbps);
             if (st->metric_bw_val) gtk_label_set_text(GTK_LABEL(st->metric_bw_val), buf);
 
@@ -2802,6 +3372,12 @@ gboolean on_ui_tick(gpointer user_data) {
             if (st->spark_bw) gtk_widget_queue_draw(st->spark_bw);
 
             std::string cstr = hs.client_addr + (hs.encoder_name.empty() ? "" : (" · " + hs.encoder_name));
+            if (hs.zero_copy_active) cstr += " [DMA-BUF]";
+            if (hs.packet_loss_permille > 0) {
+                char lbuf[32];
+                std::snprintf(lbuf, sizeof(lbuf), " · Loss %.1f%%", hs.packet_loss_permille / 10.0);
+                cstr += lbuf;
+            }
             if (st->conn_client_sub) gtk_label_set_text(GTK_LABEL(st->conn_client_sub), cstr.c_str());
         } else {
             if (st->metric_res_val) gtk_label_set_text(GTK_LABEL(st->metric_res_val), "Standby");
@@ -2814,10 +3390,7 @@ gboolean on_ui_tick(gpointer user_data) {
         }
     }
 
-    auto tc = novadesk::list_trusted_clients();
-    std::string tstr = std::to_string(tc.size()) + (tc.size() == 1 ? " paired device" : " paired devices");
-    if (st->trusted_label) gtk_label_set_text(GTK_LABEL(st->trusted_label), tstr.c_str());
-    if (st->settings_trusted_label) gtk_label_set_text(GTK_LABEL(st->settings_trusted_label), tstr.c_str());
+    rebuild_trusted_clients_list(st, false);
 
     if (st->settings_vdisp_label) {
         if (novadesk::detect_linux_display_backend() == novadesk::LinuxDisplayBackend::Wayland) {
@@ -3454,23 +4027,52 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->host_disp_dd = gtk_drop_down_new_from_strings(disp_ptrs.data());
     gtk_box_append(GTK_BOX(disp_card), make_labeled_row("Monitor", st->host_disp_dd));
 
+    if (st->vk_hw_summary.empty()) {
+        auto vk = novadesk::probe_vulkan_gpu();
+        if (vk.vulkan_available && vk.hw_device_index >= 0) {
+            st->vk_hw_summary = "Vulkan Video · " + vk.device_name + " (";
+            std::string codecs;
+            if (vk.has_encode_h264) codecs += "H264";
+            if (vk.has_encode_hevc) codecs += (codecs.empty() ? "HEVC" : "+HEVC");
+            if (vk.has_encode_av1) codecs += (codecs.empty() ? "AV1" : "+AV1");
+            if (codecs.empty()) codecs = "Decode Only";
+            st->vk_hw_summary += codecs + (vk.has_dmabuf_import ? " · DMA-BUF)" : ")");
+        } else {
+            st->vk_hw_summary = "VAAPI / x264 (" + (vk.detail.empty() ? std::string("no Vulkan HW") : vk.detail) + ")";
+        }
+    }
+
     GtkWidget* stream_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(stream_card, "card-surface");
-    GtkWidget* sk = gtk_label_new("STREAM");
+    GtkWidget* sk = gtk_label_new("STREAM & PIPELINE v2.0");
     gtk_widget_add_css_class(sk, "section-k");
     gtk_widget_set_halign(sk, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(stream_card), sk);
 
-    const char* host_codecs[] = {"H.264 VAAPI", "HEVC VAAPI", "H.264 x264", nullptr};
-    st->host_codec_dd = gtk_drop_down_new_from_strings(host_codecs);
-    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Encoder", st->host_codec_dd));
+    st->host_hw_probe_label = gtk_label_new(st->vk_hw_summary.c_str());
+    gtk_widget_add_css_class(st->host_hw_probe_label, "mono-info");
+    gtk_label_set_ellipsize(GTK_LABEL(st->host_hw_probe_label), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Hardware Probe", st->host_hw_probe_label));
 
-    const char* fps_opts[] = {"30 FPS", "60 FPS", "75 FPS", "120 FPS", nullptr};
+    const char* preset_opts[] = {"Custom", "Desktop 4:4:4 (Crisp Text)", "Gaming ULL (120 FPS)", "Cinema 4K HDR", "WAN Saver (Opus+FEC)", nullptr};
+    st->host_preset_dd = gtk_drop_down_new_from_strings(preset_opts);
+    g_signal_connect(st->host_preset_dd, "notify::selected", G_CALLBACK(on_host_preset_changed), st);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Stream Preset", st->host_preset_dd));
+
+    const char* backend_opts[] = {"Auto (Vulkan -> VAAPI)", "Vulkan Video (RADV/ANV)", "VAAPI Hardware", "NVIDIA NVENC", "Software (x264)", nullptr};
+    st->host_backend_dd = gtk_drop_down_new_from_strings(backend_opts);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Encoder Backend", st->host_backend_dd));
+
+    const char* host_codecs[] = {"H.264", "HEVC (H.265)", "AV1 (HW/Fallback)", nullptr};
+    st->host_codec_dd = gtk_drop_down_new_from_strings(host_codecs);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Video Codec", st->host_codec_dd));
+
+    const char* fps_opts[] = {"30 FPS", "60 FPS", "75 FPS", "120 FPS", "144 FPS", nullptr};
     st->host_fps_dd = gtk_drop_down_new_from_strings(fps_opts);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_fps_dd), 1);
     gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Target FPS", st->host_fps_dd));
 
-    st->host_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 5, 60, 5);
+    st->host_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 2, 150, 1);
     gtk_range_set_value(GTK_RANGE(st->host_bitrate_scale), 15);
     gtk_widget_set_size_request(st->host_bitrate_scale, 130, -1);
     gtk_scale_set_draw_value(GTK_SCALE(st->host_bitrate_scale), FALSE);
@@ -3478,11 +4080,49 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(stream_card),
                    make_labeled_row("Bitrate (15 Mbps)", st->host_bitrate_scale, &st->host_bitrate_label));
 
+    const char* chroma_opts[] = {"YUV 4:2:0 (Fast)", "YUV 4:4:4 (Sharp Text)", nullptr};
+    st->host_chroma_dd = gtk_drop_down_new_from_strings(chroma_opts);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Chroma Format", st->host_chroma_dd));
+
+    const char* rc_opts[] = {"CBR (Low Jitter)", "VBR (Quality)", "CQP (Constant QP)", nullptr};
+    st->host_rc_dd = gtk_drop_down_new_from_strings(rc_opts);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Rate Control", st->host_rc_dd));
+
+    const char* fec_opts[] = {"Auto (Adaptive RS)", "Off (Lowest Overhead)", "Strong (WAN Protection)", nullptr};
+    st->host_fec_dd = gtk_drop_down_new_from_strings(fec_opts);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Packet FEC", st->host_fec_dd));
+
+    const char* audio_br_opts[] = {"64 kbps", "96 kbps", "128 kbps", "192 kbps", nullptr};
+    st->host_audio_bitrate_dd = gtk_drop_down_new_from_strings(audio_br_opts);
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(st->host_audio_bitrate_dd), 2);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Audio Bitrate", st->host_audio_bitrate_dd));
+
+    st->host_intra_refresh_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_intra_refresh_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_intra_refresh_switch, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Rolling Intra-Refresh", st->host_intra_refresh_switch));
+
+    st->host_hdr_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_hdr_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_hdr_switch, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("10-bit HDR (P010)", st->host_hdr_switch));
+
+    st->host_abr_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_abr_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_abr_switch, GTK_ALIGN_CENTER);
+    gtk_switch_set_active(GTK_SWITCH(st->host_abr_switch), TRUE);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Adaptive Bitrate (ABR)", st->host_abr_switch));
+
     st->host_audio_switch = gtk_switch_new();
     gtk_widget_add_css_class(st->host_audio_switch, "audio-switch");
     gtk_widget_set_valign(st->host_audio_switch, GTK_ALIGN_CENTER);
     gtk_switch_set_active(GTK_SWITCH(st->host_audio_switch), TRUE);
-    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("System Audio", st->host_audio_switch));
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("System Audio (Opus)", st->host_audio_switch));
+
+    st->host_mute_speakers_switch = gtk_switch_new();
+    gtk_widget_add_css_class(st->host_mute_speakers_switch, "audio-switch");
+    gtk_widget_set_valign(st->host_mute_speakers_switch, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(stream_card), make_labeled_row("Mute Host Speakers", st->host_mute_speakers_switch));
 
     gtk_box_append(GTK_BOX(cfg_grid), disp_card);
     gtk_box_append(GTK_BOX(cfg_grid), stream_card);
@@ -3560,18 +4200,41 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_widget_add_css_class(st->client_audio_switch, "audio-switch");
     gtk_widget_set_valign(st->client_audio_switch, GTK_ALIGN_CENTER);
     gtk_switch_set_active(GTK_SWITCH(st->client_audio_switch), TRUE);
-    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Receive Audio", st->client_audio_switch));
+    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Receive Audio (Opus)", st->client_audio_switch));
+
+    st->client_mic_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_mic_sw, "audio-switch");
+    gtk_widget_set_valign(st->client_mic_sw, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Mic Passthrough", st->client_mic_sw));
+
+    st->client_ptt_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_ptt_sw, "audio-switch");
+    gtk_widget_set_valign(st->client_ptt_sw, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Push-to-Talk (Right Alt)", st->client_ptt_sw));
+
+    st->client_mute_host_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_mute_host_sw, "audio-switch");
+    gtk_widget_set_valign(st->client_mute_host_sw, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(cleft), make_labeled_row("Mute Host Speakers", st->client_mute_host_sw));
 
     GtkWidget* cright = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-    const char* cli_codecs[] = {"H.264", "HEVC (H.265)", nullptr};
+    st->client_preset_dd = gtk_drop_down_new_from_strings(preset_opts);
+    g_signal_connect(st->client_preset_dd, "notify::selected", G_CALLBACK(on_client_preset_changed), st);
+    gtk_box_append(GTK_BOX(cright), make_labeled_row("Preset", st->client_preset_dd));
+
+    const char* cli_codecs[] = {"H.264", "HEVC (H.265)", "AV1", nullptr};
     st->client_codec_dd = gtk_drop_down_new_from_strings(cli_codecs);
     gtk_box_append(GTK_BOX(cright), make_labeled_row("Codec", st->client_codec_dd));
+
+    const char* cli_decs[] = {"Auto (Vulkan/HW)", "Vulkan Video", "VAAPI", "NVDEC", "Software", nullptr};
+    st->client_decoder_dd = gtk_drop_down_new_from_strings(cli_decs);
+    gtk_box_append(GTK_BOX(cright), make_labeled_row("Decoder", st->client_decoder_dd));
 
     st->client_fps_dd = gtk_drop_down_new_from_strings(fps_opts);
     gtk_drop_down_set_selected(GTK_DROP_DOWN(st->client_fps_dd), 1);
     gtk_box_append(GTK_BOX(cright), make_labeled_row("Target FPS", st->client_fps_dd));
 
-    st->client_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 5, 60, 5);
+    st->client_bitrate_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 2, 150, 1);
     gtk_range_set_value(GTK_RANGE(st->client_bitrate_scale), 15);
     gtk_widget_set_size_request(st->client_bitrate_scale, 130, -1);
     gtk_scale_set_draw_value(GTK_SCALE(st->client_bitrate_scale), FALSE);
@@ -3579,10 +4242,34 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(cright),
                    make_labeled_row("Bitrate (15 Mbps)", st->client_bitrate_scale, &st->client_bitrate_label));
 
-    GtkWidget* proto_lbl = gtk_label_new("Direct UDP · ChaCha20");
-    gtk_widget_add_css_class(proto_lbl, "mono-info");
-    gtk_widget_set_valign(proto_lbl, GTK_ALIGN_CENTER);
-    gtk_box_append(GTK_BOX(cright), make_labeled_row("Transport", proto_lbl));
+    const char* pacing_opts[] = {"Min Latency", "Smooth (Adaptive)", nullptr};
+    st->client_pacing_dd = gtk_drop_down_new_from_strings(pacing_opts);
+    gtk_box_append(GTK_BOX(cright), make_labeled_row("Frame Pacing", st->client_pacing_dd));
+
+    st->client_mouse_sens_scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 0.25, 3.0, 0.05);
+    gtk_range_set_value(GTK_RANGE(st->client_mouse_sens_scale), 1.0);
+    gtk_widget_set_size_request(st->client_mouse_sens_scale, 130, -1);
+    gtk_scale_set_draw_value(GTK_SCALE(st->client_mouse_sens_scale), FALSE);
+    g_signal_connect(st->client_mouse_sens_scale, "value-changed", G_CALLBACK(on_client_mouse_sens_changed), st);
+    gtk_box_append(GTK_BOX(cright),
+                   make_labeled_row("Mouse Sens (1.00x)", st->client_mouse_sens_scale, &st->client_mouse_sens_label));
+
+    GtkWidget* chroma_hdr_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    st->client_444_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_444_sw, "audio-switch");
+    gtk_widget_set_valign(st->client_444_sw, GTK_ALIGN_CENTER);
+    GtkWidget* l444 = gtk_label_new("4:4:4");
+    gtk_widget_add_css_class(l444, "field-lbl");
+    st->client_hdr_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->client_hdr_sw, "audio-switch");
+    gtk_widget_set_valign(st->client_hdr_sw, GTK_ALIGN_CENTER);
+    GtkWidget* lhdr = gtk_label_new("HDR");
+    gtk_widget_add_css_class(lhdr, "field-lbl");
+    gtk_box_append(GTK_BOX(chroma_hdr_row), l444);
+    gtk_box_append(GTK_BOX(chroma_hdr_row), st->client_444_sw);
+    gtk_box_append(GTK_BOX(chroma_hdr_row), lhdr);
+    gtk_box_append(GTK_BOX(chroma_hdr_row), st->client_hdr_sw);
+    gtk_box_append(GTK_BOX(cright), make_labeled_row("Color & HDR", chroma_hdr_row));
 
     gtk_box_append(GTK_BOX(ccols), cleft);
     gtk_box_append(GTK_BOX(ccols), cright);
@@ -3651,7 +4338,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     g_signal_connect(rid_copy, "clicked", G_CALLBACK(on_copy_remote_id_clicked), st);
     gtk_box_append(GTK_BOX(rid_mid), rid_val);
     gtk_box_append(GTK_BOX(rid_mid), rid_copy);
-    st->relay_status_label = gtk_label_new("LAN Direct UDP active. Internet P2P Relay arrives in Phase 2.");
+    st->relay_status_label = gtk_label_new("Zero-Knowledge X25519 + ChaCha20 LAN Direct & WAN Relay ready.");
     gtk_widget_add_css_class(st->relay_status_label, "subtitle");
     gtk_widget_set_halign(st->relay_status_label, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(rid_hero), rid_k);
@@ -3661,21 +4348,32 @@ void on_activate(GtkApplication* app, gpointer user_data) {
 
     GtkWidget* nat_card = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(nat_card, "card-surface");
-    GtkWidget* nat_k = gtk_label_new("NETWORK & NAT TELEMETRY");
+    GtkWidget* nat_k = gtk_label_new("NETWORK, STUN & WAN RELAY");
     gtk_widget_add_css_class(nat_k, "section-k");
     gtk_widget_set_halign(nat_k, GTK_ALIGN_START);
     gtk_box_append(GTK_BOX(nat_card), nat_k);
     st->relay_transport_label = gtk_label_new("LAN Direct UDP · Active (Port 47989 / Discovery 47988)");
     gtk_widget_add_css_class(st->relay_transport_label, "mono-info");
     gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Direct Transport", st->relay_transport_label));
-    GtkWidget* nat2 = gtk_label_new("X25519 Ephemeral + ChaCha20-Poly1305 AEAD");
+    GtkWidget* nat2 = gtk_label_new("X25519 Ephemeral + ChaCha20-Poly1305 AEAD (Zero-Knowledge)");
     gtk_widget_add_css_class(nat2, "mono-info");
     gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Encryption", nat2));
     st->relay_server_entry = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(st->relay_server_entry), "relay.ragudesk.net (Phase 2)");
+    gtk_entry_set_placeholder_text(GTK_ENTRY(st->relay_server_entry), "relay.example.com:47998");
     gtk_editable_set_width_chars(GTK_EDITABLE(st->relay_server_entry), 28);
     gtk_widget_set_size_request(st->relay_server_entry, 250, -1);
-    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Relay Endpoint (Phase 2)", st->relay_server_entry));
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("WAN Relay Endpoint", st->relay_server_entry));
+
+    st->relay_token_entry = gtk_entry_new();
+    gtk_entry_set_placeholder_text(GTK_ENTRY(st->relay_token_entry), "Optional secret --token");
+    gtk_editable_set_width_chars(GTK_EDITABLE(st->relay_token_entry), 28);
+    gtk_widget_set_size_request(st->relay_token_entry, 250, -1);
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("Relay Auth Token", st->relay_token_entry));
+
+    st->relay_stun_btn = gtk_button_new_with_label("Test STUN NAT");
+    gtk_widget_add_css_class(st->relay_stun_btn, "action-btn");
+    g_signal_connect(st->relay_stun_btn, "clicked", G_CALLBACK(on_test_stun_clicked), st);
+    gtk_box_append(GTK_BOX(nat_card), make_labeled_row("NAT Discovery (RFC 5389)", st->relay_stun_btn));
     gtk_box_append(GTK_BOX(relay_page), nat_card);
     gtk_stack_add_named(GTK_STACK(st->stack), wrap_vertical_scroll(relay_page), "relay");
 
@@ -3704,6 +4402,36 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     g_signal_connect(st->host_switch, "state-set", G_CALLBACK(on_host_switch_state), st);
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Enable Linux Host Server", st->host_switch));
 
+    bool unatt_en = is_systemd_user_service_enabled();
+    GtkWidget* unatt_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
+    st->settings_unattended_label = gtk_label_new(unatt_en ? "Enabled (systemd --user)" : "Disabled");
+    gtk_widget_add_css_class(st->settings_unattended_label, "mono-info");
+    gtk_widget_set_valign(st->settings_unattended_label, GTK_ALIGN_CENTER);
+    st->settings_unattended_sw = gtk_switch_new();
+    gtk_widget_add_css_class(st->settings_unattended_sw, "audio-switch");
+    gtk_widget_set_valign(st->settings_unattended_sw, GTK_ALIGN_CENTER);
+    st->updating_unattended = true;
+    gtk_switch_set_active(GTK_SWITCH(st->settings_unattended_sw), unatt_en ? TRUE : FALSE);
+    st->updating_unattended = false;
+    g_signal_connect(st->settings_unattended_sw, "state-set", G_CALLBACK(on_unattended_switch_state), st);
+    gtk_box_append(GTK_BOX(unatt_ctrl), st->settings_unattended_label);
+    gtk_box_append(GTK_BOX(unatt_ctrl), st->settings_unattended_sw);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Unattended Autostart Service", unatt_ctrl));
+
+    GtkWidget* ports_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    st->host_tcp_port_entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(st->host_tcp_port_entry), "47989");
+    gtk_editable_set_width_chars(GTK_EDITABLE(st->host_tcp_port_entry), 7);
+    GtkWidget* slash_lbl = gtk_label_new("TCP / UDP");
+    gtk_widget_add_css_class(slash_lbl, "mono-info");
+    st->host_udp_port_entry = gtk_entry_new();
+    gtk_editable_set_text(GTK_EDITABLE(st->host_udp_port_entry), "47990");
+    gtk_editable_set_width_chars(GTK_EDITABLE(st->host_udp_port_entry), 7);
+    gtk_box_append(GTK_BOX(ports_ctrl), st->host_tcp_port_entry);
+    gtk_box_append(GTK_BOX(ports_ctrl), slash_lbl);
+    gtk_box_append(GTK_BOX(ports_ctrl), st->host_udp_port_entry);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("Host Listen Ports", ports_ctrl));
+
     GtkWidget* s_rid = gtk_label_new(st->local_remote_id_str.c_str());
     gtk_widget_add_css_class(s_rid, "mono-info");
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Device Remote ID", s_rid));
@@ -3716,6 +4444,11 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     st->settings_vdisp_label = gtk_label_new("Checking VKMS...");
     gtk_widget_add_css_class(st->settings_vdisp_label, "mono-info");
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Virtual Display Backend", st->settings_vdisp_label));
+
+    st->settings_vk_label = gtk_label_new(st->vk_hw_summary.c_str());
+    gtk_widget_add_css_class(st->settings_vk_label, "mono-info");
+    gtk_label_set_ellipsize(GTK_LABEL(st->settings_vk_label), PANGO_ELLIPSIZE_END);
+    gtk_box_append(GTK_BOX(scard), make_labeled_row("GPU Video Pipeline", st->settings_vk_label));
 
     GtkWidget* uhid_ctrl = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
     st->settings_uhid_label = gtk_label_new("Checking...");
@@ -3748,7 +4481,75 @@ void on_activate(GtkApplication* app, gpointer user_data) {
     gtk_box_append(GTK_BOX(trust_ctrl), s_rev);
     gtk_box_append(GTK_BOX(scard), make_labeled_row("Trusted Client Pairing", trust_ctrl));
 
+    st->settings_trusted_list_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_margin_start(st->settings_trusted_list_box, 12);
+    gtk_widget_set_visible(st->settings_trusted_list_box, FALSE);
+    gtk_box_append(GTK_BOX(scard), st->settings_trusted_list_box);
+
     gtk_box_append(GTK_BOX(set_page), scard);
+
+    GtkWidget* pcard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(pcard, "card-surface");
+    GtkWidget* pk_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* pk_hdr = gtk_label_new("CLIENT PERMISSIONS (LIVE SESSION RBAC)");
+    gtk_widget_add_css_class(pk_hdr, "section-k");
+    gtk_widget_set_halign(pk_hdr, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(pk_hdr, TRUE);
+    GtkWidget* pk_full = gtk_button_new_with_label("Full Access");
+    gtk_widget_add_css_class(pk_full, "action-btn");
+    g_signal_connect(pk_full, "clicked", G_CALLBACK(on_perm_full_clicked), st);
+    GtkWidget* pk_guest = gtk_button_new_with_label("Guest Gamepad-Only");
+    gtk_widget_add_css_class(pk_guest, "action-btn");
+    g_signal_connect(pk_guest, "clicked", G_CALLBACK(on_perm_guest_clicked), st);
+    gtk_box_append(GTK_BOX(pk_row), pk_hdr);
+    gtk_box_append(GTK_BOX(pk_row), pk_full);
+    gtk_box_append(GTK_BOX(pk_row), pk_guest);
+    gtk_box_append(GTK_BOX(pcard), pk_row);
+
+    auto make_perm_sw = [&](const char* title, GtkWidget*& sw_out) {
+        sw_out = gtk_switch_new();
+        gtk_widget_add_css_class(sw_out, "audio-switch");
+        gtk_widget_set_valign(sw_out, GTK_ALIGN_CENTER);
+        gtk_switch_set_active(GTK_SWITCH(sw_out), TRUE);
+        g_signal_connect(sw_out, "notify::active", G_CALLBACK(on_perm_switch_changed), st);
+        gtk_box_append(GTK_BOX(pcard), make_labeled_row(title, sw_out));
+    };
+    make_perm_sw("Keyboard & Mouse Input", st->perm_input_sw);
+    make_perm_sw("Clipboard Sync", st->perm_clip_sw);
+    make_perm_sw("File Transfer & Explorer", st->perm_files_sw);
+    make_perm_sw("System Audio Stream", st->perm_audio_sw);
+    make_perm_sw("Microphone Passthrough", st->perm_mic_sw);
+    make_perm_sw("Gamepad & DualSense", st->perm_gp_sw);
+
+    gtk_box_append(GTK_BOX(set_page), pcard);
+
+    GtkWidget* dcard = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+    gtk_widget_add_css_class(dcard, "card-surface");
+    GtkWidget* dk_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    GtkWidget* dk_hdr = gtk_label_new("HARDWARE & PIPELINE DIAGNOSTICS (--probe)");
+    gtk_widget_add_css_class(dk_hdr, "section-k");
+    gtk_widget_set_halign(dk_hdr, GTK_ALIGN_START);
+    gtk_widget_set_hexpand(dk_hdr, TRUE);
+    GtkWidget* d_probe_btn = gtk_button_new_with_label("Run Probe");
+    gtk_widget_add_css_class(d_probe_btn, "action-btn");
+    g_signal_connect(d_probe_btn, "clicked", G_CALLBACK(on_run_diag_probe_clicked), st);
+    st->diag_copy_btn = gtk_button_new_with_label("Copy Report");
+    gtk_widget_add_css_class(st->diag_copy_btn, "primary-btn");
+    g_signal_connect(st->diag_copy_btn, "clicked", G_CALLBACK(on_copy_diag_report_clicked), st);
+    gtk_box_append(GTK_BOX(dk_row), dk_hdr);
+    gtk_box_append(GTK_BOX(dk_row), d_probe_btn);
+    gtk_box_append(GTK_BOX(dk_row), st->diag_copy_btn);
+    gtk_box_append(GTK_BOX(dcard), dk_row);
+
+    st->cached_diag_report = build_diagnostic_probe_report(st, false);
+    st->diag_report_label = gtk_label_new(st->cached_diag_report.c_str());
+    gtk_widget_add_css_class(st->diag_report_label, "mono-info");
+    gtk_label_set_selectable(GTK_LABEL(st->diag_report_label), TRUE);
+    gtk_label_set_wrap(GTK_LABEL(st->diag_report_label), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(st->diag_report_label), 0.0f);
+    gtk_box_append(GTK_BOX(dcard), st->diag_report_label);
+
+    gtk_box_append(GTK_BOX(set_page), dcard);
     gtk_stack_add_named(GTK_STACK(st->stack), wrap_vertical_scroll(set_page), "settings");
     gtk_stack_set_visible_child_name(GTK_STACK(st->stack), "devices");
 

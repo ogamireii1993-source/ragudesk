@@ -8,6 +8,10 @@ CORE_SRCS := \
 	core/audio_codec.cpp \
 	core/net_socket.cpp \
 	core/discovery.cpp \
+	core/fec.cpp \
+	core/congestion.cpp \
+	core/stun.cpp \
+	core/relay.cpp \
 	core/video_transport.cpp \
 	core/session.cpp \
 	core/trust_store.cpp \
@@ -25,25 +29,42 @@ LINUX_HOST_SRCS := \
 	platform/linux/wayland_input.cpp \
 	platform/linux/linux_backend.cpp \
 	platform/linux/linux_gamepad_host.cpp \
+	platform/linux/vulkan_dmabuf.cpp \
 	platform/linux/ffmpeg_encoder.cpp \
-	platform/linux/pulse_audio.cpp
+	platform/linux/pulse_audio.cpp \
+	platform/common/opus_codec.cpp
 
 LINUX_HOST_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_HOST_SRCS))
 
 LINUX_CLIENT_SRCS := \
+	platform/linux/vulkan_dmabuf.cpp \
 	platform/linux/ffmpeg_decoder.cpp \
 	platform/linux/pulse_audio.cpp \
 	platform/linux/linux_gamepad_client.cpp \
-	platform/linux/sdl3_client.cpp
+	platform/linux/sdl3_client.cpp \
+	platform/common/opus_codec.cpp
 
 LINUX_CLIENT_OBJS := $(patsubst %.cpp,$(OBJ)/%.o,$(LINUX_CLIENT_SRCS))
 
+HAVE_AVFILTER := $(shell pkg-config --exists libavfilter && echo 1 || echo 0)
 FFMPEG_CFLAGS := $(shell pkg-config --cflags libavcodec libavutil libswscale)
 FFMPEG_LIBS   := $(shell pkg-config --libs libavcodec libavutil libswscale)
+ifeq ($(HAVE_AVFILTER),1)
+FFMPEG_CFLAGS += -DRAGUDESK_HAVE_AVFILTER=1 $(shell pkg-config --cflags libavfilter)
+FFMPEG_LIBS   += $(shell pkg-config --libs libavfilter)
+endif
 X11_LIBS      := $(shell pkg-config --libs x11 xext xtst xfixes xrandr)
 WAYLAND_CFLAGS := $(shell pkg-config --cflags libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client xkbcommon)
 WAYLAND_LIBS   := $(shell pkg-config --libs libpipewire-0.3 gio-2.0 gio-unix-2.0 wayland-client xkbcommon)
 PULSE_LIBS    := $(shell pkg-config --libs libpulse-simple)
+HAVE_OPUS     := $(shell pkg-config --exists opus && echo 1 || echo 0)
+ifeq ($(HAVE_OPUS),1)
+OPUS_CFLAGS   := -DRAGUDESK_HAVE_OPUS=1 $(shell pkg-config --cflags opus)
+OPUS_LIBS     := $(shell pkg-config --libs opus)
+else
+OPUS_CFLAGS   :=
+OPUS_LIBS     :=
+endif
 
 HAVE_SDL3 := $(shell pkg-config --exists sdl3 && echo 1 || echo 0)
 HAVE_GTK4 := $(shell pkg-config --exists gtk4 && echo 1 || echo 0)
@@ -64,7 +85,7 @@ GTK4_CFLAGS   := $(shell pkg-config --cflags gtk4)
 GTK4_LIBS     := $(shell pkg-config --libs gtk4)
 endif
 
-ALL_TARGETS := $(BUILD)/ragudesk-host
+ALL_TARGETS := $(BUILD)/ragudesk-host $(BUILD)/ragudesk-relay
 ifeq ($(HAVE_SDL3),1)
 ALL_TARGETS += $(BUILD)/ragudesk-client
 endif
@@ -108,25 +129,33 @@ $(OBJ)/platform/linux/ffmpeg_%.o: platform/linux/ffmpeg_%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
 
+$(OBJ)/platform/linux/vulkan_dmabuf.o: platform/linux/vulkan_dmabuf.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+
 $(OBJ)/platform/linux/pulse_audio.o: platform/linux/pulse_audio.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
+$(OBJ)/platform/common/opus_codec.o: platform/common/opus_codec.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(OPUS_CFLAGS) -c $< -o $@
+
 $(OBJ)/platform/linux/sdl3_client.o: platform/linux/sdl3_client.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) $(OPUS_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/linux_host_main.o: platform/linux/linux_host_main.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $(OPUS_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/linux_client_main.o: platform/linux/linux_client_main.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(SDL3_CFLAGS) $(FFMPEG_CFLAGS) $(OPUS_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/linux/gtk4_app.o: platform/linux/gtk4_app.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(GTK4_CFLAGS) $(FFMPEG_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(GTK4_CFLAGS) $(FFMPEG_CFLAGS) $(OPUS_CFLAGS) -c $< -o $@
 
 $(OBJ)/platform/windows/win_usbip_dualsense.o: platform/windows/win_usbip_dualsense.cpp
 	@mkdir -p $(dir $@)
@@ -134,15 +163,19 @@ $(OBJ)/platform/windows/win_usbip_dualsense.o: platform/windows/win_usbip_dualse
 
 $(BUILD)/ragudesk-host: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/linux_host_main.o
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
+
+$(BUILD)/ragudesk-relay: $(CORE_OBJS) relay/relay_main.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
 
 $(BUILD)/ragudesk-client: $(CORE_OBJS) $(LINUX_CLIENT_OBJS) $(OBJ)/platform/linux/linux_client_main.o
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(SDL3_LIBS) $(FFMPEG_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(SDL3_LIBS) $(FFMPEG_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
 
 $(BUILD)/ragudesk: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/gtk4_app.o
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(GTK4_LIBS) $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
 
 $(BUILD)/ragudesk-test-dualsense: tests/test_dualsense_live.cpp
 	@mkdir -p $(BUILD)
@@ -162,7 +195,7 @@ $(BUILD)/test_gamepad: $(CORE_OBJS) tests/test_gamepad.cpp
 
 $(BUILD)/test_wayland_backend: $(CORE_OBJS) $(LINUX_HOST_OBJS) tests/test_wayland_backend.cpp
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
 
 $(BUILD)/test_linux_gamepad: $(CORE_OBJS) $(OBJ)/platform/linux/linux_gamepad_host.o $(OBJ)/platform/linux/linux_gamepad_client.o tests/test_linux_gamepad.cpp
 	@mkdir -p $(BUILD)
@@ -170,17 +203,29 @@ $(BUILD)/test_linux_gamepad: $(CORE_OBJS) $(OBJ)/platform/linux/linux_gamepad_ho
 
 $(BUILD)/test_loopback_bench: $(CORE_OBJS) $(LINUX_HOST_OBJS) $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_loopback_bench.cpp
 	@mkdir -p $(BUILD)
-	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS)
+	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
 
 $(BUILD)/test_usbip_dualsense: $(CORE_OBJS) $(OBJ)/platform/windows/win_usbip_dualsense.o tests/test_usbip_dualsense.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BUILD)/test_encoder_cascade: $(CORE_OBJS) $(OBJ)/platform/linux/ffmpeg_encoder.o $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_encoder_cascade.cpp
+$(BUILD)/test_v2_core: $(CORE_OBJS) tests/test_v2_core.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+$(BUILD)/test_encoder_cascade: $(CORE_OBJS) $(OBJ)/platform/linux/vulkan_dmabuf.o $(OBJ)/platform/linux/ffmpeg_encoder.o $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_encoder_cascade.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS)
 
-TEST_BINS := $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_encoder_cascade $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
+$(BUILD)/test_v2_audio: $(CORE_OBJS) $(OBJ)/platform/common/opus_codec.o tests/test_v2_audio.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $(OPUS_CFLAGS) $^ -o $@ $(OPUS_LIBS)
+
+$(BUILD)/test_v2_relay: $(CORE_OBJS) tests/test_v2_relay.cpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $^ -o $@
+
+TEST_BINS := $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_v2_core $(BUILD)/test_v2_audio $(BUILD)/test_v2_relay $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_encoder_cascade $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
 ifeq ($(HAVE_SDL3),1)
 TEST_BINS += $(BUILD)/test_linux_gamepad
 endif
@@ -188,6 +233,9 @@ endif
 tests: check-core-portable $(TEST_BINS)
 	./$(BUILD)/test_crypto
 	./$(BUILD)/test_transport
+	./$(BUILD)/test_v2_core
+	./$(BUILD)/test_v2_audio
+	./$(BUILD)/test_v2_relay
 	./$(BUILD)/test_gamepad
 	./$(BUILD)/test_usbip_dualsense
 	./$(BUILD)/test_encoder_cascade

@@ -2,6 +2,7 @@
 
 #import <Cocoa/Cocoa.h>
 #include "../../core/protocol.hpp"
+#include "../../core/relay.hpp"
 #include <string>
 
 namespace novadesk {
@@ -14,6 +15,11 @@ struct MacConnectOptions {
     std::string client_id;
     std::string trusted_token;
     bool request_pair = true;
+    std::string relay_server;
+    uint16_t relay_port = kRelayTcpPort;
+    std::string relay_token;
+    std::string remote_id;
+    bool force_relay = false;
 };
 } // namespace novadesk
 

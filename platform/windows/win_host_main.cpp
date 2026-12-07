@@ -7,6 +7,8 @@
 
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
+#include "../../core/relay.hpp"
+#include "../common/opus_codec.hpp"
 #include "win_clipboard.hpp"
 #include "win_dxgi_capture.hpp"
 #include "win_gamepad_host.hpp"
@@ -43,18 +45,61 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 }
 
 void print_help() {
-    std::cout << "RaguDesk 1.3 Windows Native Host (DXGI + Media Foundation + WASAPI)\n"
+    std::cout << "RaguDesk 2.0 Windows Native Host (DXGI + Media Foundation + WASAPI + WAN Relay)\n"
               << "Usage: ragudesk-host [options]\n"
+              << "  --probe                 Probe DXGI displays, VDD, MF encoders, Vulkan & gamepads\n"
               << "  --pin <6digits|random>  Set host PIN (default: persistent saved PIN)\n"
               << "  --port <port>           Control TCP port (default 47989, UDP = port+1)\n"
               << "  --fps <30..144>         Target FPS (default 60)\n"
               << "  --bitrate <Mbps>        Target bitrate in Mbps (default 15)\n"
-              << "  --codec <h264|hevc|sw>  Video codec (default h264; sw forces software MFT)\n"
+              << "  --codec <h264|hevc|av1|sw> Video codec (default h264; sw forces software MFT)\n"
+              << "  --relay <host[:port]>   Register on Zero-Knowledge WAN relay\n"
+              << "  --relay-token <secret>  Relay server authentication token\n"
               << "  --display <idx>         Monitor index (default 0)\n"
               << "  --res <WxH>             Override capture resolution (e.g. 1920x1080)\n"
               << "  --no-audio              Disable WASAPI loopback audio\n"
               << "  --no-encrypt            Disable X25519 + ChaCha20-Poly1305 encryption\n"
               << "  -h, --help              Show this help\n";
+}
+
+int run_probe() {
+    novadesk::WinDxgiCapture cap;
+    auto disps = cap.list_displays();
+    auto vdd = novadesk::WinDxgiCapture::query_vdd_status();
+    auto mf_encs = novadesk::probe_win_mf_encoders();
+    std::string vk_info;
+    (void)novadesk::probe_win_vulkan_runtime(vk_info);
+    auto drv = novadesk::WinGamepadHost::query_driver_status();
+    novadesk::WinDualSenseHapticAudio ds_haptic;
+    bool ds_open = ds_haptic.open("");
+    std::string ds_dev = ds_haptic.device_name();
+    ds_haptic.close();
+
+    auto codec_str = [](novadesk::VideoCodec c) -> const char* {
+        if (c == novadesk::VideoCodec::HEVC) return "HEVC";
+        if (c == novadesk::VideoCodec::AV1) return "AV1";
+        return "H264";
+    };
+
+    std::cout << "=== RaguDesk v2.0 Windows Host Probe ===\n";
+    std::cout << "OS            : Windows x64 (DXGI + Media Foundation + WASAPI)\n";
+    std::cout << "Vulkan Runtime: " << vk_info << "\n";
+    std::cout << "VDD Driver    : " << (vdd.detected ? (vdd.driver_name + " (display=" + std::to_string(vdd.display_index) + ")") : "none") << "\n";
+    std::cout << "Gamepads      : usbip-win2=" << (drv.usbip_win2_installed ? "Installed" : "Missing")
+              << " | ViGEmBus=" << (drv.vigem_installed ? "Installed" : "Missing") << "\n";
+    std::cout << "DualSense 4ch : " << (ds_open ? ds_dev : "not attached") << "\n";
+    std::cout << "Displays      : " << disps.size() << "\n";
+    for (size_t i = 0; i < disps.size(); ++i) {
+        std::cout << "  [" << i << "] " << disps[i].name << " " << disps[i].width << "x" << disps[i].height
+                  << "@" << disps[i].refresh_hz << "Hz" << (disps[i].is_primary ? " (primary)" : "") << "\n";
+    }
+    std::cout << "Media Foundation Encoders (" << mf_encs.size() << "):\n";
+    for (const auto& e : mf_encs) {
+        std::cout << "  - " << e.name << " [" << codec_str(e.codec) << ", "
+                  << (e.hardware ? "HW" : "SW") << "] : " << (e.ready ? "READY" : "unavailable") << "\n";
+    }
+    std::cout << "========================================\n";
+    return 0;
 }
 
 } // namespace
@@ -68,9 +113,12 @@ int main(int argc, char** argv) {
     opts.os_name = "windows";
     opts.virtual_display_mode = 0;
 
+    bool probe_only = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--pin" && i + 1 < argc) {
+        if (arg == "--probe") {
+            probe_only = true;
+        } else if (arg == "--pin" && i + 1 < argc) {
             std::string p = argv[++i];
             if (p != "random") opts.pin = p;
         } else if (arg == "--port" && i + 1 < argc) {
@@ -98,12 +146,18 @@ int main(int argc, char** argv) {
             std::string c = argv[++i];
             if (c == "hevc") {
                 opts.default_codec = novadesk::VideoCodec::HEVC;
+            } else if (c == "av1") {
+                opts.default_codec = novadesk::VideoCodec::AV1;
             } else if (c == "sw" || c == "x264") {
                 opts.default_codec = novadesk::VideoCodec::H264;
                 opts.prefer_hw = false;
             } else {
                 opts.default_codec = novadesk::VideoCodec::H264;
             }
+        } else if (arg == "--relay" && i + 1 < argc) {
+            novadesk::parse_host_port(argv[++i], novadesk::kRelayTcpPort, opts.relay_server, opts.relay_port);
+        } else if (arg == "--relay-token" && i + 1 < argc) {
+            opts.relay_token = argv[++i];
         } else if (arg == "--no-audio") {
             opts.enable_audio = false;
         } else if (arg == "--no-encrypt") {
@@ -113,6 +167,12 @@ int main(int argc, char** argv) {
             if (com_init) CoUninitialize();
             return 0;
         }
+    }
+
+    if (probe_only) {
+        int rc = run_probe();
+        if (com_init) CoUninitialize();
+        return rc;
     }
 
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
@@ -127,6 +187,7 @@ int main(int argc, char** argv) {
     novadesk::HostEngine engine(std::move(cap), std::move(enc),
                                 std::move(inp), std::move(aud),
                                 std::move(clip));
+    engine.set_audio_encoder(std::make_unique<novadesk::OpusAudioEncoder>());
     engine.on_log = [](const std::string& m) {
         std::cout << "[RaguDesk-Host] " << m << std::endl;
     };
@@ -146,7 +207,7 @@ int main(int argc, char** argv) {
     auto ips = novadesk::get_local_lan_ips();
     auto drv = novadesk::WinGamepadHost::query_driver_status();
     std::cout << "\n=============================================\n"
-              << "  RaguDesk 1.3 Windows Host Ready (Native)\n"
+              << "  RaguDesk 2.0 Windows Host Ready (Native)\n"
               << "=============================================\n"
               << "  Hostname : " << novadesk::get_local_hostname() << "\n"
               << "  LAN IP   : " << (ips.empty() ? "127.0.0.1" : ips[0]) << "\n"

@@ -3,9 +3,16 @@
 #include "../interfaces.hpp"
 
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace novadesk {
+
+struct WinVddStatus {
+    bool detected = false;
+    std::string driver_name;
+    int display_index = -1;
+};
 
 class WinDxgiCapture : public IScreenCapture {
 public:
@@ -14,6 +21,9 @@ public:
 
     WinDxgiCapture(const WinDxgiCapture&) = delete;
     WinDxgiCapture& operator=(const WinDxgiCapture&) = delete;
+
+    static WinVddStatus query_vdd_status();
+    bool select_virtual_display(bool prefer_virtual);
 
     std::vector<RemoteDisplayInfo> list_displays() override;
     bool select_display(uint16_t index) override;

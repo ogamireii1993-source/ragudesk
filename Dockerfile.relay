@@ -1,0 +1,28 @@
+# Multi-stage zero-dependency build for RaguDesk Zero-Knowledge WAN Relay
+FROM debian:bookworm-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    g++ make && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY core/ ./core/
+COPY relay/ ./relay/
+
+RUN g++ -std=c++20 -O3 -Wall -Wextra -pthread -I. \
+    core/crypto.cpp core/audio_codec.cpp core/net_socket.cpp \
+    core/discovery.cpp core/fec.cpp core/congestion.cpp \
+    core/stun.cpp core/relay.cpp core/video_transport.cpp \
+    core/session.cpp core/trust_store.cpp core/usbip_tunnel.cpp \
+    core/host_engine.cpp relay/relay_main.cpp \
+    -o /ragudesk-relay
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++6 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --from=builder /ragudesk-relay /usr/local/bin/ragudesk-relay
+
+EXPOSE 47998/tcp
+EXPOSE 47999/udp
+
+ENTRYPOINT ["/usr/local/bin/ragudesk-relay"]
+CMD ["--bind", "0.0.0.0", "--tcp-port", "47998", "--udp-port", "47999"]

@@ -17,25 +17,53 @@ struct CapturedFrame {
     uint32_t stride = 0;
     uint64_t capture_ts_us = 0;
     const uint8_t* bgra_data = nullptr; // Valid until next capture_frame() call
+    // Optional zero-copy DMA-BUF descriptor (Linux Wayland PipeWire -> Vulkan)
+    int dmabuf_fd = -1;
+    uint32_t drm_format = 0;
+    uint64_t drm_modifier = 0;
+    uint32_t dmabuf_offset = 0;
+    uint32_t dmabuf_stride = 0;
+    uint32_t dmabuf_size = 0;
+};
+
+struct VideoEncodeConfig {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t fps = 60;
+    uint32_t bitrate_kbps = 15000;
+    VideoCodec codec = VideoCodec::H264;
+    bool prefer_hw = true;
+    ChromaFormat chroma = ChromaFormat::YUV420;
+    ColorDepth color_depth = ColorDepth::BIT8_SDR;
+    EncoderBackendPref backend_pref = EncoderBackendPref::AUTO;
+    RateControlMode rc_mode = RateControlMode::CBR;
+    bool intra_refresh = false;
+    StreamPreset preset = StreamPreset::CUSTOM;
 };
 
 struct EncodedPacket {
-    std::vector<uint8_t> data; // Annex-B bitstream with inline SPS/PPS(/VPS) on IDR
+    std::vector<uint8_t> data; // Annex-B / AV1 OBU bitstream with inline parameter headers on IDR
     bool is_keyframe = false;
     VideoCodec codec = VideoCodec::H264;
     uint64_t capture_ts_us = 0;
+    ChromaFormat chroma = ChromaFormat::YUV420;
+    ColorDepth color_depth = ColorDepth::BIT8_SDR;
+    bool intra_refresh = false;
 };
 
 struct DecodedFrame {
     uint32_t width = 0;
     uint32_t height = 0;
-    bool is_nv12 = true; // true = NV12 (2 planes: Y, UV), false = YUV420P (3 planes: Y, U, V)
+    bool is_nv12 = true; // true = NV12/P010 (2 planes: Y, UV), false = YUV420P/YUV444P (3 planes: Y, U, V)
     std::vector<uint8_t> y;
     std::vector<uint8_t> u; // Also holds interleaved UV when is_nv12 == true
     std::vector<uint8_t> v;
     uint32_t y_stride = 0;
     uint32_t u_stride = 0;
     uint32_t v_stride = 0;
+    ChromaFormat chroma = ChromaFormat::YUV420;
+    ColorDepth color_depth = ColorDepth::BIT8_SDR;
+    bool is_hw_vulkan = false;
 };
 
 struct CursorImage {
@@ -78,6 +106,8 @@ public:
     virtual bool has_virtual_display() const { return false; }
     virtual std::string virtual_display_backend_name() const { return "none"; }
     virtual void end_session() {}
+    // When enabled and a DMA-BUF frame is captured uncropped, capture backends may skip CPU mmap/conversion.
+    virtual void set_zero_copy_consumer(bool enabled) { (void)enabled; }
 };
 
 class IVideoEncoder {
@@ -85,8 +115,16 @@ public:
     virtual ~IVideoEncoder() = default;
     virtual bool init(uint32_t width, uint32_t height, uint32_t fps,
                       uint32_t bitrate_kbps, VideoCodec codec, bool prefer_hw = true) = 0;
+    virtual bool init(const VideoEncodeConfig& cfg) {
+        return init(cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.codec, cfg.prefer_hw);
+    }
     virtual bool encode(const CapturedFrame& frame, EncodedPacket& out_pkt) = 0;
     virtual void force_keyframe() = 0;
+    virtual bool set_bitrate(uint32_t bitrate_kbps) {
+        (void)bitrate_kbps;
+        return false;
+    }
+    virtual bool is_zero_copy() const { return false; }
     virtual std::string name() const = 0;
     virtual VideoCodec codec() const = 0;
 };
@@ -95,6 +133,10 @@ class IVideoDecoder {
 public:
     virtual ~IVideoDecoder() = default;
     virtual bool init(VideoCodec codec) = 0;
+    virtual bool init(VideoCodec codec, DecoderBackendPref pref) {
+        (void)pref;
+        return init(codec);
+    }
     virtual bool decode(const uint8_t* data, size_t len, DecodedFrame& out_frame) = 0;
     virtual std::string name() const = 0;
 };
@@ -116,6 +158,23 @@ public:
     virtual ~IAudioCapture() = default;
     virtual bool init(uint32_t sample_rate = 48000, uint8_t channels = 2) = 0;
     virtual bool read_frames(int16_t* pcm_out, size_t frame_count) = 0;
+    virtual void set_host_speakers_muted(bool muted) { (void)muted; }
+    virtual void close() = 0;
+};
+
+class IMicCapture {
+public:
+    virtual ~IMicCapture() = default;
+    virtual bool init(uint32_t sample_rate = 48000, uint8_t channels = 1) = 0;
+    virtual bool read_frames(int16_t* pcm_out, size_t frame_count) = 0;
+    virtual void close() = 0;
+};
+
+class IMicSink {
+public:
+    virtual ~IMicSink() = default;
+    virtual bool init(uint32_t sample_rate = 48000, uint8_t channels = 1) = 0;
+    virtual bool write_frames(const int16_t* pcm_in, size_t frame_count) = 0;
     virtual void close() = 0;
 };
 
@@ -124,6 +183,26 @@ public:
     virtual ~IAudioPlayback() = default;
     virtual bool init(uint32_t sample_rate = 48000, uint8_t channels = 2) = 0;
     virtual bool write_frames(const int16_t* pcm_in, size_t frame_count) = 0;
+    virtual void close() = 0;
+};
+
+class IAudioPacketEncoder {
+public:
+    virtual ~IAudioPacketEncoder() = default;
+    virtual AudioCodec codec() const = 0;
+    virtual bool init(uint32_t sample_rate, uint8_t channels, uint32_t bitrate_kbps, bool voice_mode = false) = 0;
+    virtual bool set_bitrate(uint32_t bitrate_kbps) = 0;
+    virtual bool encode(const int16_t* pcm_in, size_t frame_count, std::vector<uint8_t>& out_packet) = 0;
+    virtual void close() = 0;
+};
+
+class IAudioPacketDecoder {
+public:
+    virtual ~IAudioPacketDecoder() = default;
+    virtual AudioCodec codec() const = 0;
+    virtual bool init(uint32_t sample_rate, uint8_t channels) = 0;
+    virtual bool decode(const uint8_t* data, size_t len, size_t frame_count, std::vector<int16_t>& out_pcm) = 0;
+    virtual bool decode_plc(size_t frame_count, std::vector<int16_t>& out_pcm) = 0;
     virtual void close() = 0;
 };
 

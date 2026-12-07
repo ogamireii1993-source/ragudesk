@@ -1,4 +1,5 @@
 #include "wayland_capture.hpp"
+#include "vulkan_dmabuf.hpp"
 #include "x11_capture.hpp"
 
 extern "C" {
@@ -8,6 +9,7 @@ extern "C" {
 #include <spa/param/video/format-utils.h>
 #include <spa/param/video/raw-utils.h>
 #include <spa/pod/builder.h>
+#include <spa/pod/iter.h>
 #include <wayland-client.h>
 #include <X11/Xlib.h>
 #include <X11/extensions/Xfixes.h>
@@ -42,6 +44,23 @@ uint64_t now_us() {
 void ensure_pw_init() {
     static std::once_flag once;
     std::call_once(once, []() { pw_init(nullptr, nullptr); });
+}
+
+constexpr uint32_t drm_fourcc(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+uint32_t spa_format_to_drm_fourcc(uint32_t spa_fmt) {
+    switch (spa_fmt) {
+        case 7:  return drm_fourcc('X', 'R', '2', '4'); // BGRx -> XRGB8888
+        case 12: return drm_fourcc('A', 'R', '2', '4'); // BGRA -> ARGB8888
+        case 8:  return drm_fourcc('X', 'B', '2', '4'); // RGBx -> XBGR8888
+        case 11: return drm_fourcc('A', 'B', '2', '4'); // RGBA -> ABGR8888
+        default: return 0;
+    }
 }
 
 bool find_executable_in_path(const char* name) {
@@ -376,7 +395,11 @@ void pw_on_process(void* userdata) {
     if (self) self->on_pw_process();
 }
 
-const spa_pod* build_format_pod(spa_pod_builder* b) {
+const spa_pod* build_format_pod_ex(spa_pod_builder* b,
+                                   bool with_dmabuf_modifiers,
+                                   bool fixate_modifier,
+                                   uint64_t fixated_modifier,
+                                   const std::vector<uint64_t>* offered_mods) {
     spa_pod_frame obj_f{};
     spa_pod_builder_push_object(b, &obj_f, SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat);
     spa_pod_builder_add(b,
@@ -394,6 +417,35 @@ const spa_pod* build_format_pod(spa_pod_builder* b) {
     spa_pod_builder_id(b, SPA_VIDEO_FORMAT_RGBx);
     spa_pod_builder_id(b, SPA_VIDEO_FORMAT_RGBA);
     spa_pod_builder_pop(b, &fmt_f);
+
+    if (with_dmabuf_modifiers) {
+        if (fixate_modifier) {
+            spa_pod_builder_prop(b, SPA_FORMAT_VIDEO_modifier, SPA_POD_PROP_FLAG_MANDATORY);
+            spa_pod_builder_long(b, static_cast<int64_t>(fixated_modifier));
+        } else {
+            spa_pod_frame mod_f{};
+            spa_pod_builder_prop(
+                b, SPA_FORMAT_VIDEO_modifier,
+                SPA_POD_PROP_FLAG_MANDATORY | SPA_POD_PROP_FLAG_DONT_FIXATE);
+            spa_pod_builder_push_choice(b, &mod_f, SPA_CHOICE_Enum, 0);
+            std::vector<uint64_t> mods;
+            if (offered_mods && !offered_mods->empty()) {
+                mods = *offered_mods;
+            } else {
+                mods = query_vulkan_drm_modifiers(0);
+                // Always include LINEAR (0) first and INVALID as last-resort implicit modifier
+                if (std::find(mods.begin(), mods.end(), 0ULL) == mods.end()) {
+                    mods.insert(mods.begin(), 0ULL);
+                }
+                mods.push_back(0x00FFFFFFFFFFFFFFULL);
+            }
+            spa_pod_builder_long(b, static_cast<int64_t>(mods.front()));
+            for (uint64_t m : mods) {
+                spa_pod_builder_long(b, static_cast<int64_t>(m));
+            }
+            spa_pod_builder_pop(b, &mod_f);
+        }
+    }
 
     // Resolution range
     spa_pod_frame size_f{};
@@ -425,6 +477,28 @@ const spa_pod* build_format_pod(spa_pod_builder* b) {
     spa_pod_builder_pop(b, &maxfps_f);
 
     return static_cast<const spa_pod*>(spa_pod_builder_pop(b, &obj_f));
+}
+
+std::vector<uint64_t> extract_offered_modifiers(const spa_pod_prop* mod_prop) {
+    std::vector<uint64_t> out;
+    if (!mod_prop) return out;
+    if (spa_pod_is_choice(&mod_prop->value)) {
+        uint32_t n_vals = 0, choice = 0;
+        const spa_pod* child = spa_pod_get_values(&mod_prop->value, &n_vals, &choice);
+        if (child && child->type == SPA_TYPE_Long && n_vals > 0) {
+            const int64_t* vals = static_cast<const int64_t*>(SPA_POD_CONTENTS(struct spa_pod_choice, &mod_prop->value));
+            for (uint32_t i = 0; i < n_vals; ++i) {
+                uint64_t m = static_cast<uint64_t>(vals[i]);
+                if (std::find(out.begin(), out.end(), m) == out.end()) out.push_back(m);
+            }
+        }
+    } else {
+        int64_t v = 0;
+        if (spa_pod_get_long(&mod_prop->value, &v) >= 0) {
+            out.push_back(static_cast<uint64_t>(v));
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -648,12 +722,17 @@ bool WaylandScreenCapture::select_display(uint16_t index) {
 void WaylandScreenCapture::end_session() {
     std::lock_guard<std::mutex> lk(state_mu_);
     cursor_hidden_sent_ = false;
+    zero_copy_consumer_.store(false, std::memory_order_relaxed);
     if (pw_loop_ && pw_stream_ && !paused_) {
         pw_thread_loop_lock(pw_loop_);
         pw_stream_set_active(pw_stream_, false);
         pw_thread_loop_unlock(pw_loop_);
         paused_ = true;
     }
+}
+
+void WaylandScreenCapture::set_zero_copy_consumer(bool enabled) {
+    zero_copy_consumer_.store(enabled, std::memory_order_release);
 }
 
 void WaylandScreenCapture::stop_pipewire() {
@@ -704,6 +783,17 @@ void WaylandScreenCapture::stop_pipewire() {
     }
     delete hook;
     delete ev;
+    {
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        if (ready_dmabuf_fd_ >= 0) {
+            ::close(ready_dmabuf_fd_);
+            ready_dmabuf_fd_ = -1;
+        }
+        if (deliver_dmabuf_fd_ >= 0) {
+            ::close(deliver_dmabuf_fd_);
+            deliver_dmabuf_fd_ = -1;
+        }
+    }
     stream_ready_ = false;
     stream_broken_ = false;
 }
@@ -823,14 +913,16 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
         stream_broken_ = false;
     }
 
-    uint8_t pod_buf[1024];
+    uint8_t pod_buf[2048];
     spa_pod_builder b{};
     spa_pod_builder_init(&b, pod_buf, sizeof(pod_buf));
-    const spa_pod* params[1] = {build_format_pod(&b)};
+    const spa_pod* params[2] = {
+        build_format_pod_ex(&b, true, false, 0, nullptr),
+        build_format_pod_ex(&b, false, false, 0, nullptr),
+    };
 
-    pw_stream_flags flags = static_cast<pw_stream_flags>(
-        PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS);
-    int rc = pw_stream_connect(stream, PW_DIRECTION_INPUT, pstream.node_id, flags, params, 1);
+    pw_stream_flags flags = PW_STREAM_FLAG_AUTOCONNECT;
+    int rc = pw_stream_connect(stream, PW_DIRECTION_INPUT, pstream.node_id, flags, params, 2);
     if (rc < 0) {
         {
             std::lock_guard<std::mutex> lk(state_mu_);
@@ -877,10 +969,44 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
     spa_video_info_raw info{};
     if (spa_format_video_raw_parse(param, &info) < 0) return;
 
+    pw_stream* stream = pw_stream_;
+    const spa_pod_prop* mod_prop = spa_pod_find_prop(param, nullptr, SPA_FORMAT_VIDEO_modifier);
+    if (mod_prop && (mod_prop->flags & SPA_POD_PROP_FLAG_DONT_FIXATE) != 0 && stream) {
+        std::vector<uint64_t> offered = extract_offered_modifiers(mod_prop);
+        std::vector<uint64_t> vk_mods = query_vulkan_drm_modifiers(0);
+        uint64_t chosen = 0x00FFFFFFFFFFFFFFULL;
+        if (std::find(offered.begin(), offered.end(), 0ULL) != offered.end()) {
+            chosen = 0ULL; // DRM_FORMAT_MOD_LINEAR is always safest single-plane modifier
+        } else {
+            for (uint64_t vm : vk_mods) {
+                if (std::find(offered.begin(), offered.end(), vm) != offered.end()) {
+                    chosen = vm;
+                    break;
+                }
+            }
+            if (chosen == 0x00FFFFFFFFFFFFFFULL && !offered.empty()) {
+                chosen = offered.front();
+            }
+        }
+        uint8_t fbuf[2048];
+        spa_pod_builder fb{};
+        spa_pod_builder_init(&fb, fbuf, sizeof(fbuf));
+        const spa_pod* fix_params[2] = {
+            build_format_pod_ex(&fb, true, true, chosen, nullptr),
+            build_format_pod_ex(&fb, false, false, 0, nullptr),
+        };
+        pw_stream_update_params(stream, fix_params, 2);
+        return;
+    }
+
+    bool has_dmabuf = (mod_prop != nullptr);
+    dmabuf_negotiated_.store(has_dmabuf, std::memory_order_release);
+
     if (info.size.width > 0 && info.size.height > 0) {
         std::lock_guard<std::mutex> lk(frame_mu_);
         bool size_changed = (neg_w_ != info.size.width || neg_h_ != info.size.height);
         neg_format_ = static_cast<uint32_t>(info.format);
+        neg_drm_modifier_ = has_dmabuf ? info.modifier : 0x00FFFFFFFFFFFFFFULL;
         neg_w_ = info.size.width;
         neg_h_ = info.size.height;
         if (size_changed || frame_w_ == 0 || frame_h_ == 0) {
@@ -893,18 +1019,18 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         }
     }
 
-    pw_stream* stream = pw_stream_;
     if (stream && info.size.width > 0 && info.size.height > 0) {
         uint8_t buf[768];
         spa_pod_builder b{};
         spa_pod_builder_init(&b, buf, sizeof(buf));
 
         const int32_t min_stride = static_cast<int32_t>(info.size.width * 4u);
-        const int32_t max_stride = min_stride + 4096;
+        const int32_t max_stride =
+            has_dmabuf ? std::max<int32_t>(min_stride * 2, min_stride + 4096) : (min_stride + 4096);
         const int32_t min_size = static_cast<int32_t>(
             std::min<int64_t>(INT32_MAX, static_cast<int64_t>(min_stride) * info.size.height));
-        const int32_t max_size = static_cast<int32_t>(
-            std::min<int64_t>(INT32_MAX, static_cast<int64_t>(max_stride) * info.size.height));
+        const int32_t max_size = static_cast<int32_t>(std::min<int64_t>(
+            INT32_MAX, static_cast<int64_t>(max_stride) * info.size.height * (has_dmabuf ? 2 : 1)));
 
         spa_pod_frame bf{};
         spa_pod_builder_push_object(&b, &bf, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers);
@@ -942,7 +1068,10 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         spa_pod_frame bf_dt{};
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_dataType, 0);
         spa_pod_builder_push_choice(&b, &bf_dt, SPA_CHOICE_Flags, 0);
-        spa_pod_builder_int(&b, (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+        int32_t dtype_mask = has_dmabuf
+                                 ? ((1 << SPA_DATA_DmaBuf) | (1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr))
+                                 : ((1 << SPA_DATA_MemFd) | (1 << SPA_DATA_MemPtr));
+        spa_pod_builder_int(&b, dtype_mask);
         spa_pod_builder_pop(&b, &bf_dt);
         const spa_pod* p_buffers = static_cast<const spa_pod*>(spa_pod_builder_pop(&b, &bf));
 
@@ -980,53 +1109,114 @@ void WaylandScreenCapture::on_pw_process() {
     }
 
     spa_data* d = &sbuf->datas[0];
+    uint32_t full_w = 0, full_h = 0, fmt = 0;
+    {
+        std::lock_guard<std::mutex> lk(frame_mu_);
+        full_w = neg_w_;
+        full_h = neg_h_;
+        fmt = neg_format_;
+    }
+
+    uint32_t crop_x = 0, crop_y = 0, crop_w = full_w, crop_h = full_h;
+    if (full_w > 0 && full_h > 0) {
+        if (auto* crop = static_cast<spa_meta_region*>(
+                spa_buffer_find_meta_data(sbuf, SPA_META_VideoCrop, sizeof(spa_meta_region)))) {
+            if (crop->region.size.width > 0 && crop->region.size.height > 0 &&
+                crop->region.position.x >= 0 && crop->region.position.y >= 0 &&
+                static_cast<uint32_t>(crop->region.position.x) + crop->region.size.width <= full_w &&
+                static_cast<uint32_t>(crop->region.position.y) + crop->region.size.height <= full_h) {
+                crop_x = static_cast<uint32_t>(crop->region.position.x);
+                crop_y = static_cast<uint32_t>(crop->region.position.y);
+                crop_w = crop->region.size.width;
+                crop_h = crop->region.size.height;
+            }
+        }
+    }
+
+    uint32_t stride = (d->chunk && d->chunk->stride > 0)
+                          ? static_cast<uint32_t>(d->chunk->stride)
+                          : (full_w * 4);
+    uint32_t next_drm_fmt = spa_format_to_drm_fourcc(fmt);
+    bool dmabuf_uncropped = (d->type == SPA_DATA_DmaBuf && d->fd >= 0 &&
+                             next_drm_fmt != 0 && full_w > 0 && full_h > 0 &&
+                             stride >= full_w * 4 &&
+                             crop_x == 0 && crop_y == 0 && crop_w == full_w && crop_h == full_h);
+
+    size_t dmabuf_bytes = d->maxsize;
+    if (d->type == SPA_DATA_DmaBuf && d->fd >= 0 && full_w > 0 && full_h > 0) {
+        const size_t min_bytes =
+            static_cast<size_t>(stride) * full_h + (d->chunk ? d->chunk->offset : 0u);
+        if (dmabuf_bytes < min_bytes) {
+            off_t sz = ::lseek(static_cast<int>(d->fd), 0, SEEK_END);
+            if (sz > 0) {
+                dmabuf_bytes = static_cast<size_t>(sz);
+                ::lseek(static_cast<int>(d->fd), 0, SEEK_SET);
+            }
+        }
+        if (dmabuf_bytes < min_bytes) {
+            dmabuf_bytes = min_bytes;
+        }
+    }
+    const uint32_t clamped_dmabuf_size =
+        static_cast<uint32_t>(std::min<size_t>(dmabuf_bytes, UINT32_MAX));
+
+    // Pure GPU zero-copy fast path: skip mmap(), DMA_BUF_IOCTL_SYNC, and CPU pixel conversion completely.
+    if (dmabuf_uncropped && zero_copy_consumer_.load(std::memory_order_acquire)) {
+        int next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
+        if (next_dmabuf_fd >= 0) {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            ready_bgra_.clear();
+            if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
+            ready_dmabuf_fd_ = next_dmabuf_fd;
+            ready_drm_format_ = next_drm_fmt;
+            ready_drm_modifier_ = neg_drm_modifier_;
+            ready_dmabuf_offset_ = d->chunk ? d->chunk->offset : 0;
+            ready_dmabuf_stride_ = stride;
+            ready_dmabuf_size_ = clamped_dmabuf_size;
+            frame_w_ = full_w;
+            frame_h_ = full_h;
+            has_frame_ = true;
+            has_fresh_frame_ = true;
+            ++frame_seq_;
+            frame_cv_.notify_one();
+            pw_stream_queue_buffer(stream, newest);
+            return;
+        }
+    }
+
     uint8_t* mapped_ptr = nullptr;
     size_t mapped_len = 0;
     bool did_mmap = false;
+    bool did_dmabuf_sync = false;
 
     const uint8_t* src_base = static_cast<const uint8_t*>(d->data);
-    if (!src_base && d->type == SPA_DATA_DmaBuf && d->fd >= 0 && d->maxsize > 0) {
-        void* p = ::mmap(nullptr, d->maxsize, PROT_READ, MAP_SHARED, static_cast<int>(d->fd), 0);
+    const size_t map_bytes = (d->type == SPA_DATA_DmaBuf) ? dmabuf_bytes : d->maxsize;
+    if (!src_base && (d->type == SPA_DATA_DmaBuf || d->type == SPA_DATA_MemFd) &&
+        d->fd >= 0 && map_bytes > 0) {
+        void* p = ::mmap(nullptr, map_bytes, PROT_READ, MAP_SHARED, static_cast<int>(d->fd), 0);
         if (p != MAP_FAILED) {
             mapped_ptr = static_cast<uint8_t*>(p);
-            mapped_len = d->maxsize;
+            mapped_len = map_bytes;
             did_mmap = true;
-            dma_buf_sync sync_start{};
-            sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-            ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_start);
+            if (d->type == SPA_DATA_DmaBuf) {
+                dma_buf_sync sync_start{};
+                sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
+                ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_start);
+                did_dmabuf_sync = true;
+            }
             src_base = mapped_ptr;
         }
     }
 
-    if (src_base && d->chunk && d->chunk->size > 0) {
-        uint32_t full_w = 0, full_h = 0, fmt = 0;
-        {
-            std::lock_guard<std::mutex> lk(frame_mu_);
-            full_w = neg_w_;
-            full_h = neg_h_;
-            fmt = neg_format_;
-        }
-
-        uint32_t stride = d->chunk->stride > 0
-                              ? static_cast<uint32_t>(d->chunk->stride)
-                              : (full_w * 4);
+    bool published = false;
+    if (src_base && d->chunk && (d->chunk->size > 0 || d->type == SPA_DATA_DmaBuf)) {
         if (full_w > 0 && full_h > 0 && stride >= full_w * 4) {
-            uint32_t crop_x = 0, crop_y = 0, crop_w = full_w, crop_h = full_h;
-            if (auto* crop = static_cast<spa_meta_region*>(
-                    spa_buffer_find_meta_data(sbuf, SPA_META_VideoCrop, sizeof(spa_meta_region)))) {
-                if (crop->region.size.width > 0 && crop->region.size.height > 0 &&
-                    crop->region.position.x >= 0 && crop->region.position.y >= 0 &&
-                    static_cast<uint32_t>(crop->region.position.x) + crop->region.size.width <= full_w &&
-                    static_cast<uint32_t>(crop->region.position.y) + crop->region.size.height <= full_h) {
-                    crop_x = static_cast<uint32_t>(crop->region.position.x);
-                    crop_y = static_cast<uint32_t>(crop->region.position.y);
-                    crop_w = crop->region.size.width;
-                    crop_h = crop->region.size.height;
-                }
-            }
-
             const uint8_t* pixels = src_base + d->chunk->offset;
-            size_t avail = (d->chunk->size > 0) ? d->chunk->size : (static_cast<size_t>(full_h) * stride);
+            size_t avail =
+                (d->type == SPA_DATA_DmaBuf)
+                    ? (did_mmap ? (mapped_len > d->chunk->offset ? mapped_len - d->chunk->offset : 0)
+                                : (dmabuf_bytes > d->chunk->offset ? dmabuf_bytes - d->chunk->offset : 0))
+                    : ((d->chunk->size > 0) ? d->chunk->size : static_cast<size_t>(full_h) * stride);
             if (static_cast<size_t>(crop_y + crop_h - 1) * stride +
                     static_cast<size_t>(crop_x + crop_w) * 4 <=
                 avail) {
@@ -1038,9 +1228,27 @@ void WaylandScreenCapture::on_pw_process() {
                     uint8_t* row_dst = write_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
                     convert_wayland_row_to_bgra(row_src, row_dst, crop_w, fmt);
                 }
+                // Also attach dup'd DMA-BUF fd on CPU fallback frames so GPU consumer can probe zero-copy
+                int next_dmabuf_fd = -1;
+                uint32_t next_drm_fmt_out = 0;
+                uint64_t next_drm_mod = 0x00FFFFFFFFFFFFFFULL;
+                if (dmabuf_uncropped) {
+                    next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
+                    if (next_dmabuf_fd >= 0) {
+                        next_drm_fmt_out = next_drm_fmt;
+                        next_drm_mod = neg_drm_modifier_;
+                    }
+                }
                 {
                     std::lock_guard<std::mutex> lk(frame_mu_);
                     write_bgra_.swap(ready_bgra_);
+                    if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
+                    ready_dmabuf_fd_ = next_dmabuf_fd;
+                    ready_drm_format_ = next_drm_fmt_out;
+                    ready_drm_modifier_ = next_drm_mod;
+                    ready_dmabuf_offset_ = d->chunk->offset;
+                    ready_dmabuf_stride_ = stride;
+                    ready_dmabuf_size_ = (next_dmabuf_fd >= 0) ? clamped_dmabuf_size : 0;
                     frame_w_ = crop_w;
                     frame_h_ = crop_h;
                     has_frame_ = true;
@@ -1048,14 +1256,37 @@ void WaylandScreenCapture::on_pw_process() {
                     ++frame_seq_;
                     frame_cv_.notify_one();
                 }
+                published = true;
             }
+        }
+    }
+    if (!published && dmabuf_uncropped) {
+        int next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
+        if (next_dmabuf_fd >= 0) {
+            std::lock_guard<std::mutex> lk(frame_mu_);
+            ready_bgra_.clear();
+            if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
+            ready_dmabuf_fd_ = next_dmabuf_fd;
+            ready_drm_format_ = next_drm_fmt;
+            ready_drm_modifier_ = neg_drm_modifier_;
+            ready_dmabuf_offset_ = d->chunk ? d->chunk->offset : 0;
+            ready_dmabuf_stride_ = stride;
+            ready_dmabuf_size_ = clamped_dmabuf_size;
+            frame_w_ = full_w;
+            frame_h_ = full_h;
+            has_frame_ = true;
+            has_fresh_frame_ = true;
+            ++frame_seq_;
+            frame_cv_.notify_one();
         }
     }
 
     if (did_mmap && mapped_ptr) {
-        dma_buf_sync sync_end{};
-        sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-        ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_end);
+        if (did_dmabuf_sync) {
+            dma_buf_sync sync_end{};
+            sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
+            ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_end);
+        }
         ::munmap(mapped_ptr, mapped_len);
     }
 
@@ -1073,19 +1304,31 @@ bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
         std::unique_lock<std::mutex> lk(frame_mu_);
         // Only wait when waiting for the very first frame (session start or stream reset).
         // In steady state never block HostEngine's pacing loop on idle compositor frames.
-        if (deliver_bgra_.empty() && !has_fresh_frame_) {
+        if (deliver_bgra_.empty() && deliver_dmabuf_fd_ < 0 && !has_fresh_frame_) {
             frame_cv_.wait_for(lk, std::chrono::milliseconds(25), [&]() {
                 return has_fresh_frame_ || stream_broken_.load();
             });
         }
-        if (has_fresh_frame_ && !ready_bgra_.empty() && frame_w_ > 0 && frame_h_ > 0) {
+        if (has_fresh_frame_ && (!ready_bgra_.empty() || ready_dmabuf_fd_ >= 0) &&
+            frame_w_ > 0 && frame_h_ > 0) {
             deliver_bgra_.swap(ready_bgra_);
+            if (deliver_dmabuf_fd_ >= 0) {
+                ::close(deliver_dmabuf_fd_);
+                deliver_dmabuf_fd_ = -1;
+            }
+            deliver_dmabuf_fd_ = ready_dmabuf_fd_;
+            ready_dmabuf_fd_ = -1;
+            deliver_drm_format_ = ready_drm_format_;
+            deliver_drm_modifier_ = ready_drm_modifier_;
+            deliver_dmabuf_offset_ = ready_dmabuf_offset_;
+            deliver_dmabuf_stride_ = ready_dmabuf_stride_;
+            deliver_dmabuf_size_ = ready_dmabuf_size_;
             deliver_w_ = frame_w_;
             deliver_h_ = frame_h_;
             has_fresh_frame_ = false;
             last_delivered_seq_ = frame_seq_;
         }
-        if (deliver_bgra_.empty() || deliver_w_ == 0 || deliver_h_ == 0) {
+        if ((deliver_bgra_.empty() && deliver_dmabuf_fd_ < 0) || deliver_w_ == 0 || deliver_h_ == 0) {
             return false;
         }
         w = deliver_w_;
@@ -1096,7 +1339,13 @@ bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
     out_frame.height = h;
     out_frame.stride = w * 4;
     out_frame.capture_ts_us = now_us();
-    out_frame.bgra_data = deliver_bgra_.data();
+    out_frame.bgra_data = deliver_bgra_.empty() ? nullptr : deliver_bgra_.data();
+    out_frame.dmabuf_fd = deliver_dmabuf_fd_;
+    out_frame.drm_format = deliver_drm_format_;
+    out_frame.drm_modifier = deliver_drm_modifier_;
+    out_frame.dmabuf_offset = deliver_dmabuf_offset_;
+    out_frame.dmabuf_stride = deliver_dmabuf_stride_;
+    out_frame.dmabuf_size = deliver_dmabuf_size_;
     return true;
 }
 

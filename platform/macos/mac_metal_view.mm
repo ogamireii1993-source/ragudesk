@@ -58,12 +58,52 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     float b = yf + 1.8556 * u;
     return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
 }
+
+fragment float4 fragmentBGRA(VertexOut in [[stage_in]],
+                             texture2d<float> texBGRA [[texture(0)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    return texBGRA.sample(s, in.texCoord);
+}
+
+static float3 pq_eotf(float3 n) {
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 p = pow(max(n, 0.0), 1.0 / m2);
+    float3 num = max(p - c1, 0.0);
+    float3 den = max(c2 - c3 * p, 1e-5);
+    return pow(num / den, 1.0 / m1) * 100.0; // opticalOutputScale=100.0 -> 1.0 == 100 nits, 100.0 == 10000 nits
+}
+
+fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
+                                texture2d<float> texY  [[texture(0)]],
+                                texture2d<float> texUV [[texture(1)]]) {
+    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float y  = texY.sample(s, in.texCoord).r;
+    float2 uv = texUV.sample(s, in.texCoord).rg;
+
+    // BT.2020 10-bit narrow range scaled in 16-bit MSBs -> normalized PQ RGB
+    float yf = clamp((y - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
+    float u  = (uv.x - (128.0 / 255.0)) * (255.0 / 224.0);
+    float v  = (uv.y - (128.0 / 255.0)) * (255.0 / 224.0);
+
+    float r = yf + 1.4746 * v;
+    float g = yf - 0.16455 * u - 0.57135 * v;
+    float b = yf + 1.8814 * u;
+    float3 linear2020 = pq_eotf(clamp(float3(r, g, b), 0.0, 1.0));
+    return float4(linear2020, 1.0);
+}
 )MSL";
 
 @implementation NDMetalView {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _cmdQueue;
     id<MTLRenderPipelineState> _pipeline;
+    id<MTLRenderPipelineState> _bgraPipeline;
+    id<MTLRenderPipelineState> _hdrPipeline;
+    bool _isHdrLayerActive;
     CVMetalTextureCacheRef _texCache;
     CAMetalLayer* _metalLayer;
     NSTrackingArea* _trackingArea;
@@ -147,6 +187,13 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
             if (!_pipeline) {
                 NSLog(@"NovaDesk: Failed to create Metal pipeline state: %@", err);
             }
+
+            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentBGRA"];
+            _bgraPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
+
+            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentP010HDR"];
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            _hdrPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
         }
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nullptr, _device, nullptr, &_texCache);
         [self updateDrawableSize];
@@ -317,38 +364,92 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
 
         size_t w = CVPixelBufferGetWidth(pb);
         size_t h = CVPixelBufferGetHeight(pb);
-        size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
-        size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
-        if (uvW == 0) uvW = w / 2;
-        if (uvH == 0) uvH = h / 2;
-        if (w == 0 || h == 0 || uvW == 0 || uvH == 0) {
-            CVPixelBufferRelease(pb);
-            return;
+        OSType pixFmt = CVPixelBufferGetPixelFormatType(pb);
+        const bool isBGRA = (pixFmt == kCVPixelFormatType_32BGRA);
+        const bool isP010 = (pixFmt == (OSType)'x420' || pixFmt == (OSType)'xf20');
+        const bool wantHdr = (isP010 && _hdrPipeline != nil);
+
+        if (wantHdr != _isHdrLayerActive) {
+            if (wantHdr) {
+                _metalLayer.pixelFormat = MTLPixelFormatRGBA16Float;
+                if (@available(macOS 10.15, *)) {
+                    _metalLayer.wantsExtendedDynamicRangeContent = YES;
+                    if ([CAEDRMetadata respondsToSelector:@selector(HDR10MetadataWithDisplayInfo:contentInfo:opticalOutputScale:)]) {
+                        _metalLayer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithDisplayInfo:nil
+                                                                                   contentInfo:nil
+                                                                            opticalOutputScale:100.0];
+                    }
+                }
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearITUR_2020);
+                if (!cs) {
+                    cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+                }
+                if (cs) {
+                    _metalLayer.colorspace = cs;
+                    CGColorSpaceRelease(cs);
+                }
+            } else {
+                _metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+                if (@available(macOS 10.15, *)) {
+                    _metalLayer.wantsExtendedDynamicRangeContent = NO;
+                    _metalLayer.EDRMetadata = nil;
+                }
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if (cs) {
+                    _metalLayer.colorspace = cs;
+                    CGColorSpaceRelease(cs);
+                }
+            }
+            _isHdrLayerActive = wantHdr;
         }
 
         CVMetalTextureRef yTexRef = nullptr;
         CVMetalTextureRef uvTexRef = nullptr;
-        CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, _texCache, pb, nullptr,
-            MTLPixelFormatR8Unorm, w, h, 0, &yTexRef);
-        CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, _texCache, pb, nullptr,
-            MTLPixelFormatRG8Unorm, uvW, uvH, 1, &uvTexRef);
+        id<MTLRenderPipelineState> activePipe = _pipeline;
 
-        if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || !yTexRef || !uvTexRef) {
-            if (yTexRef) CFRelease(yTexRef);
-            if (uvTexRef) CFRelease(uvTexRef);
-            CVPixelBufferRelease(pb);
-            return;
+        if (isBGRA && _bgraPipeline) {
+            CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, _texCache, pb, nullptr,
+                MTLPixelFormatBGRA8Unorm, w, h, 0, &yTexRef);
+            if (r0 != kCVReturnSuccess || !yTexRef) {
+                if (yTexRef) CFRelease(yTexRef);
+                CVPixelBufferRelease(pb);
+                return;
+            }
+            activePipe = _bgraPipeline;
+        } else {
+            size_t uvW = CVPixelBufferGetWidthOfPlane(pb, 1);
+            size_t uvH = CVPixelBufferGetHeightOfPlane(pb, 1);
+            if (uvW == 0) uvW = w / 2;
+            if (uvH == 0) uvH = h / 2;
+            if (w == 0 || h == 0 || uvW == 0 || uvH == 0) {
+                CVPixelBufferRelease(pb);
+                return;
+            }
+
+            MTLPixelFormat yFmt = wantHdr ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+            MTLPixelFormat uvFmt = wantHdr ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+            CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, _texCache, pb, nullptr, yFmt, w, h, 0, &yTexRef);
+            CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault, _texCache, pb, nullptr, uvFmt, uvW, uvH, 1, &uvTexRef);
+
+            if (r0 != kCVReturnSuccess || r1 != kCVReturnSuccess || !yTexRef || !uvTexRef) {
+                if (yTexRef) CFRelease(yTexRef);
+                if (uvTexRef) CFRelease(uvTexRef);
+                CVPixelBufferRelease(pb);
+                return;
+            }
+            activePipe = wantHdr ? _hdrPipeline : _pipeline;
         }
 
         id<MTLTexture> texY = CVMetalTextureGetTexture(yTexRef);
-        id<MTLTexture> texUV = CVMetalTextureGetTexture(uvTexRef);
+        id<MTLTexture> texUV = uvTexRef ? CVMetalTextureGetTexture(uvTexRef) : nil;
         id<CAMetalDrawable> drawable = [_metalLayer nextDrawable];
 
-        if (!drawable || !texY || !texUV) {
-            CFRelease(yTexRef);
-            CFRelease(uvTexRef);
+        if (!drawable || !texY || (!isBGRA && !texUV)) {
+            if (yTexRef) CFRelease(yTexRef);
+            if (uvTexRef) CFRelease(uvTexRef);
             CVPixelBufferRelease(pb);
             return;
         }
@@ -380,18 +481,20 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
 
         id<MTLCommandBuffer> cmd = [_cmdQueue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
-        [enc setRenderPipelineState:_pipeline];
+        [enc setRenderPipelineState:activePipe];
         [enc setVertexBytes:rectUniform length:sizeof(rectUniform) atIndex:0];
         [enc setFragmentTexture:texY atIndex:0];
-        [enc setFragmentTexture:texUV atIndex:1];
+        if (!isBGRA && texUV) {
+            [enc setFragmentTexture:texUV atIndex:1];
+        }
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [enc endEncoding];
 
         // Keep CVPixelBuffer & Metal texture wrappers alive until GPU finishes rendering!
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             (void)cb;
-            CFRelease(yTexRef);
-            CFRelease(uvTexRef);
+            if (yTexRef) CFRelease(yTexRef);
+            if (uvTexRef) CFRelease(uvTexRef);
             CVPixelBufferRelease(pb);
         }];
 
@@ -599,6 +702,11 @@ fragment float4 fragmentNV12(VertexOut in [[stage_in]],
     if (ctrlOpt && hid == novadesk::ND_KEY_M) {
         [self releaseAllPressedKeys];
         if (_onHotkey) _onHotkey(@"mute");
+        return YES;
+    }
+    if (ctrlOpt && hid == novadesk::ND_KEY_V) {
+        [self releaseAllPressedKeys];
+        if (_onHotkey) _onHotkey(@"mic");
         return YES;
     }
     if (ctrlOpt && hid == novadesk::ND_KEY_Q) {

@@ -64,6 +64,8 @@ public:
     bool has_virtual_display() const override;
     std::string virtual_display_backend_name() const override;
     void end_session() override;
+    void set_zero_copy_consumer(bool enabled) override;
+    bool dmabuf_negotiated() const { return dmabuf_negotiated_.load(std::memory_order_relaxed); }
 
     // PipeWire internal callbacks invoked from pw_thread_loop thread.
     void on_pw_state_changed(int old_state, int new_state, const char* error);
@@ -97,6 +99,8 @@ private:
     spa_hook* pw_hook_ = nullptr;
     std::atomic<bool> stream_broken_{false};
     std::atomic<bool> stream_ready_{false};
+    std::atomic<bool> zero_copy_consumer_{false};
+    std::atomic<bool> dmabuf_negotiated_{false};
 
     std::mutex frame_mu_;
     std::condition_variable frame_cv_;
@@ -114,6 +118,19 @@ private:
     std::vector<uint8_t> write_bgra_;
     std::vector<uint8_t> ready_bgra_;
     std::vector<uint8_t> deliver_bgra_;
+    uint64_t neg_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL; // DRM_FORMAT_MOD_INVALID
+    int ready_dmabuf_fd_ = -1;
+    uint32_t ready_drm_format_ = 0;
+    uint64_t ready_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL;
+    uint32_t ready_dmabuf_offset_ = 0;
+    uint32_t ready_dmabuf_stride_ = 0;
+    uint32_t ready_dmabuf_size_ = 0;
+    int deliver_dmabuf_fd_ = -1;
+    uint32_t deliver_drm_format_ = 0;
+    uint64_t deliver_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL;
+    uint32_t deliver_dmabuf_offset_ = 0;
+    uint32_t deliver_dmabuf_stride_ = 0;
+    uint32_t deliver_dmabuf_size_ = 0;
 
     std::vector<std::string> probed_output_names_;
     bool has_orig_res_ = false;

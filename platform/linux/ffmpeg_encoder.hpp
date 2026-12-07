@@ -7,6 +7,12 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/opt.h>
 #include <libswscale/swscale.h>
+#if defined(RAGUDESK_HAVE_AVFILTER) && RAGUDESK_HAVE_AVFILTER
+#include <libavfilter/avfilter.h>
+#else
+struct AVFilterGraph;
+struct AVFilterContext;
+#endif
 }
 
 #include <atomic>
@@ -37,26 +43,29 @@ public:
 
     bool init(uint32_t width, uint32_t height, uint32_t fps,
               uint32_t bitrate_kbps, VideoCodec codec, bool prefer_hw = true) override;
+    bool init(const VideoEncodeConfig& cfg) override;
     bool encode(const CapturedFrame& frame, EncodedPacket& out_pkt) override;
     void force_keyframe() override;
+    bool set_bitrate(uint32_t bitrate_kbps) override;
+    bool is_zero_copy() const override { return zero_copy_active_; }
     std::string name() const override { return encoder_name_; }
     VideoCodec codec() const override { return codec_; }
 
 private:
-    bool init_nvenc(uint32_t width, uint32_t height, uint32_t fps,
-                    uint32_t bitrate_kbps, VideoCodec codec);
-    bool init_vaapi(uint32_t width, uint32_t height, uint32_t fps,
-                    uint32_t bitrate_kbps, VideoCodec codec);
-    bool init_libx264(uint32_t width, uint32_t height, uint32_t fps,
-                      uint32_t bitrate_kbps);
-    bool init_sw_openh264(uint32_t width, uint32_t height, uint32_t fps,
-                          uint32_t bitrate_kbps);
+    bool init_vulkan(const VideoEncodeConfig& cfg, bool require_exact_444 = false);
+    bool init_nvenc(const VideoEncodeConfig& cfg, bool require_exact_444 = false);
+    bool init_vaapi(const VideoEncodeConfig& cfg);
+    bool init_libx264(const VideoEncodeConfig& cfg);
+    bool init_sw_openh264(const VideoEncodeConfig& cfg);
     bool init_sw_buffers_and_sws(uint32_t width, uint32_t height, AVPixelFormat pix_fmt);
+    bool reopen_hw_codec_for_bitrate_locked(uint32_t kbps);
+    bool try_upload_dmabuf_to_vulkan(const CapturedFrame& frame, AVFrame*& out_hw_frame);
     void cleanup();
     void cache_extradata();
     bool has_param_nal(const uint8_t* data, size_t len) const;
 
     std::mutex mu_;
+    AVBufferRef* drm_device_ctx_ = nullptr;
     AVBufferRef* hw_device_ctx_ = nullptr;
     AVBufferRef* hw_frames_ctx_ = nullptr;
     AVCodecContext* ctx_ = nullptr;
@@ -64,12 +73,29 @@ private:
     AVFrame* sw_frame_ = nullptr;
     AVFrame* hw_frame_ = nullptr;
     AVPacket* pkt_ = nullptr;
+    AVBufferRef* drm_frames_ctx_ = nullptr;
+    AVBufferRef* vk_import_frames_ctx_ = nullptr;
+    AVFilterGraph* vk_filt_graph_ = nullptr;
+    AVFilterContext* vk_filt_src_ = nullptr;
+    AVFilterContext* vk_filt_sink_ = nullptr;
+    AVPixelFormat vk_import_sw_fmt_ = AV_PIX_FMT_NONE;
+    int64_t vk_filt_qpts_ = 0;
+    bool vk_dmabuf_disabled_ = false;
+    VideoEncodeConfig active_cfg_{};
+    std::string active_tune_ = "ull";
+    bool active_vk_ir_ = false;
 
     uint32_t width_ = 0;
     uint32_t height_ = 0;
-    bool use_vaapi_ = false;
+    uint32_t fps_ = 60;
+    bool use_hw_transfer_ = false;
+    bool use_vulkan_ = false;
+    bool zero_copy_active_ = false;
     AVPixelFormat sw_pix_fmt_ = AV_PIX_FMT_YUV420P;
     VideoCodec codec_ = VideoCodec::H264;
+    ChromaFormat chroma_ = ChromaFormat::YUV420;
+    ColorDepth color_depth_ = ColorDepth::BIT8_SDR;
+    bool intra_refresh_ = false;
     std::string encoder_name_ = "none";
     int64_t pts_ = 0;
     std::atomic<bool> force_idr_{false};

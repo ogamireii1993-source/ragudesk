@@ -1,8 +1,19 @@
 #include "mac_videotoolbox.hpp"
 
 #import <Foundation/Foundation.h>
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
+
+#ifndef kCMVideoCodecType_AV1
+#define kCMVideoCodecType_AV1 ((CMVideoCodecType)'av01')
+#endif
+#ifndef kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+#define kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ((OSType)'x420')
+#endif
+#ifndef kVTProfileLevel_HEVC_Main10_AutoLevel
+#define kVTProfileLevel_HEVC_Main10_AutoLevel CFSTR("HEVC_Main10_AutoLevel")
+#endif
 
 namespace novadesk {
 
@@ -53,6 +64,75 @@ std::vector<NalSlice> split_annexb(const uint8_t* data, size_t len) {
     return out;
 }
 
+// Parse AV1 OBU units to extract Sequence Header (obu_type == 1) for av1C atom.
+bool extract_av1_seq_hdr_obu(const uint8_t* data, size_t len, std::vector<uint8_t>& out_seq_obu) {
+    size_t pos = 0;
+    while (pos < len) {
+        size_t obu_start = pos;
+        uint8_t hdr = data[pos++];
+        uint8_t obu_type = (hdr >> 3) & 0x0F;
+        bool has_ext = ((hdr >> 2) & 0x01) != 0;
+        bool has_size = ((hdr >> 1) & 0x01) != 0;
+        if (has_ext) {
+            if (pos >= len) break;
+            ++pos;
+        }
+        size_t payload_size = 0;
+        if (has_size) {
+            uint32_t shift = 0;
+            bool ok = false;
+            for (int i = 0; i < 8 && pos < len; ++i) {
+                uint8_t b = data[pos++];
+                payload_size |= static_cast<size_t>(b & 0x7F) << shift;
+                if ((b & 0x80) == 0) {
+                    ok = true;
+                    break;
+                }
+                shift += 7;
+            }
+            if (!ok || pos + payload_size > len) break;
+        } else {
+            payload_size = len - pos;
+        }
+        size_t obu_end = pos + payload_size;
+        if (obu_type == 1) { // OBU_SEQUENCE_HEADER
+            out_seq_obu.assign(data + obu_start, data + obu_end);
+            return true;
+        }
+        pos = obu_end;
+    }
+    return false;
+}
+
+// Probe approximate AV1 frame dimensions from Sequence Header OBU bit-stream defaults if needed,
+// using safe 1920x1080 container hint (VideoToolbox overrides dimensions from actual frame OBU).
+CMVideoFormatDescriptionRef create_av1_format_desc(const std::vector<uint8_t>& seq_obu) {
+    if (seq_obu.empty()) return nullptr;
+    std::vector<uint8_t> av1c;
+    av1c.reserve(4 + seq_obu.size());
+    av1c.push_back(0x81); // marker=1, version=1
+    av1c.push_back(0x00); // seq_profile=0, seq_level_idx_0=0
+    av1c.push_back(0x0C); // tier=0, high_bitdepth=0, twelve_bit=0, chroma_subsampling_x=1,y=1
+    av1c.push_back(0x00);
+    av1c.insert(av1c.end(), seq_obu.begin(), seq_obu.end());
+
+    CMVideoFormatDescriptionRef fmt = nullptr;
+    @autoreleasepool {
+        NSData* av1cData = [NSData dataWithBytes:av1c.data() length:av1c.size()];
+        NSDictionary* exts = @{
+            (__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: @{
+                @"av1C": av1cData
+            }
+        };
+        if (CMVideoFormatDescriptionCreate(
+                kCFAllocatorDefault, kCMVideoCodecType_AV1,
+                1920, 1080, (__bridge CFDictionaryRef)exts, &fmt) != noErr) {
+            fmt = nullptr;
+        }
+    }
+    return fmt;
+}
+
 } // namespace
 
 // ============================================================================
@@ -81,13 +161,20 @@ void MacVTDecoder::reset_session() {
 }
 
 bool MacVTDecoder::init(VideoCodec codec) {
+    return init(codec, false, false);
+}
+
+bool MacVTDecoder::init(VideoCodec codec, bool hdr10, bool yuv444) {
     std::lock_guard<std::mutex> lk(mu_);
     reset_session();
     vps_.clear();
     sps_.clear();
     pps_.clear();
+    av1_seq_obu_.clear();
     params_dirty_ = false;
     codec_ = codec;
+    hdr10_ = hdr10;
+    yuv444_ = yuv444;
     return true;
 }
 
@@ -107,13 +194,20 @@ void MacVTDecoder::vt_output_callback(void* decompressionOutputRefCon,
 }
 
 bool MacVTDecoder::rebuild_format_and_session() {
-    if (sps_.empty() || pps_.empty()) return false;
-    if (codec_ == VideoCodec::HEVC && vps_.empty()) return false;
+    if (codec_ == VideoCodec::AV1) {
+        if (av1_seq_obu_.empty()) return false;
+    } else {
+        if (sps_.empty() || pps_.empty()) return false;
+        if (codec_ == VideoCodec::HEVC && vps_.empty()) return false;
+    }
 
     reset_session();
 
     OSStatus status = noErr;
-    if (codec_ == VideoCodec::H264) {
+    if (codec_ == VideoCodec::AV1) {
+        fmt_desc_ = create_av1_format_desc(av1_seq_obu_);
+        status = fmt_desc_ ? noErr : paramErr;
+    } else if (codec_ == VideoCodec::H264) {
         const uint8_t* ptrs[2] = {sps_.data(), pps_.data()};
         const size_t sizes[2] = {sps_.size(), pps_.size()};
         status = CMVideoFormatDescriptionCreateFromH264ParameterSets(
@@ -126,24 +220,43 @@ bool MacVTDecoder::rebuild_format_and_session() {
     }
     if (status != noErr || !fmt_desc_) return false;
 
-    @autoreleasepool {
-        NSDictionary* decSpec = @{
-            (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
-        };
-        NSDictionary* pbAttrs = @{
-            (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey:
-                @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-            (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
-            (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
-        };
+    OSType target_cv_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+    if (hdr10_) {
+        target_cv_fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
+    } else if (yuv444_) {
+        // Requesting 32BGRA preserves full 4:4:4 chroma fidelity in Metal without planar subsampling.
+        target_cv_fmt = kCVPixelFormatType_32BGRA;
+    }
 
-        VTDecompressionOutputCallbackRecord cb{};
-        cb.decompressionOutputCallback = &MacVTDecoder::vt_output_callback;
-        cb.decompressionOutputRefCon = this;
+    auto create_with_fmt = [&](OSType cvfmt) -> OSStatus {
+        @autoreleasepool {
+            NSDictionary* decSpec = @{
+                (__bridge NSString*)kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: @YES
+            };
+            NSDictionary* pbAttrs = @{
+                (__bridge NSString*)kCVPixelBufferPixelFormatTypeKey: @(cvfmt),
+                (__bridge NSString*)kCVPixelBufferMetalCompatibilityKey: @YES,
+                (__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}
+            };
 
-        status = VTDecompressionSessionCreate(
-            kCFAllocatorDefault, fmt_desc_, (__bridge CFDictionaryRef)decSpec,
-            (__bridge CFDictionaryRef)pbAttrs, &cb, &session_);
+            VTDecompressionOutputCallbackRecord cb{};
+            cb.decompressionOutputCallback = &MacVTDecoder::vt_output_callback;
+            cb.decompressionOutputRefCon = this;
+
+            return VTDecompressionSessionCreate(
+                kCFAllocatorDefault, fmt_desc_, (__bridge CFDictionaryRef)decSpec,
+                (__bridge CFDictionaryRef)pbAttrs, &cb, &session_);
+        }
+    };
+
+    status = create_with_fmt(target_cv_fmt);
+    if ((status != noErr || !session_) && target_cv_fmt != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+        if (session_) {
+            VTDecompressionSessionInvalidate(session_);
+            CFRelease(session_);
+            session_ = nullptr;
+        }
+        status = create_with_fmt(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
     }
     if (status != noErr || !session_) {
         reset_session();
@@ -157,73 +270,82 @@ bool MacVTDecoder::rebuild_format_and_session() {
 
 CVPixelBufferRef MacVTDecoder::decode_to_pixel_buffer(const uint8_t* annexb_data, size_t len) {
     std::lock_guard<std::mutex> lk(mu_);
-    auto nals = split_annexb(annexb_data, len);
-    if (nals.empty()) return nullptr;
+    if (!annexb_data || len == 0) return nullptr;
 
     std::vector<uint8_t> avcc_payload;
-    avcc_payload.reserve(len + 16);
-
-    for (const auto& n : nals) {
-        if (n.len == 0) continue;
-        auto trimmed_len = [&]() -> size_t {
-            size_t plen = n.len;
-            while (plen > 1 && n.ptr[plen - 1] == 0x00) {
-                --plen;
-            }
-            return plen;
-        };
-        if (codec_ == VideoCodec::H264) {
-            uint8_t ntype = n.ptr[0] & 0x1F;
-            if (ntype == 7) {
-                size_t plen = trimmed_len();
-                if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
-                    sps_.assign(n.ptr, n.ptr + plen);
-                    params_dirty_ = true;
-                }
-                continue;
-            }
-            if (ntype == 8) {
-                size_t plen = trimmed_len();
-                if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
-                    pps_.assign(n.ptr, n.ptr + plen);
-                    params_dirty_ = true;
-                }
-                continue;
-            }
-            if (ntype == 9 || ntype == 6) continue; // Skip AUD/SEI
-        } else {
-            uint8_t ntype = (n.ptr[0] >> 1) & 0x3F;
-            if (ntype == 32) {
-                size_t plen = trimmed_len();
-                if (vps_.size() != plen || std::memcmp(vps_.data(), n.ptr, plen) != 0) {
-                    vps_.assign(n.ptr, n.ptr + plen);
-                    params_dirty_ = true;
-                }
-                continue;
-            }
-            if (ntype == 33) {
-                size_t plen = trimmed_len();
-                if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
-                    sps_.assign(n.ptr, n.ptr + plen);
-                    params_dirty_ = true;
-                }
-                continue;
-            }
-            if (ntype == 34) {
-                size_t plen = trimmed_len();
-                if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
-                    pps_.assign(n.ptr, n.ptr + plen);
-                    params_dirty_ = true;
-                }
-                continue;
-            }
-            if (ntype == 35 || ntype == 39 || ntype == 40) continue; // Skip AUD/SEI
+    if (codec_ == VideoCodec::AV1) {
+        std::vector<uint8_t> new_seq;
+        if (extract_av1_seq_hdr_obu(annexb_data, len, new_seq) && new_seq != av1_seq_obu_) {
+            av1_seq_obu_ = std::move(new_seq);
+            params_dirty_ = true;
         }
+        avcc_payload.assign(annexb_data, annexb_data + len);
+    } else {
+        auto nals = split_annexb(annexb_data, len);
+        if (nals.empty()) return nullptr;
+        avcc_payload.reserve(len + 16);
+        for (const auto& n : nals) {
+            if (n.len == 0) continue;
+            auto trimmed_len = [&]() -> size_t {
+                size_t plen = n.len;
+                while (plen > 1 && n.ptr[plen - 1] == 0x00) {
+                    --plen;
+                }
+                return plen;
+            };
+            if (codec_ == VideoCodec::H264) {
+                uint8_t ntype = n.ptr[0] & 0x1F;
+                if (ntype == 7) {
+                    size_t plen = trimmed_len();
+                    if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
+                        sps_.assign(n.ptr, n.ptr + plen);
+                        params_dirty_ = true;
+                    }
+                    continue;
+                }
+                if (ntype == 8) {
+                    size_t plen = trimmed_len();
+                    if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
+                        pps_.assign(n.ptr, n.ptr + plen);
+                        params_dirty_ = true;
+                    }
+                    continue;
+                }
+                if (ntype == 9 || ntype == 6) continue;
+            } else {
+                uint8_t ntype = (n.ptr[0] >> 1) & 0x3F;
+                if (ntype == 32) {
+                    size_t plen = trimmed_len();
+                    if (vps_.size() != plen || std::memcmp(vps_.data(), n.ptr, plen) != 0) {
+                        vps_.assign(n.ptr, n.ptr + plen);
+                        params_dirty_ = true;
+                    }
+                    continue;
+                }
+                if (ntype == 33) {
+                    size_t plen = trimmed_len();
+                    if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
+                        sps_.assign(n.ptr, n.ptr + plen);
+                        params_dirty_ = true;
+                    }
+                    continue;
+                }
+                if (ntype == 34) {
+                    size_t plen = trimmed_len();
+                    if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
+                        pps_.assign(n.ptr, n.ptr + plen);
+                        params_dirty_ = true;
+                    }
+                    continue;
+                }
+                if (ntype == 35 || ntype == 39 || ntype == 40) continue;
+            }
 
-        uint32_t be_len = htonl(static_cast<uint32_t>(n.len));
-        const uint8_t* lbytes = reinterpret_cast<const uint8_t*>(&be_len);
-        avcc_payload.insert(avcc_payload.end(), lbytes, lbytes + 4);
-        avcc_payload.insert(avcc_payload.end(), n.ptr, n.ptr + n.len);
+            uint32_t be_len = htonl(static_cast<uint32_t>(n.len));
+            const uint8_t* lbytes = reinterpret_cast<const uint8_t*>(&be_len);
+            avcc_payload.insert(avcc_payload.end(), lbytes, lbytes + 4);
+            avcc_payload.insert(avcc_payload.end(), n.ptr, n.ptr + n.len);
+        }
     }
 
     if (params_dirty_ || !session_) {
@@ -286,18 +408,30 @@ void MacVTEncoder::cleanup() {
 }
 
 bool MacVTEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
-                        uint32_t bitrate_kbps, VideoCodec codec, bool) {
+                        uint32_t bitrate_kbps, VideoCodec codec, bool prefer_hw) {
+    VideoEncodeConfig cfg{};
+    cfg.width = width;
+    cfg.height = height;
+    cfg.fps = fps;
+    cfg.bitrate_kbps = bitrate_kbps;
+    cfg.codec = codec;
+    cfg.prefer_hw = prefer_hw;
+    return init(cfg);
+}
+
+bool MacVTEncoder::init(const VideoEncodeConfig& cfg) {
     std::lock_guard<std::mutex> lk(mu_);
     cleanup();
-    width_ = width & ~1u;
-    height_ = height & ~1u;
+    width_ = cfg.width & ~1u;
+    height_ = cfg.height & ~1u;
     if (width_ == 0 || height_ == 0) return false;
-    fps_ = fps > 0 ? fps : 60;
-    codec_ = codec;
+    fps_ = cfg.fps > 0 ? cfg.fps : 60;
+    codec_ = (cfg.codec == VideoCodec::AV1) ? VideoCodec::HEVC : cfg.codec;
+    hdr10_ = (cfg.color_depth == ColorDepth::BIT10_HDR && codec_ == VideoCodec::HEVC);
     frame_pts_ = 0;
     force_idr_ = true;
 
-    CMVideoCodecType ctype = (codec == VideoCodec::HEVC) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+    CMVideoCodecType ctype = (codec_ == VideoCodec::HEVC) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     OSStatus st = noErr;
     @autoreleasepool {
         NSDictionary* srcAttrs = @{
@@ -315,10 +449,18 @@ bool MacVTEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
 
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    int br = static_cast<int>(bitrate_kbps) * 1000;
+    int br = static_cast<int>(std::clamp<uint32_t>(cfg.bitrate_kbps, 1000u, 200000u)) * 1000;
     CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, brNum);
     CFRelease(brNum);
+
+    if (cfg.rc_mode == RateControlMode::CBR) {
+        @autoreleasepool {
+            double bytes_per_sec = static_cast<double>(br) / 8.0 * 1.15;
+            NSArray* limits = @[@(bytes_per_sec), @(1.0)];
+            VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+        }
+    }
 
     int fpsInt = static_cast<int>(fps_);
     CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fpsInt);
@@ -335,14 +477,35 @@ bool MacVTEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gopDurNum);
     CFRelease(gopDurNum);
 
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
-                         (codec == VideoCodec::HEVC)
-                             ? kVTProfileLevel_HEVC_Main_AutoLevel
-                             : kVTProfileLevel_H264_Main_AutoLevel);
+    CFStringRef prof = (codec_ == VideoCodec::HEVC)
+                           ? (hdr10_ ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+                           : kVTProfileLevel_H264_Main_AutoLevel;
+    if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel, prof) != noErr && hdr10_) {
+        hdr10_ = false;
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
+                             kVTProfileLevel_HEVC_Main_AutoLevel);
+    }
     VTCompressionSessionPrepareToEncodeFrames(session_);
 
-    encoder_name_ = (codec == VideoCodec::HEVC) ? "VideoToolbox-HEVC" : "VideoToolbox-H264";
+    encoder_name_ = (codec_ == VideoCodec::HEVC)
+                        ? (hdr10_ ? "VideoToolbox-HEVC-HDR10" : "VideoToolbox-HEVC")
+                        : "VideoToolbox-H264";
     return true;
+}
+
+bool MacVTEncoder::set_bitrate(uint32_t bitrate_kbps) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!session_) return false;
+    int br = static_cast<int>(std::clamp<uint32_t>(bitrate_kbps, 1000u, 200000u)) * 1000;
+    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
+    OSStatus st = VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, brNum);
+    CFRelease(brNum);
+    @autoreleasepool {
+        double bytes_per_sec = static_cast<double>(br) / 8.0 * 1.15;
+        NSArray* limits = @[@(bytes_per_sec), @(1.0)];
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+    }
+    return st == noErr;
 }
 
 void MacVTEncoder::force_keyframe() {

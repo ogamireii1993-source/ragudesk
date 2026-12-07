@@ -6,17 +6,22 @@
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
 #include "../../core/video_transport.hpp"
+#include "../common/opus_codec.hpp"
 #include "ffmpeg_decoder.hpp"
 #include "linux_gamepad_client.hpp"
 #include "pulse_audio.hpp"
 
 #include <SDL3/SDL.h>
+extern "C" {
+#include <libswscale/swscale.h>
+}
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -40,8 +45,21 @@ struct SharedClientState {
     std::mutex stats_mu;
     uint32_t rtt_us = 0;
     uint32_t host_fps = 0;
+    uint32_t host_capture_us = 0;
     uint32_t host_encode_us = 0;
     uint32_t host_bitrate_kbps = 0;
+    uint32_t jitter_us = 0;
+    uint32_t loss_permille = 0;
+    uint32_t abr_target_kbps = 0;
+    uint32_t decode_us = 0;
+    uint64_t fec_recovered = 0;
+    bool zero_copy_active = false;
+    std::string encoder_name = "unknown";
+    std::string decoder_name = "unknown";
+    std::string renderer_name = "unknown";
+    std::string audio_codec_name = "ADPCM";
+    std::string net_path_label = "LAN Direct";
+    bool mic_active = false;
     uint32_t client_fps = 0;
     uint16_t stream_w = 0;
     uint16_t stream_h = 0;
@@ -300,36 +318,67 @@ SDL_Texture* create_ragudesk_favicon_texture(SDL_Renderer* ren) {
 } // namespace
 
 int run_sdl3_client(const ClientConnectOptions& opts) {
-    TcpSocket sock = TcpSocket::connect_to(opts.host, opts.port, 5000);
-    if (!sock.valid()) {
-        std::cerr << "Failed to connect to " << opts.host << ":" << opts.port << "\n";
-        return 1;
-    }
-
-    SessionCipher cipher;
-    std::string cid = load_or_create_client_id();
-    HandshakeResult hs = perform_client_handshake(
-        sock, opts.pin, opts.stream, get_local_hostname(), cipher, opts.encrypt,
-        cid, opts.trusted_token, opts.request_pair);
-    if (!hs.ok) {
-        std::cerr << "Handshake failed: " << hs.error << "\n";
-        return 1;
-    }
-
-    std::cout << "[RaguDesk-Client] Connected to " << hs.peer_name
-              << " (" << opts.host << ":" << opts.port << ") session=" << hs.session_id
-              << " displays=" << hs.displays.size() << std::endl;
-
-    SecureTcpChannel tcp_ch;
-    tcp_ch.attach(std::move(sock), cipher, opts.encrypt);
-
     UdpSocket udp_sock;
     if (!udp_sock.bind_any(0)) {
         std::cerr << "Failed to bind client UDP socket\n";
         return 1;
     }
     udp_sock.configure_buffers(4 * 1024 * 1024, 4 * 1024 * 1024);
-    Endpoint host_udp_ep = UdpSocket::resolve(opts.host, hs.udp_port);
+
+    TcpSocket sock;
+    Endpoint host_udp_ep{};
+    uint64_t relay_bridge_token = 0;
+    bool udp_is_relayed = false;
+
+    std::string net_path_label = "LAN Direct";
+    if (!opts.relay_server.empty() && !opts.remote_id.empty()) {
+        auto rres = relay_connect_client(
+            opts.relay_server, opts.relay_port, opts.remote_id,
+            opts.relay_token, udp_sock, 6000, opts.force_relay);
+        if (!rres.ok) {
+            std::cerr << "Relay connection failed: " << rres.error << "\n";
+            return 1;
+        }
+        sock = std::move(rres.tcp_sock);
+        host_udp_ep = rres.udp_ep;
+        relay_bridge_token = rres.bridge_token;
+        udp_is_relayed = rres.udp_is_relayed;
+        net_path_label = udp_is_relayed ? "WAN Relay E2EE" : "WAN P2P";
+    } else {
+        sock = TcpSocket::connect_to(opts.host, opts.port, 5000);
+        if (!sock.valid()) {
+            std::cerr << "Failed to connect to " << opts.host << ":" << opts.port << "\n";
+            return 1;
+        }
+    }
+
+    SessionCipher cipher;
+    std::string cid = load_or_create_client_id();
+    uint32_t client_caps = kCapHevc | kCapAv1 | kCapChroma444 | kCapHdr10 | kCapFec;
+    if (OpusAudioDecoder::is_compiled()) client_caps |= kCapOpus;
+    if (OpusAudioEncoder::is_compiled()) client_caps |= kCapMicPassthrough;
+    if (FFmpegVideoDecoder::has_vulkan_zero_copy_build()) client_caps |= kCapVulkanZeroCopy;
+
+    HandshakeResult hs = perform_client_handshake(
+        sock, opts.pin, opts.stream, get_local_hostname(), cipher, opts.encrypt,
+        cid, opts.trusted_token, opts.request_pair, client_caps);
+    if (!hs.ok) {
+        std::cerr << "Handshake failed: " << hs.error << "\n";
+        return 1;
+    }
+
+    if (!host_udp_ep.valid) {
+        host_udp_ep = UdpSocket::resolve(opts.host, hs.udp_port);
+    }
+
+    std::cout << "[RaguDesk-Client] Connected to " << hs.peer_name
+              << " (" << (relay_bridge_token ? opts.remote_id : opts.host)
+              << " [" << net_path_label << "]"
+              << ") session=" << hs.session_id
+              << " displays=" << hs.displays.size() << std::endl;
+
+    SecureTcpChannel tcp_ch;
+    tcp_ch.attach(std::move(sock), cipher, opts.encrypt);
 
     SessionCipher udp_tx_cipher = cipher;
     SessionCipher udp_rx_cipher = cipher;
@@ -340,6 +389,9 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         std::lock_guard<std::mutex> lk(udp_tx_mu);
         auto pkt = build_udp_packet(hs.session_id, udp_tx_seq++, udp_tx_cipher, opts.encrypt,
                                     payload.data(), payload.size());
+        if (udp_is_relayed && relay_bridge_token != 0) {
+            pkt = pack_relay_udp(relay_bridge_token, pkt.data(), pkt.size());
+        }
         udp_sock.send_to(pkt.data(), pkt.size(), host_udp_ep);
     };
 
@@ -359,19 +411,36 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
 
     std::atomic<bool> running{true};
     std::atomic<bool> audio_muted{opts.stream.audio_enabled == 0};
+    std::atomic<bool> mic_enabled{opts.stream.mic_enabled != 0};
+    std::atomic<bool> ptt_mode{opts.push_to_talk};
+    std::atomic<bool> ptt_held{false};
     SharedClientState state;
+    {
+        std::lock_guard<std::mutex> lk(state.stats_mu);
+        state.mic_active = (!ptt_mode.load() && mic_enabled.load());
+    }
 
     FFmpegVideoDecoder decoder;
-    if (!decoder.init(opts.stream.video_codec)) {
+    if (!decoder.init(opts.stream.video_codec, opts.decoder_pref)) {
         std::cerr << "Failed to initialize FFmpeg video decoder\n";
         return 1;
+    }
+    {
+        std::lock_guard<std::mutex> lk(state.stats_mu);
+        state.decoder_name = decoder.name();
     }
 
     PulseAudioPlayback audio_out;
     bool audio_ok = (!opts.headless && opts.stream.audio_enabled) ? audio_out.init(48000, 2) : false;
     ImaAdpcmDecoder adpcm;
+    OpusAudioDecoder opus_audio_dec;
+    bool opus_audio_ok = false;
+    uint32_t last_audio_seq = 0;
+    std::vector<int16_t> opus_pcm;
+    std::vector<int16_t> opus_plc;
     ImaAdpcm4chDecoder haptic_adpcm[kMaxGamepads];
     std::atomic<uint32_t> raw_hid_seq{1};
+    std::atomic<uint32_t> mic_seq{1};
 
     LinuxGamepadClient gamepad_client;
     gamepad_client.on_connect = [&](const GamepadInfo& info) {
@@ -426,8 +495,110 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         uint32_t fps_cnt = 0;
         VideoCodec active_codec = opts.stream.video_codec;
 
+        auto handle_completed_frames = [&]() {
+            for (auto& rf : completed) {
+                bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
+                if (reassembler.waiting_for_idr() && !is_key) {
+                    continue;
+                }
+                VideoCodec fcodec = video_codec_from_flags(rf.video_flags);
+                if (fcodec != active_codec) {
+                    decoder.init(fcodec, opts.decoder_pref);
+                    active_codec = fcodec;
+                    std::lock_guard<std::mutex> lk(state.stats_mu);
+                    state.decoder_name = decoder.name();
+                }
+                DecodedFrame df;
+                uint64_t dec0 = steady_now_us();
+                bool ok_dec = decoder.decode(rf.data.data(), rf.data.size(), df);
+                uint64_t dec1 = steady_now_us();
+                if (ok_dec) {
+                    auto t_now = std::chrono::steady_clock::now();
+                    bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
+                                      (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
+                    if (want_thumb && !opts.headless && !df.y.empty() && !df.u.empty() &&
+                        df.width > 0 && df.height > 0 && df.y_stride >= df.width &&
+                        df.color_depth == ColorDepth::BIT8_SDR) {
+                        saved_first_thumb = true;
+                        last_thumb = t_now;
+                        constexpr uint32_t kTW = 320;
+                        constexpr uint32_t kTH = 180;
+                        std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
+                        bool c444 = (df.chroma == ChromaFormat::YUV444 && !df.is_nv12);
+                        uint32_t uv_h = c444 ? df.height : std::max<uint32_t>(1, df.height / 2);
+                        for (uint32_t dy = 0; dy < kTH; ++dy) {
+                            uint32_t sy = (dy * df.height) / kTH;
+                            if (sy >= df.height) sy = df.height - 1;
+                            uint32_t uvy = std::min<uint32_t>(c444 ? sy : (sy / 2), uv_h - 1);
+                            const size_t y_off = static_cast<size_t>(sy) * df.y_stride;
+                            if (y_off + df.width > df.y.size()) break;
+                            uint8_t* dst_row = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
+                            for (uint32_t dx = 0; dx < kTW; ++dx) {
+                                uint32_t sx = (dx * df.width) / kTW;
+                                if (sx >= df.width) sx = df.width - 1;
+                                int c = static_cast<int>(df.y[y_off + sx]) - 16;
+                                int d = 0, e = 0;
+                                if (df.is_nv12) {
+                                    size_t uv_off = static_cast<size_t>(uvy) * df.u_stride + (sx & ~1u);
+                                    if (uv_off + 1 < df.u.size()) {
+                                        d = static_cast<int>(df.u[uv_off]) - 128;
+                                        e = static_cast<int>(df.u[uv_off + 1]) - 128;
+                                    }
+                                } else {
+                                    uint32_t uvx = c444 ? sx : (sx / 2);
+                                    size_t u_off = static_cast<size_t>(uvy) * df.u_stride + uvx;
+                                    size_t v_off = static_cast<size_t>(uvy) * df.v_stride + uvx;
+                                    if (u_off < df.u.size() && v_off < df.v.size()) {
+                                        d = static_cast<int>(df.u[u_off]) - 128;
+                                        e = static_cast<int>(df.v[v_off]) - 128;
+                                    }
+                                }
+                                int r = (298 * c + 459 * e + 128) >> 8;
+                                int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
+                                int b = (298 * c + 541 * d + 128) >> 8;
+                                dst_row[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
+                                dst_row[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
+                                dst_row[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
+                                dst_row[dx * 4 + 3] = 255;
+                            }
+                        }
+                        if (!hs.host_id.empty()) {
+                            save_device_thumbnail_bmp(hs.host_id, bgra.data(), kTW, kTH, kTW * 4u);
+                        }
+                        if (!opts.host.empty() && opts.host != hs.host_id) {
+                            save_device_thumbnail_bmp(opts.host, bgra.data(), kTW, kTH, kTW * 4u);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> slk(state.stats_mu);
+                        state.decode_us = static_cast<uint32_t>(dec1 - dec0);
+                        state.fec_recovered = reassembler.fec_recovered();
+                    }
+                    std::lock_guard<std::mutex> lk(state.frame_mu);
+                    state.latest_frame = std::move(df);
+                    state.has_new_frame = true;
+                    state.latest_capture_ts_us = rf.capture_ts_us;
+                    ++state.decoded_frames;
+                    ++fps_cnt;
+                } else {
+                    std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
+                    send_udp(pli);
+                }
+            }
+        };
+
         auto process_udp = [&](int n) {
-            if (!parse_udp_packet(buf, static_cast<size_t>(n), hs.session_id,
+            const uint8_t* raw_ptr = buf;
+            size_t raw_len = static_cast<size_t>(n);
+            uint64_t rtok = 0;
+            const uint8_t* inner = nullptr;
+            size_t inner_len = 0;
+            if (unpack_relay_udp(raw_ptr, raw_len, rtok, inner, inner_len)) {
+                if (inner_len == 0) return;
+                raw_ptr = inner;
+                raw_len = inner_len;
+            }
+            if (!parse_udp_packet(raw_ptr, raw_len, hs.session_id,
                                   udp_rx_cipher, opts.encrypt, payload) || payload.empty()) {
                 return;
             }
@@ -435,95 +606,58 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             if (mtype == UdpMsgType::UDP_VIDEO_FRAG) {
                 completed.clear();
                 reassembler.push_fragment(payload.data(), payload.size(), completed);
-                for (auto& rf : completed) {
-                    bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
-                    if (reassembler.waiting_for_idr() && !is_key) {
-                        continue;
-                    }
-                    VideoCodec fcodec = (rf.video_flags & kVideoFlagHevc) ? VideoCodec::HEVC : VideoCodec::H264;
-                    if (fcodec != active_codec) {
-                        decoder.init(fcodec);
-                        active_codec = fcodec;
-                    }
-                    DecodedFrame df;
-                    if (decoder.decode(rf.data.data(), rf.data.size(), df)) {
-                        auto t_now = std::chrono::steady_clock::now();
-                        bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
-                                          (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
-                        if (want_thumb && !opts.headless && !df.y.empty() && !df.u.empty() &&
-                            df.width > 0 && df.height > 0 && df.y_stride >= df.width) {
-                            saved_first_thumb = true;
-                            last_thumb = t_now;
-                            constexpr uint32_t kTW = 320;
-                            constexpr uint32_t kTH = 180;
-                            std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
-                            uint32_t uv_h = std::max<uint32_t>(1, df.height / 2);
-                            for (uint32_t dy = 0; dy < kTH; ++dy) {
-                                uint32_t sy = (dy * df.height) / kTH;
-                                if (sy >= df.height) sy = df.height - 1;
-                                uint32_t uvy = std::min<uint32_t>(sy / 2, uv_h - 1);
-                                const size_t y_off = static_cast<size_t>(sy) * df.y_stride;
-                                if (y_off + df.width > df.y.size()) break;
-                                uint8_t* dst_row = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
-                                for (uint32_t dx = 0; dx < kTW; ++dx) {
-                                    uint32_t sx = (dx * df.width) / kTW;
-                                    if (sx >= df.width) sx = df.width - 1;
-                                    int c = static_cast<int>(df.y[y_off + sx]) - 16;
-                                    int d = 0, e = 0;
-                                    if (df.is_nv12) {
-                                        size_t uv_off = static_cast<size_t>(uvy) * df.u_stride + (sx & ~1u);
-                                        if (uv_off + 1 < df.u.size()) {
-                                            d = static_cast<int>(df.u[uv_off]) - 128;
-                                            e = static_cast<int>(df.u[uv_off + 1]) - 128;
-                                        }
-                                    } else {
-                                        size_t u_off = static_cast<size_t>(uvy) * df.u_stride + (sx / 2);
-                                        size_t v_off = static_cast<size_t>(uvy) * df.v_stride + (sx / 2);
-                                        if (u_off < df.u.size() && v_off < df.v.size()) {
-                                            d = static_cast<int>(df.u[u_off]) - 128;
-                                            e = static_cast<int>(df.v[v_off]) - 128;
-                                        }
-                                    }
-                                    int r = (298 * c + 459 * e + 128) >> 8;
-                                    int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-                                    int b = (298 * c + 541 * d + 128) >> 8;
-                                    dst_row[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
-                                    dst_row[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
-                                    dst_row[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
-                                    dst_row[dx * 4 + 3] = 255;
-                                }
-                            }
-                            if (!hs.host_id.empty()) {
-                                save_device_thumbnail_bmp(hs.host_id, bgra.data(), kTW, kTH, kTW * 4u);
-                            }
-                            if (!opts.host.empty() && opts.host != hs.host_id) {
-                                save_device_thumbnail_bmp(opts.host, bgra.data(), kTW, kTH, kTW * 4u);
-                            }
-                        }
-                        std::lock_guard<std::mutex> lk(state.frame_mu);
-                        state.latest_frame = std::move(df);
-                        state.has_new_frame = true;
-                        state.latest_capture_ts_us = rf.capture_ts_us;
-                        ++state.decoded_frames;
-                        ++fps_cnt;
-                    } else {
-                        std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
-                        send_udp(pli);
-                    }
-                }
+                handle_completed_frames();
+            } else if (mtype == UdpMsgType::UDP_VIDEO_FEC) {
+                completed.clear();
+                reassembler.push_fec_packet(payload.data(), payload.size(), completed);
+                handle_completed_frames();
             } else if (mtype == UdpMsgType::UDP_AUDIO && audio_ok && !audio_muted) {
                 ByteReader ar(payload);
                 (void)ar.read_u8();
-                (void)ar.read_u32();
+                uint32_t aseq = ar.read_u32();
                 auto acodec = static_cast<AudioCodec>(ar.read_u8());
                 uint16_t samples = ar.read_u16();
                 (void)ar.read_u64();
                 if (ar.ok() && samples > 0) {
-                    if (acodec == AudioCodec::IMA_ADPCM) {
+                    if (acodec == AudioCodec::OPUS) {
+                        if (!opus_audio_ok) {
+                            opus_audio_ok = opus_audio_dec.init(48000, 2);
+                        }
+                        if (opus_audio_ok) {
+                            if (last_audio_seq > 0 && aseq > last_audio_seq + 1 &&
+                                aseq - last_audio_seq <= 4) {
+                                uint32_t miss = aseq - last_audio_seq - 1;
+                                for (uint32_t g = 0; g < miss; ++g) {
+                                    if (opus_audio_dec.decode_plc(samples, opus_plc) && !opus_plc.empty()) {
+                                        audio_out.write_frames(opus_plc.data(), opus_plc.size() / 2);
+                                    }
+                                }
+                            }
+                            if (opus_audio_dec.decode(ar.ptr(), ar.remaining(), samples, opus_pcm) &&
+                                !opus_pcm.empty()) {
+                                audio_out.write_frames(opus_pcm.data(), opus_pcm.size() / 2);
+                                {
+                                    std::lock_guard<std::mutex> slk(state.stats_mu);
+                                    state.audio_codec_name = "OPUS";
+                                }
+                            }
+                        }
+                        last_audio_seq = aseq;
+                    } else if (acodec == AudioCodec::IMA_ADPCM) {
                         auto pcm = adpcm.decode(ar.ptr(), ar.remaining(), samples);
                         if (!pcm.empty()) audio_out.write_frames(pcm.data(), pcm.size() / 2);
+                        last_audio_seq = aseq;
+                        {
+                            std::lock_guard<std::mutex> slk(state.stats_mu);
+                            state.audio_codec_name = "ADPCM";
+                        }
                     } else if (acodec == AudioCodec::PCM16 && ar.remaining() >= samples * 4) {
                         audio_out.write_frames(reinterpret_cast<const int16_t*>(ar.ptr()), samples);
+                        last_audio_seq = aseq;
+                        {
+                            std::lock_guard<std::mutex> slk(state.stats_mu);
+                            state.audio_codec_name = "PCM16";
+                        }
                     }
                 }
             } else if (mtype == UdpMsgType::UDP_GAMEPAD_HID_OUT) {
@@ -611,8 +745,14 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             auto now = std::chrono::steady_clock::now();
             if (now - last_ping >= std::chrono::seconds(1)) {
                 last_ping = now;
+                uint32_t cur_rtt = 0;
+                {
+                    std::lock_guard<std::mutex> lk(state.stats_mu);
+                    cur_rtt = state.rtt_us;
+                }
                 ByteWriter pw;
                 pw.write_u64(steady_now_us());
+                pw.write_u32(cur_rtt);
                 tcp_ch.send_msg(TcpMsgType::PING, pw.data());
             }
             if (!tcp_ch.poll_readable(50)) continue;
@@ -631,6 +771,17 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     uint32_t hfps = r.read_u32();
                     uint32_t henc = r.read_u32();
                     uint32_t hkbps = r.read_u32();
+                    uint32_t hcap = 0, hjit = 0, hloss = 0, habr = 0;
+                    bool hzc = false;
+                    std::string henc_name;
+                    if (r.remaining() >= 2 && r.read_u16() == 0x5632) {
+                        hcap = r.read_u32();
+                        hjit = r.read_u32();
+                        hloss = r.read_u32();
+                        habr = r.read_u32();
+                        hzc = (r.read_u8() != 0);
+                        henc_name = r.read_str16();
+                    }
                     if (r.ok()) {
                         uint64_t now_us = steady_now_us();
                         std::lock_guard<std::mutex> lk(state.stats_mu);
@@ -638,6 +789,14 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         state.host_fps = hfps;
                         state.host_encode_us = henc;
                         state.host_bitrate_kbps = hkbps;
+                        if (hcap > 0 || !henc_name.empty()) {
+                            state.host_capture_us = hcap;
+                            state.jitter_us = hjit;
+                            state.loss_permille = hloss;
+                            state.abr_target_kbps = habr;
+                            state.zero_copy_active = hzc;
+                            if (!henc_name.empty()) state.encoder_name = henc_name;
+                        }
                     }
                     break;
                 }
@@ -756,6 +915,69 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         }
     });
 
+    std::thread mic_thread([&]() {
+        PulseMicCapture mic_cap;
+        OpusAudioEncoder mic_enc;
+        bool cap_open = false;
+        bool enc_open = false;
+        constexpr size_t kMicFrames = 480;
+        std::vector<int16_t> mpcm(kMicFrames);
+        std::vector<uint8_t> mpkt;
+
+        while (running) {
+            const bool want_mic_open = !opts.headless && (mic_enabled.load(std::memory_order_relaxed) ||
+                                                          ptt_mode.load(std::memory_order_relaxed));
+            if (!want_mic_open) {
+                if (cap_open) {
+                    mic_cap.close();
+                    cap_open = false;
+                }
+                if (enc_open) {
+                    mic_enc.close();
+                    enc_open = false;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                continue;
+            }
+            if (!cap_open) {
+                cap_open = mic_cap.init(48000, 1);
+                if (!cap_open) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    continue;
+                }
+                enc_open = mic_enc.init(48000, 1, 48, true);
+            }
+            if (!mic_cap.read_frames(mpcm.data(), kMicFrames)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                continue;
+            }
+            const bool tx_active = ptt_mode.load(std::memory_order_relaxed)
+                                       ? ptt_held.load(std::memory_order_relaxed)
+                                       : mic_enabled.load(std::memory_order_relaxed);
+            if (!tx_active) {
+                continue;
+            }
+            AudioCodec mcodec = AudioCodec::PCM16;
+            bool encoded = (enc_open && mic_enc.encode(mpcm.data(), kMicFrames, mpkt) && !mpkt.empty());
+            if (encoded) mcodec = AudioCodec::OPUS;
+
+            ByteWriter mw(24 + (encoded ? mpkt.size() : mpcm.size() * sizeof(int16_t)));
+            mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MIC_AUDIO));
+            mw.write_u32(mic_seq.fetch_add(1, std::memory_order_relaxed));
+            mw.write_u8(static_cast<uint8_t>(mcodec));
+            mw.write_u16(static_cast<uint16_t>(kMicFrames));
+            mw.write_u64(steady_now_us());
+            if (encoded) {
+                mw.write_bytes(mpkt.data(), mpkt.size());
+            } else {
+                mw.write_bytes(mpcm.data(), mpcm.size() * sizeof(int16_t));
+            }
+            send_udp(mw.data());
+        }
+        if (enc_open) mic_enc.close();
+        if (cap_open) mic_cap.close();
+    });
+
     // Headless benchmark mode
     if (opts.headless) {
         auto t0 = std::chrono::steady_clock::now();
@@ -773,6 +995,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 tcp_ch.close();
                 udp_thread.join();
                 tcp_thread.join();
+                mic_thread.join();
                 return 1;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -798,17 +1021,19 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         tcp_ch.close();
         udp_thread.join();
         tcp_thread.join();
+        mic_thread.join();
         return 0;
     }
 
     // Native SDL3 Window + Hardware Renderer
-    SDL_SetAppMetadata("RaguDesk", "1.2", "com.ragudesk.app");
+    SDL_SetAppMetadata("RaguDesk", "2.0.0", "com.ragudesk.app");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         running = false;
         tcp_ch.close();
         udp_thread.join();
         tcp_thread.join();
+        mic_thread.join();
         return 1;
     }
 
@@ -819,7 +1044,28 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
 
     std::string title = "RaguDesk - " + hs.peer_name + " (" + opts.host + ")";
     SDL_Window* win = SDL_CreateWindow(title.c_str(), init_w, init_h, wflags);
-    SDL_Renderer* ren = win ? SDL_CreateRenderer(win, nullptr) : nullptr;
+    SDL_Renderer* ren = nullptr;
+    if (win) {
+        auto create_ren_props = [&](const char* driver_name, bool hdr10) -> SDL_Renderer* {
+            SDL_PropertiesID rprops = SDL_CreateProperties();
+            if (!rprops) return nullptr;
+            if (driver_name) SDL_SetStringProperty(rprops, SDL_PROP_RENDERER_CREATE_NAME_STRING, driver_name);
+            SDL_SetPointerProperty(rprops, SDL_PROP_RENDERER_CREATE_WINDOW_POINTER, win);
+            SDL_SetNumberProperty(rprops, SDL_PROP_RENDERER_CREATE_PRESENT_VSYNC_NUMBER, 0);
+            if (hdr10) {
+                SDL_SetNumberProperty(rprops, SDL_PROP_RENDERER_CREATE_OUTPUT_COLORSPACE_NUMBER,
+                                      static_cast<Sint64>(SDL_COLORSPACE_HDR10));
+            }
+            SDL_Renderer* r = SDL_CreateRendererWithProperties(rprops);
+            SDL_DestroyProperties(rprops);
+            return r;
+        };
+        if (opts.stream.color_depth == ColorDepth::BIT10_HDR) {
+            ren = create_ren_props("vulkan", true);
+        }
+        if (!ren) ren = create_ren_props("vulkan", false);
+        if (!ren) ren = SDL_CreateRenderer(win, nullptr);
+    }
     if (!win || !ren) {
         std::cerr << "SDL_CreateWindow/Renderer failed: " << SDL_GetError() << "\n";
         if (win) SDL_DestroyWindow(win);
@@ -830,12 +1076,32 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         tcp_thread.join();
         return 1;
     }
-    SDL_SetRenderVSync(ren, 0); // Lowest possible display latency
+    {
+        const char* rname = SDL_GetRendererName(ren);
+        std::lock_guard<std::mutex> lk(state.stats_mu);
+        state.renderer_name = rname ? rname : "sdl3";
+    }
+    if (opts.smooth_pacing) {
+        if (!SDL_SetRenderVSync(ren, SDL_RENDERER_VSYNC_ADAPTIVE)) {
+            SDL_SetRenderVSync(ren, 1);
+        }
+    } else {
+        SDL_SetRenderVSync(ren, 0); // Lowest possible display latency
+    }
     gamepad_client.start();
 
     SDL_Texture* tex = nullptr;
     uint32_t tex_w = 0, tex_h = 0;
-    bool tex_nv12 = true;
+    SDL_PixelFormat tex_fmt = SDL_PIXELFORMAT_UNKNOWN;
+    std::vector<uint8_t> rgba_444_scratch;
+    SwsContext* yuv444_sws = nullptr;
+    uint32_t yuv444_sws_w = 0, yuv444_sws_h = 0;
+    SwsContext* p010_sws = nullptr;
+    uint32_t p010_sws_w = 0, p010_sws_h = 0;
+    bool stats_overlay_visible = false;
+    uint32_t last_render_us = 0;
+    std::deque<float> lat_hist_ms;
+    const float mouse_sens = std::clamp(opts.mouse_sensitivity, 0.25f, 3.0f);
     SDL_Texture* favicon_tex = create_ragudesk_favicon_texture(ren);
     SDL_Cursor* active_cursor = nullptr;
     SDL_Cursor* cur_pointer = SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_POINTER);
@@ -851,6 +1117,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         kHudBtnFullscreen,
         kHudBtnGameMode,
         kHudBtnAudio,
+        kHudBtnMic,
         kHudBtnDisplay,
         kHudBtnDisconnect,
         kHudBtnMinimize,
@@ -921,14 +1188,16 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         float exit_w = compact ? 46.0f : 94.0f;
         float disp_w = has_multi_disp ? (compact ? 46.0f : 70.0f) : 0.0f;
         float aud_w = compact ? 52.0f : 56.0f;
+        float mic_w = compact ? 48.0f : 62.0f;
         float game_w = compact ? 46.0f : 110.0f;
         float full_w = compact ? 46.0f : (is_fullscreen ? 110.0f : 96.0f);
-        float btns_w = min_w + exit_w + disp_w + aud_w + game_w + full_w +
-                       (has_multi_disp ? 25.0f : 20.0f);
+        float btns_w = min_w + exit_w + disp_w + aud_w + mic_w + game_w + full_w +
+                       (has_multi_disp ? 30.0f : 25.0f);
 
         float ideal_pill_w = (compact ? 210.0f : 310.0f) + btns_w;
         float max_avail = std::max(300.0f, cw - 2.0f * kHudMargin);
-        float pill_w = std::clamp(ideal_pill_w, std::min(500.0f, max_avail), max_avail);
+        float px_min = std::min(560.0f, max_avail);
+        float pill_w = std::clamp(ideal_pill_w, px_min, max_avail);
 
         float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - pill_w);
         float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudPillH);
@@ -940,6 +1209,10 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         std::string full_lbl = compact ? "Full" : (is_fullscreen ? "Window [F11]" : "Full [F11]");
         std::string game_lbl = compact ? "Game" : "Game [C+A+G]";
         std::string aud_lbl = audio_muted.load() ? "Muted" : "Audio";
+        std::string mic_lbl = ptt_mode.load()
+                                  ? (ptt_held.load() ? "PTT*" : "PTT")
+                                  : (mic_enabled.load() ? "Mic ON" : "Mic");
+        bool mic_hi = ptt_mode.load() ? ptt_held.load() : mic_enabled.load();
         std::string disp_lbl = compact ? "Disp" : "Display";
         std::string exit_lbl = compact ? "Exit" : "Disconnect";
 
@@ -961,6 +1234,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
             }
             push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(mic_w, mic_lbl, kHudBtnMic, mic_hi, false);
             push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
             push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
 
@@ -985,6 +1259,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
             }
             push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
+            push_btn(mic_w, mic_lbl, kHudBtnMic, mic_hi, false);
             push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
             push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
 
@@ -1029,10 +1304,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         }
     };
 
-    auto switch_next_display = [&]() {
-        if (hs.displays.size() <= 1) return;
-        current_display = static_cast<uint16_t>((current_display + 1) % hs.displays.size());
-        live_cfg.display_index = current_display;
+    auto send_live_stream_config = [&]() {
         ByteWriter cw;
         cw.write_u16(live_cfg.display_index);
         cw.write_u16(live_cfg.target_fps);
@@ -1041,7 +1313,24 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
         cw.write_u8(live_cfg.audio_enabled);
         cw.write_u8(live_cfg.low_latency_mode);
+        cw.write_u16(live_cfg.desired_width);
+        cw.write_u16(live_cfg.desired_height);
+        cw.write_u8(live_cfg.virtual_display_mode);
+        write_stream_config_v2_ext(cw, live_cfg);
         tcp_ch.send_msg(TcpMsgType::STREAM_CONFIG, cw.data());
+    };
+
+    auto select_display = [&](uint16_t idx) {
+        if (hs.displays.empty() || idx >= hs.displays.size()) return;
+        current_display = idx;
+        live_cfg.display_index = hs.displays[idx].index;
+        send_live_stream_config();
+        set_client_status(state, "Monitor " + std::to_string(idx + 1) + ": " + hs.displays[idx].name);
+    };
+
+    auto switch_next_display = [&]() {
+        if (hs.displays.size() <= 1) return;
+        select_display(static_cast<uint16_t>((current_display + 1) % hs.displays.size()));
     };
 
     auto toggle_game_mode = [&]() {
@@ -1096,6 +1385,10 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     hud_dragging = false;
                     hud_down_btn = kHudBtnNone;
                     held_remote_buttons = 0;
+                    if (ptt_held.exchange(false)) {
+                        std::lock_guard<std::mutex> slk(state.stats_mu);
+                        state.mic_active = false;
+                    }
                     if (relative_mouse) {
                         toggle_game_mode();
                     }
@@ -1131,11 +1424,64 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_M) {
                         bool next_mute = !audio_muted.load();
                         audio_muted = next_mute;
-                        set_client_status(state, next_mute ? "Audio Muted" : "Audio Unmuted");
+                        set_client_status(state, next_mute ? "Audio Muted (Ctrl+Alt+M)" : "Audio Unmuted");
+                        continue;
+                    }
+                    if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_V) {
+                        bool next_mic = !mic_enabled.load();
+                        mic_enabled = next_mic;
+                        if (next_mic && ptt_mode.load()) {
+                            ptt_mode = false;
+                            ptt_held = false;
+                        }
+                        live_cfg.mic_enabled = next_mic ? 1 : 0;
+                        {
+                            std::lock_guard<std::mutex> slk(state.stats_mu);
+                            state.mic_active = (!ptt_mode.load() && next_mic);
+                        }
+                        send_live_stream_config();
+                        set_client_status(state, next_mic ? "Mic Passthrough ON (Ctrl+Alt+V)" : "Mic Passthrough OFF");
+                        continue;
+                    }
+                    if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_P) {
+                        bool next_ptt = !ptt_mode.load();
+                        ptt_mode = next_ptt;
+                        ptt_held = false;
+                        if (next_ptt) {
+                            mic_enabled = true;
+                            live_cfg.mic_enabled = 1;
+                            send_live_stream_config();
+                        }
+                        {
+                            std::lock_guard<std::mutex> slk(state.stats_mu);
+                            state.mic_active = (!next_ptt && mic_enabled.load());
+                        }
+                        set_client_status(state, next_ptt ? "Push-to-Talk ON (Hold Right Alt | Ctrl+Alt+P)"
+                                                          : "Push-to-Talk OFF");
+                        continue;
+                    }
+                    if (ptt_mode.load() && ev.key.scancode == SDL_SCANCODE_RALT) {
+                        ptt_held = down;
+                        {
+                            std::lock_guard<std::mutex> slk(state.stats_mu);
+                            state.mic_active = down;
+                        }
+                        continue;
+                    }
+                    if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_O) {
+                        stats_overlay_visible = !stats_overlay_visible;
+                        set_client_status(state, stats_overlay_visible ? "Performance Overlay ON (Ctrl+Alt+O)" : "Performance Overlay OFF");
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_D && hs.displays.size() > 1) {
                         switch_next_display();
+                        continue;
+                    }
+                    if (down && ctrl_alt &&
+                        (ev.key.scancode == SDL_SCANCODE_1 || ev.key.scancode == SDL_SCANCODE_2 ||
+                         ev.key.scancode == SDL_SCANCODE_3 || ev.key.scancode == SDL_SCANCODE_4)) {
+                        uint16_t idx = static_cast<uint16_t>(ev.key.scancode - SDL_SCANCODE_1);
+                        if (idx < hs.displays.size()) select_display(idx);
                         continue;
                     }
                     if (down && ctrl_alt && ev.key.scancode == SDL_SCANCODE_Q) {
@@ -1191,8 +1537,8 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     mw.write_u32(mouse_seq++);
                     if (relative_mouse) {
                         mw.write_u8(kMouseFlagRelative);
-                        mw.write_f32(ev.motion.xrel);
-                        mw.write_f32(ev.motion.yrel);
+                        mw.write_f32(ev.motion.xrel * mouse_sens);
+                        mw.write_f32(ev.motion.yrel * mouse_sens);
                     } else {
                         float nx = 0.0f, ny = 0.0f;
                         map_window_to_norm(ev.motion.x, ev.motion.y, nx, ny);
@@ -1252,6 +1598,30 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                                         bool next_mute = !audio_muted.load();
                                         audio_muted = next_mute;
                                         set_client_status(state, next_mute ? "Audio Muted" : "Audio Unmuted");
+                                    } else if (up_btn == kHudBtnMic) {
+                                        if (ptt_mode.load()) {
+                                            ptt_mode = false;
+                                            ptt_held = false;
+                                            mic_enabled = true;
+                                            live_cfg.mic_enabled = 1;
+                                            {
+                                                std::lock_guard<std::mutex> slk(state.stats_mu);
+                                                state.mic_active = true;
+                                            }
+                                            send_live_stream_config();
+                                            set_client_status(state, "Mic Passthrough ON (Open Mic)");
+                                        } else {
+                                            bool next_mic = !mic_enabled.load();
+                                            mic_enabled = next_mic;
+                                            live_cfg.mic_enabled = next_mic ? 1 : 0;
+                                            {
+                                                std::lock_guard<std::mutex> slk(state.stats_mu);
+                                                state.mic_active = next_mic;
+                                            }
+                                            send_live_stream_config();
+                                            set_client_status(state, next_mic ? "Mic Passthrough ON (Ctrl+Alt+V)"
+                                                                              : "Mic Passthrough OFF");
+                                        }
                                     } else if (up_btn == kHudBtnDisplay) {
                                         switch_next_display();
                                     } else if (up_btn == kHudBtnDisconnect) {
@@ -1383,6 +1753,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         }
 
         // Upload latest video frame if arrived
+        uint64_t frame_render_t0 = steady_now_us();
         DecodedFrame df;
         bool got_frame = false;
         {
@@ -1396,25 +1767,114 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         }
 
         if (got_frame && df.width > 0 && df.height > 0) {
-            if (!tex || tex_w != df.width || tex_h != df.height || tex_nv12 != df.is_nv12) {
+            SDL_PixelFormat want_fmt = SDL_PIXELFORMAT_IYUV;
+            if (df.is_nv12) {
+                want_fmt = (df.color_depth == ColorDepth::BIT10_HDR)
+                               ? SDL_PIXELFORMAT_P010
+                               : SDL_PIXELFORMAT_NV12;
+            } else if (df.chroma == ChromaFormat::YUV444) {
+                want_fmt = SDL_PIXELFORMAT_RGBA32;
+            }
+
+            if (!tex || tex_w != df.width || tex_h != df.height || tex_fmt != want_fmt) {
                 if (tex) SDL_DestroyTexture(tex);
-                SDL_PixelFormat fmt = df.is_nv12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV;
-                tex = SDL_CreateTexture(ren, fmt, SDL_TEXTUREACCESS_STREAMING,
-                                        static_cast<int>(df.width), static_cast<int>(df.height));
+                auto make_stream_tex = [&](SDL_PixelFormat pfmt) -> SDL_Texture* {
+                    SDL_PropertiesID tprops = SDL_CreateProperties();
+                    if (!tprops) {
+                        return SDL_CreateTexture(ren, pfmt, SDL_TEXTUREACCESS_STREAMING,
+                                                 static_cast<int>(df.width), static_cast<int>(df.height));
+                    }
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, static_cast<Sint64>(pfmt));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                                          static_cast<Sint64>(SDL_TEXTUREACCESS_STREAMING));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(df.width));
+                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(df.height));
+                    if (pfmt == SDL_PIXELFORMAT_P010) {
+                        SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                                              static_cast<Sint64>(SDL_COLORSPACE_HDR10));
+                    } else if (pfmt == SDL_PIXELFORMAT_NV12 || pfmt == SDL_PIXELFORMAT_IYUV) {
+                        SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
+                                              static_cast<Sint64>(SDL_COLORSPACE_BT709_LIMITED));
+                    }
+                    SDL_Texture* t = SDL_CreateTextureWithProperties(ren, tprops);
+                    SDL_DestroyProperties(tprops);
+                    if (!t) {
+                        t = SDL_CreateTexture(ren, pfmt, SDL_TEXTUREACCESS_STREAMING,
+                                              static_cast<int>(df.width), static_cast<int>(df.height));
+                    }
+                    return t;
+                };
+                tex = make_stream_tex(want_fmt);
+                if (!tex && want_fmt == SDL_PIXELFORMAT_P010) {
+                    want_fmt = SDL_PIXELFORMAT_RGBA32;
+                    tex = make_stream_tex(want_fmt);
+                }
                 tex_w = df.width;
                 tex_h = df.height;
-                tex_nv12 = df.is_nv12;
+                tex_fmt = want_fmt;
             }
             if (tex) {
-                if (df.is_nv12) {
+                if (tex_fmt == SDL_PIXELFORMAT_NV12 || tex_fmt == SDL_PIXELFORMAT_P010) {
                     SDL_UpdateNVTexture(tex, nullptr,
                                         df.y.data(), static_cast<int>(df.y_stride),
                                         df.u.data(), static_cast<int>(df.u_stride));
-                } else {
+                } else if (tex_fmt == SDL_PIXELFORMAT_IYUV) {
                     SDL_UpdateYUVTexture(tex, nullptr,
                                          df.y.data(), static_cast<int>(df.y_stride),
                                          df.u.data(), static_cast<int>(df.u_stride),
                                          df.v.data(), static_cast<int>(df.v_stride));
+                } else if (tex_fmt == SDL_PIXELFORMAT_RGBA32 && df.chroma == ChromaFormat::YUV444) {
+                    if (!yuv444_sws || yuv444_sws_w != df.width || yuv444_sws_h != df.height) {
+                        if (yuv444_sws) sws_freeContext(yuv444_sws);
+                        yuv444_sws = sws_getContext(
+                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_YUV444P,
+                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_RGBA,
+                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                        if (yuv444_sws) {
+                            const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
+                            sws_setColorspaceDetails(yuv444_sws, coeffs, 0, coeffs, 1, 0, 1 << 16, 1 << 16);
+                        }
+                        yuv444_sws_w = df.width;
+                        yuv444_sws_h = df.height;
+                    }
+                    rgba_444_scratch.resize(static_cast<size_t>(df.width) * df.height * 4u);
+                    if (yuv444_sws) {
+                        const uint8_t* src_slices[4] = {df.y.data(), df.u.data(), df.v.data(), nullptr};
+                        int src_strides[4] = {static_cast<int>(df.y_stride),
+                                              static_cast<int>(df.u_stride),
+                                              static_cast<int>(df.v_stride), 0};
+                        uint8_t* dst_slices[4] = {rgba_444_scratch.data(), nullptr, nullptr, nullptr};
+                        int dst_strides[4] = {static_cast<int>(df.width * 4u), 0, 0, 0};
+                        sws_scale(yuv444_sws, src_slices, src_strides, 0,
+                                  static_cast<int>(df.height), dst_slices, dst_strides);
+                    }
+                    SDL_UpdateTexture(tex, nullptr, rgba_444_scratch.data(), static_cast<int>(df.width * 4u));
+                } else if (tex_fmt == SDL_PIXELFORMAT_RGBA32 &&
+                           df.color_depth == ColorDepth::BIT10_HDR && df.is_nv12) {
+                    if (!p010_sws || p010_sws_w != df.width || p010_sws_h != df.height) {
+                        if (p010_sws) sws_freeContext(p010_sws);
+                        p010_sws = sws_getContext(
+                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_P010LE,
+                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_RGBA,
+                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
+                        if (p010_sws) {
+                            const int* coeffs = sws_getCoefficients(SWS_CS_BT2020);
+                            sws_setColorspaceDetails(p010_sws, coeffs, 0, coeffs, 1, 0, 1 << 16, 1 << 16);
+                        }
+                        p010_sws_w = df.width;
+                        p010_sws_h = df.height;
+                    }
+                    rgba_444_scratch.resize(static_cast<size_t>(df.width) * df.height * 4u);
+                    if (p010_sws) {
+                        const uint8_t* src_slices[4] = {df.y.data(), df.u.data(), nullptr, nullptr};
+                        int src_strides[4] = {static_cast<int>(df.y_stride),
+                                              static_cast<int>(df.u_stride), 0, 0};
+                        uint8_t* dst_slices[4] = {rgba_444_scratch.data(), nullptr, nullptr, nullptr};
+                        int dst_strides[4] = {static_cast<int>(df.width * 4u), 0, 0, 0};
+                        sws_scale(p010_sws, src_slices, src_strides, 0,
+                                  static_cast<int>(df.height), dst_slices, dst_strides);
+                    }
+                    SDL_UpdateTexture(tex, nullptr, rgba_444_scratch.data(), static_cast<int>(df.width * 4u));
                 }
             }
         }
@@ -1623,10 +2083,122 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                                     ty + 7.0f, shown.c_str());
             }
 
+            if (stats_overlay_visible) {
+                uint32_t s_fps = 0, s_cap = 0, s_enc = 0, s_dec = 0, s_rtt = 0, s_jit = 0, s_loss = 0, s_abr = 0;
+                uint64_t s_fec = 0;
+                bool s_zc = false, s_mic = false;
+                std::string s_ename, s_dname, s_rname, s_acodec, s_netpath;
+                {
+                    std::lock_guard<std::mutex> slk(state.stats_mu);
+                    s_fps = state.client_fps;
+                    s_cap = state.host_capture_us;
+                    s_enc = state.host_encode_us;
+                    s_dec = state.decode_us;
+                    s_rtt = state.rtt_us;
+                    s_jit = state.jitter_us;
+                    s_loss = state.loss_permille;
+                    s_abr = state.abr_target_kbps;
+                    s_fec = state.fec_recovered;
+                    s_zc = state.zero_copy_active;
+                    s_ename = state.encoder_name;
+                    s_dname = state.decoder_name;
+                    s_rname = state.renderer_name;
+                    s_acodec = state.audio_codec_name;
+                    s_mic = state.mic_active;
+                    s_netpath = net_path_label;
+                }
+                SDL_FRect ov{14.0f, std::max(14.0f, ch - 160.0f), 544.0f, 146.0f};
+                draw_filled_rounded_rect(ren, ov, 12.0f, rgba_f(11, 14, 21, 224));
+                draw_stroked_rounded_rect(ren, ov, 12.0f, 1.1f, kColCoral);
+
+                const char* mic_tag = ptt_mode.load()
+                                          ? (ptt_held.load() ? "PTT*" : "PTT")
+                                          : (s_mic ? "ON" : "OFF");
+                char l1[160], l2[160], l3[160], l4[160];
+                std::snprintf(l1, sizeof(l1), "RAGUDESK v2.0 TELEMETRY (Ctrl+Alt+O)  %u FPS %ux%u [%s | %s]",
+                              s_fps, tex_w, tex_h, opts.smooth_pacing ? "Smooth" : "MinLat", s_netpath.c_str());
+                std::snprintf(l2, sizeof(l2), "Pipeline: %s -> %s -> SDL(%s)%s",
+                              s_ename.c_str(), s_dname.c_str(), s_rname.c_str(),
+                              s_zc ? " [DMA-BUF 0-Copy]" : "");
+                std::snprintf(l3, sizeof(l3), "Lat(ms): Cap %.1f | Enc %.1f | RTT %.1f (J %.1f) | Dec %.1f | Ren %.1f",
+                              s_cap / 1000.0, s_enc / 1000.0, s_rtt / 1000.0,
+                              s_jit / 1000.0, s_dec / 1000.0, last_render_us / 1000.0);
+                std::snprintf(l4, sizeof(l4), "Net: Loss %.1f%% | FEC %llu | ABR %.1fM | %s | MIC:%s",
+                              s_loss / 10.0, static_cast<unsigned long long>(s_fec),
+                              s_abr / 1000.0, s_acodec.c_str(), mic_tag);
+
+                SDL_SetRenderDrawColorFloat(ren, kColCoralGlow.r, kColCoralGlow.g, kColCoralGlow.b, 1.0f);
+                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 10.0f, l1);
+                SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, 1.0f);
+                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 28.0f, l2);
+                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 46.0f, l3);
+                SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, 1.0f);
+                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 64.0f, l4);
+
+                SDL_FRect sp{ov.x + 12.0f, ov.y + 84.0f, ov.w - 24.0f, 50.0f};
+                draw_filled_rounded_rect(ren, sp, 7.0f, rgba_f(17, 23, 34, 210));
+                draw_stroked_rounded_rect(ren, sp, 7.0f, 0.8f, rgba_f(255, 255, 255, 28));
+
+                float max_ms = 20.0f;
+                float cur_ms = lat_hist_ms.empty() ? 0.0f : lat_hist_ms.back();
+                for (float v : lat_hist_ms) {
+                    if (v > max_ms) max_ms = v;
+                }
+                max_ms = std::min(120.0f, max_ms * 1.15f);
+
+                // 16.6ms (60 FPS budget) baseline guide inside sparkline
+                float y60 = sp.y + sp.h - 4.0f - (16.6f / max_ms) * (sp.h - 8.0f);
+                if (y60 > sp.y + 3.0f && y60 < sp.y + sp.h - 3.0f) {
+                    SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, 0.28f);
+                    SDL_RenderLine(ren, sp.x + 4.0f, y60, sp.x + sp.w - 4.0f, y60);
+                }
+
+                if (lat_hist_ms.size() >= 2) {
+                    const size_t npts = lat_hist_ms.size();
+                    const float inner_w = sp.w - 8.0f;
+                    const float inner_h = sp.h - 8.0f;
+                    for (size_t i = 1; i < npts; ++i) {
+                        float x0 = sp.x + 4.0f + (static_cast<float>(i - 1) / 95.0f) * inner_w;
+                        float x1 = sp.x + 4.0f + (static_cast<float>(i) / 95.0f) * inner_w;
+                        float v0 = std::clamp(lat_hist_ms[i - 1], 0.0f, max_ms);
+                        float v1 = std::clamp(lat_hist_ms[i], 0.0f, max_ms);
+                        float y0 = sp.y + sp.h - 4.0f - (v0 / max_ms) * inner_h;
+                        float y1 = sp.y + sp.h - 4.0f - (v1 / max_ms) * inner_h;
+                        bool healthy = (v1 <= 16.6f);
+                        SDL_SetRenderDrawColorFloat(ren,
+                                                    healthy ? kColEmerald.r : kColCoralGlow.r,
+                                                    healthy ? kColEmerald.g : kColCoralGlow.g,
+                                                    healthy ? kColEmerald.b : kColCoralGlow.b,
+                                                    0.95f);
+                        SDL_RenderLine(ren, x0, y0, x1, y1);
+                    }
+                }
+                char sp_lbl[64];
+                std::snprintf(sp_lbl, sizeof(sp_lbl), "Tot %.1fms  Max %.1fms", cur_ms, max_ms / 1.15f);
+                SDL_SetRenderDrawColorFloat(ren, kColMuted.r, kColMuted.g, kColMuted.b, 0.9f);
+                SDL_RenderDebugText(ren, sp.x + sp.w - static_cast<float>(std::strlen(sp_lbl)) * 8.0f - 8.0f,
+                                    sp.y + 6.0f, sp_lbl);
+            }
+
             SDL_SetRenderScale(ren, 1.0f, 1.0f);
         }
 
         SDL_RenderPresent(ren);
+        if (got_frame) {
+            uint32_t ren_sample = static_cast<uint32_t>(steady_now_us() - frame_render_t0);
+            last_render_us = (last_render_us == 0) ? ren_sample : ((last_render_us * 3u + ren_sample) / 4u);
+            uint32_t h_cap = 0, h_enc = 0, h_rtt = 0, h_dec = 0;
+            {
+                std::lock_guard<std::mutex> slk(state.stats_mu);
+                h_cap = state.host_capture_us;
+                h_enc = state.host_encode_us;
+                h_rtt = state.rtt_us;
+                h_dec = state.decode_us;
+            }
+            float tot_ms = (h_cap + h_enc + h_rtt + h_dec + last_render_us) / 1000.0f;
+            lat_hist_ms.push_back(tot_ms);
+            if (lat_hist_ms.size() > 96) lat_hist_ms.pop_front();
+        }
 
         if (opts.benchmark_frames > 0 &&
             bench_start_frames >= static_cast<uint64_t>(opts.benchmark_frames)) {
@@ -1643,8 +2215,11 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     tcp_ch.close();
     udp_thread.join();
     tcp_thread.join();
+    mic_thread.join();
     if (audio_ok) audio_out.close();
 
+    if (yuv444_sws) sws_freeContext(yuv444_sws);
+    if (p010_sws) sws_freeContext(p010_sws);
     if (cur_pointer) SDL_DestroyCursor(cur_pointer);
     if (cur_move) SDL_DestroyCursor(cur_move);
     if (cur_default) SDL_DestroyCursor(cur_default);

@@ -31,6 +31,7 @@ struct HandshakeResult {
     std::string client_id;
     bool used_trusted_token = false;
     bool pair_requested = false;
+    uint32_t peer_caps = 0;
     std::vector<RemoteDisplayInfo> displays;
 };
 
@@ -64,7 +65,8 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
                                        SessionCipher& out_cipher,
                                        bool require_encryption = true,
                                        const std::string& host_id = "",
-                                       std::function<std::string(const std::string&)> lookup_trusted_token = nullptr);
+                                       std::function<std::string(const std::string&)> lookup_trusted_token = nullptr,
+                                       uint32_t local_caps = 0);
 
 // Client-side E2EE X25519 + PIN/Token HMAC handshake
 HandshakeResult perform_client_handshake(TcpSocket& sock,
@@ -75,7 +77,8 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
                                          bool enable_encryption = true,
                                          const std::string& client_id = "",
                                          const std::string& trusted_token = "",
-                                         bool request_pair = true);
+                                         bool request_pair = true,
+                                         uint32_t local_caps = 0);
 
 // Helper to pack & encrypt a UDP datagram
 std::vector<uint8_t> build_udp_packet(uint32_t session_id,

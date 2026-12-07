@@ -35,6 +35,14 @@ namespace {
 
 constexpr GUID kAttrAvDecVideoAccelH264 = {
     0xf7db8a2f, 0x4f48, 0x4ee8, {0xae, 0x31, 0x8b, 0x6e, 0xbe, 0x55, 0x8a, 0xe2}};
+constexpr GUID kMfSubTypeAv1Dec = {
+    0x31305641u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+
+GUID mf_dec_subtype(VideoCodec c) {
+    if (c == VideoCodec::AV1) return kMfSubTypeAv1Dec;
+    if (c == VideoCodec::HEVC) return MFVideoFormat_HEVC;
+    return MFVideoFormat_H264;
+}
 
 struct ThreadComGuard {
     bool initialized = false;
@@ -337,7 +345,9 @@ struct WinMfDecoder::Impl {
             CoTaskMemFree(fname_w);
         }
         if (friendly.empty()) {
-            friendly = (target_codec == VideoCodec::HEVC) ? "MF-HEVC-Dec" : "MF-H264-Dec";
+            friendly = (target_codec == VideoCodec::AV1)
+                           ? "MF-AV1-Dec"
+                           : ((target_codec == VideoCodec::HEVC) ? "MF-HEVC-Dec" : "MF-H264-Dec");
         }
 
         bool async_flag = false;
@@ -398,9 +408,7 @@ struct WinMfDecoder::Impl {
             set_codec_bool(capi.Get(), CODECAPI_AVLowLatencyMode, true);
         }
 
-        const GUID in_subtype = (target_codec == VideoCodec::HEVC)
-                                    ? MFVideoFormat_HEVC
-                                    : MFVideoFormat_H264;
+        const GUID in_subtype = mf_dec_subtype(target_codec);
         ComPtr<IMFMediaType> in_mt;
         if (FAILED(MFCreateMediaType(&in_mt)) || !in_mt) {
             if (bound_d3d11) cand->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
@@ -717,9 +725,7 @@ bool WinMfDecoder::init(VideoCodec codec) {
     impl_->codec = codec;
     impl_->frame_index = 0;
 
-    const GUID in_subtype = (codec == VideoCodec::HEVC)
-                                ? MFVideoFormat_HEVC
-                                : MFVideoFormat_H264;
+    const GUID in_subtype = mf_dec_subtype(codec);
     MFT_REGISTER_TYPE_INFO in_info{MFMediaType_Video, in_subtype};
 
     const UINT32 passes[2] = {

@@ -169,7 +169,8 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
                                        SessionCipher& out_cipher,
                                        bool require_encryption,
                                        const std::string& host_id,
-                                       std::function<std::string(const std::string&)> lookup_trusted_token) {
+                                       std::function<std::string(const std::string&)> lookup_trusted_token,
+                                       uint32_t local_caps) {
     HandshakeResult res;
     TcpMsgType type{};
     uint8_t flags = 0;
@@ -188,6 +189,12 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
     r.read_bytes(client_pub.data(), 32);
     r.read_bytes(client_nonce.data(), 32);
     std::string client_name = r.read_str16();
+    uint32_t peer_caps = 0;
+    if (r.ok() && r.remaining() >= 6) {
+        if (r.read_u16() == kCapsMagic) {
+            peer_caps = r.read_u32();
+        }
+    }
     if (!r.ok() || ver != kProtocolVersion) {
         res.error = "Unsupported protocol version";
         return res;
@@ -226,6 +233,10 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
         w.write_bytes(host_nonce.data(), 32);
         w.write_str16(host_name);
         w.write_str16(host_id);
+        if (local_caps != 0) {
+            w.write_u16(kCapsMagic);
+            w.write_u32(local_caps);
+        }
         if (!send_raw_tcp_frame(sock, TcpMsgType::HELLO_ACK, 0, w.data().data(), w.data().size())) {
             res.error = "Failed to send HELLO_ACK";
             return res;
@@ -263,6 +274,7 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
     if (ar.remaining() >= 1) {
         cfg.virtual_display_mode = ar.read_u8();
     }
+    read_stream_config_v2_ext(ar, cfg);
     if (!ar.ok()) {
         res.error = "Malformed AUTH";
         return res;
@@ -325,6 +337,7 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
     res.client_id = client_id;
     res.used_trusted_token = used_token;
     res.pair_requested = pair_requested;
+    res.peer_caps = peer_caps;
     res.displays = displays;
     return res;
 }
@@ -337,7 +350,8 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
                                          bool enable_encryption,
                                          const std::string& client_id,
                                          const std::string& trusted_token,
-                                         bool request_pair) {
+                                         bool request_pair,
+                                         uint32_t local_caps) {
     HandshakeResult res;
 
     Bytes32 client_pub{}, client_priv{}, client_nonce{};
@@ -355,6 +369,10 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
         w.write_bytes(client_pub.data(), 32);
         w.write_bytes(client_nonce.data(), 32);
         w.write_str16(client_name);
+        if (local_caps != 0) {
+            w.write_u16(kCapsMagic);
+            w.write_u32(local_caps);
+        }
         if (!send_raw_tcp_frame(sock, TcpMsgType::HELLO, 0, w.data().data(), w.data().size())) {
             res.error = "Failed to send HELLO";
             return res;
@@ -380,6 +398,12 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
     r.read_bytes(host_nonce.data(), 32);
     std::string host_name = r.read_str16();
     std::string host_id = (r.remaining() >= 2) ? r.read_str16() : "";
+    uint32_t peer_caps = 0;
+    if (r.ok() && r.remaining() >= 6) {
+        if (r.read_u16() == kCapsMagic) {
+            peer_caps = r.read_u32();
+        }
+    }
     if (!r.ok() || ver != kProtocolVersion) {
         res.error = "Invalid HELLO_ACK";
         return res;
@@ -411,6 +435,7 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
         w.write_u8((request_pair && !use_token) ? 1 : 0);
         w.write_str16(client_id);
         w.write_u8(desired_config.virtual_display_mode);
+        write_stream_config_v2_ext(w, desired_config);
         if (!send_raw_tcp_frame(sock, TcpMsgType::AUTH, 0, w.data().data(), w.data().size())) {
             res.error = "Failed to send AUTH";
             return res;
@@ -454,6 +479,7 @@ HandshakeResult perform_client_handshake(TcpSocket& sock,
     res.host_id = host_id;
     res.client_id = client_id;
     res.used_trusted_token = use_token;
+    res.peer_caps = peer_caps;
     return res;
 }
 

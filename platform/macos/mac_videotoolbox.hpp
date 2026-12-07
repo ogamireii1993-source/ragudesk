@@ -13,16 +13,21 @@
 
 namespace novadesk {
 
-// Hardware H.264 / HEVC decoder using Apple VideoToolbox -> NV12 CVPixelBuffer (Metal-compatible)
+// Hardware H.264 / HEVC / AV1 (M3+) decoder using Apple VideoToolbox -> Metal-compatible CVPixelBuffer
 class MacVTDecoder {
 public:
     MacVTDecoder() = default;
     ~MacVTDecoder();
 
     bool init(VideoCodec codec);
+    bool init(VideoCodec codec, bool hdr10, bool yuv444);
     // Returns a retained CVPixelBufferRef on success (caller must CVPixelBufferRelease), or nullptr
-    CVPixelBufferRef decode_to_pixel_buffer(const uint8_t* annexb_data, size_t len);
-    std::string name() const { return (codec_ == VideoCodec::HEVC) ? "VideoToolbox-HEVC" : "VideoToolbox-H264"; }
+    CVPixelBufferRef decode_to_pixel_buffer(const uint8_t* bitstream_data, size_t len);
+    std::string name() const {
+        if (codec_ == VideoCodec::AV1) return "VideoToolbox-AV1";
+        if (codec_ == VideoCodec::HEVC) return hdr10_ ? "VideoToolbox-HEVC-HDR10" : "VideoToolbox-HEVC";
+        return yuv444_ ? "VideoToolbox-H264-444" : "VideoToolbox-H264";
+    }
 
 private:
     void reset_session();
@@ -37,12 +42,15 @@ private:
 
     std::mutex mu_;
     VideoCodec codec_ = VideoCodec::H264;
+    bool hdr10_ = false;
+    bool yuv444_ = false;
     VTDecompressionSessionRef session_ = nullptr;
     CMVideoFormatDescriptionRef fmt_desc_ = nullptr;
 
     std::vector<uint8_t> vps_;
     std::vector<uint8_t> sps_;
     std::vector<uint8_t> pps_;
+    std::vector<uint8_t> av1_seq_obu_;
     bool params_dirty_ = false;
 
     CVPixelBufferRef latest_pb_ = nullptr;
@@ -56,8 +64,10 @@ public:
 
     bool init(uint32_t width, uint32_t height, uint32_t fps,
               uint32_t bitrate_kbps, VideoCodec codec, bool prefer_hw = true) override;
+    bool init(const VideoEncodeConfig& cfg) override;
     bool encode(const CapturedFrame& frame, EncodedPacket& out_pkt) override;
     void force_keyframe() override;
+    bool set_bitrate(uint32_t bitrate_kbps) override;
     std::string name() const override { return encoder_name_; }
     VideoCodec codec() const override { return codec_; }
 
@@ -76,6 +86,7 @@ private:
     uint32_t fps_ = 60;
     int64_t frame_pts_ = 0;
     VideoCodec codec_ = VideoCodec::H264;
+    bool hdr10_ = false;
     std::string encoder_name_ = "VideoToolbox";
     std::atomic<bool> force_idr_{false};
 

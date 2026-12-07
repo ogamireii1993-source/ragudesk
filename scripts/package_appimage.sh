@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 ARCH="$(uname -m)"
 DIST_DIR="$ROOT_DIR/dist"
 APPDIR="$DIST_DIR/_AppDir"
@@ -21,7 +21,7 @@ mkdir -p \
     "$APPDIR/usr/share/ragudesk/devices" \
     "$APPDIR/usr/libexec/ragudesk"
 
-for b in ragudesk ragudesk-host ragudesk-client; do
+for b in ragudesk ragudesk-host ragudesk-client ragudesk-relay; do
     if [[ -f "build/$b" ]]; then
         install -m 0755 "build/$b" "$APPDIR/usr/bin/$b"
     fi
@@ -71,6 +71,10 @@ case "${1:-}" in
         fi
         exec "$HERE/usr/bin/ragudesk" "$@"
         ;;
+    --relay)
+        shift
+        exec "$HERE/usr/bin/ragudesk-relay" "$@"
+        ;;
     --probe|--pin|--port|--fps|--bitrate|--codec|--display|--res|--backend|--virtual-*|--no-*|-h|--help)
         exec "$HERE/usr/bin/ragudesk-host" "$@"
         ;;
@@ -111,7 +115,7 @@ copy_ffmpeg_deps() {
             [[ -n "$path" && -f "$path" ]] || continue
             local bn
             bn="$(basename "$path")"
-            if [[ "$bn" == libavcodec.so* || "$bn" == libavutil.so* || "$bn" == libswscale.so* ]]; then
+            if [[ "$bn" == libavcodec.so* || "$bn" == libavfilter.so* || "$bn" == libavutil.so* || "$bn" == libswscale.so* || "$bn" == libopus.so* ]]; then
                 queue+=("$path")
             fi
         done < <(ldd "$root_bin" 2>/dev/null | awk '/=> \// {print $3}')

@@ -1,4 +1,5 @@
 #include "host_engine.hpp"
+#include "stun.hpp"
 #include "trust_store.hpp"
 
 #include <algorithm>
@@ -84,6 +85,21 @@ void HostEngine::set_pin(const std::string& new_pin) {
     pin_ = new_pin;
 }
 
+void HostEngine::set_client_permissions(uint32_t perm_mask) {
+    client_perms_.store(perm_mask, std::memory_order_relaxed);
+    if ((perm_mask & kPermInput) == 0 && input_) {
+        input_->release_all();
+    }
+    if ((perm_mask & kPermGamepad) == 0 && gamepad_) {
+        gamepad_->release_all();
+    }
+    if (session_active_.load()) {
+        ByteWriter w(4);
+        w.write_u32(perm_mask);
+        tcp_ch_.send_msg(TcpMsgType::CLIENT_PERMISSIONS, w.data());
+    }
+}
+
 HostStats HostEngine::stats() const {
     std::lock_guard<std::mutex> lk(stats_mu_);
     return stats_;
@@ -96,6 +112,14 @@ std::vector<RemoteDisplayInfo> HostEngine::displays() const {
 
 std::vector<TrustedClient> HostEngine::trusted_clients() const {
     return list_trusted_clients();
+}
+
+bool HostEngine::revoke_trusted_client(const std::string& client_id) {
+    bool removed = remove_trusted_client(client_id);
+    if (removed) {
+        log("Revoked trusted client: " + client_id);
+    }
+    return removed;
 }
 
 void HostEngine::revoke_trusted_clients() {
@@ -181,6 +205,24 @@ bool HostEngine::send_file_to_client(const std::string& local_path) {
         active_transfers_.fetch_sub(1);
     }).detach();
     return true;
+}
+
+void HostEngine::set_audio_encoder(std::unique_ptr<IAudioPacketEncoder> enc) {
+    audio_enc_ = std::move(enc);
+}
+
+void HostEngine::set_mic_sink(std::unique_ptr<IMicSink> sink) {
+    std::lock_guard<std::mutex> mlk(mic_mu_);
+    if (mic_sink_open_ && mic_sink_) mic_sink_->close();
+    mic_sink_open_ = false;
+    mic_sink_ = std::move(sink);
+}
+
+void HostEngine::set_mic_decoder(std::unique_ptr<IAudioPacketDecoder> dec) {
+    std::lock_guard<std::mutex> mlk(mic_mu_);
+    if (mic_dec_open_ && mic_dec_) mic_dec_->close();
+    mic_dec_open_ = false;
+    mic_dec_ = std::move(dec);
 }
 
 void HostEngine::set_gamepad_host(std::unique_ptr<IGamepadHost> gamepad) {
@@ -279,6 +321,9 @@ bool HostEngine::start(const HostOptions& opts) {
 
     running_ = true;
     accept_thread_ = std::thread(&HostEngine::accept_loop, this);
+    if (!opts.relay_server.empty()) {
+        relay_thread_ = std::thread(&HostEngine::relay_loop, this);
+    }
     return true;
 }
 
@@ -286,7 +331,16 @@ void HostEngine::stop() {
     running_ = false;
     listener_.close();
     beacon_.stop();
+    {
+        std::shared_ptr<TcpSocket> ctrl;
+        {
+            std::lock_guard<std::mutex> rlk(relay_mu_);
+            ctrl = std::move(relay_ctrl_sock_);
+        }
+        if (ctrl) ctrl->close();
+    }
     if (accept_thread_.joinable()) accept_thread_.join();
+    if (relay_thread_.joinable()) relay_thread_.join();
     stop_active_session();
     if (clipboard_) clipboard_->stop();
     udp_sock_.close();
@@ -297,8 +351,11 @@ void HostEngine::accept_loop() {
         if (!session_active_ &&
             (video_thread_.joinable() || audio_thread_.joinable() ||
              udp_rx_thread_.joinable() || tcp_rx_thread_.joinable())) {
-            stop_active_session();
-            log("Session ended");
+            std::lock_guard<std::mutex> slk(session_ctrl_mu_);
+            if (!session_active_) {
+                stop_active_session();
+                log("Session ended");
+            }
         }
         TcpSocket client = listener_.accept_one(200);
         if (!client.valid()) continue;
@@ -306,8 +363,187 @@ void HostEngine::accept_loop() {
         std::string ip = client.peer_ip();
         log("Incoming connection from " + ip);
         // Cleanly kick previous session if a new client connects
+        std::lock_guard<std::mutex> slk(session_ctrl_mu_);
         stop_active_session();
         run_session(std::move(client));
+    }
+}
+
+void HostEngine::relay_loop() {
+    while (running_) {
+        TcpSocket ctrl = TcpSocket::connect_to(opts_.relay_server, opts_.relay_port, 3000);
+        if (!ctrl.valid()) {
+            for (int i = 0; i < 20 && running_; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
+        }
+
+        auto lans = get_local_lan_ips();
+        std::string lan_ip = lans.empty() ? std::string("127.0.0.1") : lans[0];
+        ByteWriter rw;
+        rw.write_str16(opts_.relay_token);
+        rw.write_str16(format_remote_id(host_id_));
+        rw.write_str16(lan_ip);
+        rw.write_u16(opts_.tcp_port);
+        rw.write_u16(udp_sock_.local_port());
+        if (!send_relay_frame(ctrl, RelayMsgType::HOST_REGISTER, rw.data())) {
+            ctrl.close();
+            continue;
+        }
+
+        RelayMsgType rtype{};
+        std::vector<uint8_t> ack_pl;
+        if (!recv_relay_frame(ctrl, rtype, ack_pl, 4000) ||
+            rtype != RelayMsgType::HOST_REGISTER_ACK) {
+            ctrl.close();
+            continue;
+        }
+        ByteReader ar(ack_pl);
+        if (ar.read_u8() == 0) {
+            log("Relay registration rejected: " + ar.read_str16());
+            ctrl.close();
+            for (int i = 0; i < 30 && running_; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+            continue;
+        }
+        std::string pub_ip = ar.read_str16();
+        uint16_t rel_udp_port = ar.read_u16();
+        log("Registered on WAN relay " + opts_.relay_server + ":" + std::to_string(opts_.relay_port) +
+            " (public=" + pub_ip + ")");
+
+        auto ctrl_ptr = std::make_shared<TcpSocket>(std::move(ctrl));
+        {
+            std::lock_guard<std::mutex> rlk(relay_mu_);
+            relay_ctrl_sock_ = ctrl_ptr;
+        }
+
+        std::string last_pub_ip = pub_ip;
+        auto send_stun_heartbeat = [&]() {
+            if (rel_udp_port == 0 || session_active_.load(std::memory_order_acquire)) return;
+            std::string mapped_ip;
+            uint16_t mapped_port = 0;
+            if (stun_discover_public_endpoint(udp_sock_, opts_.relay_server, rel_udp_port,
+                                              mapped_ip, mapped_port, 400)) {
+                last_pub_ip = mapped_ip;
+                ByteWriter hbw;
+                hbw.write_str16(mapped_ip);
+                hbw.write_u16(mapped_port);
+                send_relay_frame(*ctrl_ptr, RelayMsgType::HOST_HEARTBEAT, hbw.data());
+            }
+        };
+        send_stun_heartbeat();
+
+        auto last_hb = std::chrono::steady_clock::now();
+        while (running_) {
+            if (!ctrl_ptr->valid()) break;
+            bool readable = ctrl_ptr->poll_readable(150);
+            auto now = std::chrono::steady_clock::now();
+            if (readable) {
+                RelayMsgType mt{};
+                std::vector<uint8_t> mpl;
+                if (!ctrl_ptr->valid() || !recv_relay_frame(*ctrl_ptr, mt, mpl, 2000)) {
+                    break;
+                }
+                if (mt == RelayMsgType::PUNCH_NOTIFY) {
+                    ByteReader pr(mpl);
+                    uint64_t btok = pr.read_u64();
+                    std::string cli_pub_ip = pr.read_str16();
+                    uint16_t cli_udp_port = pr.read_u16();
+                    uint16_t notify_udp_port = pr.read_u16();
+                    std::string cli_lan_ip;
+                    uint16_t cli_lan_udp_port = cli_udp_port;
+                    if (pr.remaining() > 0) {
+                        cli_lan_ip = pr.read_str16();
+                        cli_lan_udp_port = (pr.remaining() >= 2) ? pr.read_u16() : cli_udp_port;
+                    }
+                    if (notify_udp_port == 0) notify_udp_port = rel_udp_port;
+                    if (pr.ok() && btok != 0) {
+                        Endpoint r_udp = UdpSocket::resolve(opts_.relay_server, notify_udp_port);
+                        if (r_udp.valid) {
+                            auto seed = pack_relay_udp(btok, nullptr, 0);
+                            udp_sock_.send_to(seed.data(), seed.size(), r_udp);
+                        }
+
+                        std::vector<Endpoint> punch_targets;
+                        if (!cli_pub_ip.empty() && cli_udp_port > 0) {
+                            Endpoint direct_cli = UdpSocket::resolve(cli_pub_ip, cli_udp_port);
+                            if (direct_cli.valid) punch_targets.push_back(direct_cli);
+                        }
+                        if (!cli_lan_ip.empty() && cli_lan_ip != cli_pub_ip &&
+                            cli_pub_ip == last_pub_ip && cli_lan_udp_port > 0) {
+                            Endpoint lan_cli = UdpSocket::resolve(cli_lan_ip, cli_lan_udp_port);
+                            if (lan_cli.valid) punch_targets.push_back(lan_cli);
+                        }
+
+                        auto fire_punch_burst = [&](int count) {
+                            if (punch_targets.empty()) return;
+                            ByteWriter pw(12);
+                            pw.write_u32(kPunchMagic);
+                            pw.write_u64(btok);
+                            for (int c = 0; c < count; ++c) {
+                                for (const auto& tgt : punch_targets) {
+                                    udp_sock_.send_to(pw.data().data(), pw.data().size(), tgt);
+                                }
+                            }
+                        };
+                        fire_punch_burst(3);
+
+                        TcpSocket bridge = TcpSocket::connect_to(opts_.relay_server, opts_.relay_port, 4000);
+                        if (bridge.valid()) {
+                            ByteWriter bw;
+                            bw.write_u64(btok);
+                            if (send_relay_frame(bridge, RelayMsgType::TCP_BRIDGE_HOST, bw.data())) {
+                                RelayMsgType bt{};
+                                std::vector<uint8_t> bpl;
+                                if (recv_relay_frame(bridge, bt, bpl, 5000) &&
+                                    bt == RelayMsgType::TCP_BRIDGE_READY) {
+                                    log("Relay TCP bridge ready (token=" + std::to_string(btok) + ")");
+                                    std::lock_guard<std::mutex> slk(session_ctrl_mu_);
+                                    stop_active_session();
+                                    {
+                                        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+                                        relay_udp_ep_ = r_udp;
+                                    }
+                                    active_relay_token_.store(btok, std::memory_order_release);
+                                    fire_punch_burst(2);
+                                    run_session(std::move(bridge));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (now - last_hb >= std::chrono::seconds(15)) {
+                last_hb = now;
+                ByteWriter hbw;
+                if (rel_udp_port > 0 && !session_active_.load(std::memory_order_acquire)) {
+                    std::string mapped_ip;
+                    uint16_t mapped_port = 0;
+                    if (stun_discover_public_endpoint(udp_sock_, opts_.relay_server, rel_udp_port,
+                                                      mapped_ip, mapped_port, 400)) {
+                        last_pub_ip = mapped_ip;
+                        hbw.write_str16(mapped_ip);
+                        hbw.write_u16(mapped_port);
+                    }
+                }
+                if (!ctrl_ptr->valid() ||
+                    !send_relay_frame(*ctrl_ptr, RelayMsgType::HOST_HEARTBEAT, hbw.data())) {
+                    break;
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> rlk(relay_mu_);
+            if (relay_ctrl_sock_ == ctrl_ptr) {
+                relay_ctrl_sock_.reset();
+            }
+        }
+        ctrl_ptr->close();
+        for (int i = 0; i < 10 && running_; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
     }
 }
 
@@ -325,6 +561,13 @@ void HostEngine::stop_active_session() {
     cancel_transfers_ = false;
     usbip_tunnel_.stop_all();
     usbip_tunnel_.attach_channel(nullptr);
+    {
+        std::lock_guard<std::mutex> mlk(mic_mu_);
+        if (mic_sink_open_ && mic_sink_) mic_sink_->close();
+        mic_sink_open_ = false;
+        if (mic_dec_open_ && mic_dec_) mic_dec_->close();
+        mic_dec_open_ = false;
+    }
     if (input_) input_->release_all();
     if (gamepad_) gamepad_->release_all();
     {
@@ -347,6 +590,11 @@ void HostEngine::stop_active_session() {
         capture_->end_session();
     }
     file_rx_.clear();
+    active_relay_token_.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+        relay_udp_ep_ = Endpoint{};
+    }
     {
         std::lock_guard<std::mutex> lk(client_ep_mu_);
         client_udp_ep_ = Endpoint{};
@@ -363,10 +611,16 @@ void HostEngine::run_session(TcpSocket client_sock) {
     auto disps = capture_ ? capture_->list_displays() : std::vector<RemoteDisplayInfo>{};
     SessionCipher tcp_cipher;
     std::string expected_pin = pin();
+    uint32_t host_caps = kCapHevc | kCapChroma444 | kCapHdr10 | kCapFec;
+    if (audio_enc_) host_caps |= kCapOpus;
+    if (mic_sink_) host_caps |= kCapMicPassthrough;
+    if (opts_.default_codec == VideoCodec::AV1 || encoder_) host_caps |= kCapAv1;
+    if (encoder_) host_caps |= kCapVulkanZeroCopy;
+
     HandshakeResult hs = perform_host_handshake(
         client_sock, expected_pin, udp_sock_.local_port(),
         get_local_hostname(), disps, tcp_cipher, opts_.encrypt,
-        host_id_, [](const std::string& cid) { return find_trusted_token(cid); });
+        host_id_, [](const std::string& cid) { return find_trusted_token(cid); }, host_caps);
 
     if (!hs.ok) {
         log("Handshake rejected (" + client_sock.peer_ip() + "): " + hs.error);
@@ -383,8 +637,18 @@ void HostEngine::run_session(TcpSocket client_sock) {
         active_cfg_ = hs.config;
         if (active_cfg_.target_fps == 0) active_cfg_.target_fps = opts_.default_fps;
         if (active_cfg_.bitrate_kbps == 0) active_cfg_.bitrate_kbps = opts_.default_bitrate_kbps;
+        if (opts_.mute_host_audio) active_cfg_.mute_host_audio = 1;
+        abr_.configure(2000, 150000, active_cfg_.bitrate_kbps);
+        abr_.reset(active_cfg_.bitrate_kbps);
         cfg_dirty_ = true;
     }
+    {
+        std::lock_guard<std::mutex> mlk(mic_mu_);
+        mic_sink_open_ = false;
+        mic_dec_open_ = false;
+    }
+    client_perms_.store(opts_.default_permissions, std::memory_order_relaxed);
+    fec_recovered_.store(0, std::memory_order_relaxed);
 
     std::string peer_ip = client_sock.peer_ip();
     tcp_ch_.attach(std::move(client_sock), tcp_cipher, opts_.encrypt);
@@ -456,6 +720,17 @@ void HostEngine::send_udp_payload(const std::vector<uint8_t>& payload) {
         pkt = build_udp_packet(session_id_, seq, udp_tx_cipher_, opts_.encrypt,
                                payload.data(), payload.size());
     }
+    uint64_t rtok = active_relay_token_.load(std::memory_order_acquire);
+    if (rtok != 0) {
+        Endpoint rel_ep{};
+        {
+            std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+            rel_ep = relay_udp_ep_;
+        }
+        if (rel_ep.valid && ep.equals(rel_ep)) {
+            pkt = pack_relay_udp(rtok, pkt.data(), pkt.size());
+        }
+    }
     udp_sock_.send_to(pkt.data(), pkt.size(), ep);
     std::lock_guard<std::mutex> lk(stats_mu_);
     ++stats_.packets_sent;
@@ -492,6 +767,11 @@ void HostEngine::video_loop() {
     bool applied_v_solo = false;
     bool vdisp_failed_once = false;
     VideoCodec cur_codec = VideoCodec::H264;
+    ChromaFormat cur_chroma = ChromaFormat::YUV420;
+    ColorDepth cur_depth = ColorDepth::BIT8_SDR;
+    EncoderBackendPref cur_backend = EncoderBackendPref::AUTO;
+    RateControlMode cur_rc = RateControlMode::CBR;
+    uint8_t cur_intra = 0;
     bool encoder_ready = false;
 
     uint32_t frame_id = 1;
@@ -642,9 +922,22 @@ void HostEngine::video_loop() {
         }
         uint64_t t_cap1 = steady_now_us();
 
+        EncoderBackendPref eff_backend = (opts_.encoder_pref != EncoderBackendPref::AUTO)
+                                             ? opts_.encoder_pref
+                                             : cfg.encoder_pref;
+        uint32_t eff_kbps = std::clamp<uint32_t>(cfg.bitrate_kbps, 2000, 150000);
+        if (cfg.abr_enabled && !reconfigure && eff_kbps == cur_kbps && abr_.target_kbps() > 0) {
+            eff_kbps = std::min(eff_kbps, abr_.target_kbps());
+        } else if (reconfigure || eff_kbps != cur_kbps) {
+            abr_.configure(2000, eff_kbps, eff_kbps);
+        }
+
         if (cf.width != cur_w || cf.height != cur_h ||
             target_fps != cur_fps || cfg.bitrate_kbps != cur_kbps ||
-            cfg.video_codec != cur_codec || !encoder_ready || reconfigure) {
+            cfg.video_codec != cur_codec || cfg.chroma != cur_chroma ||
+            cfg.color_depth != cur_depth || eff_backend != cur_backend ||
+            cfg.rc_mode != cur_rc || cfg.intra_refresh != cur_intra ||
+            !encoder_ready || reconfigure) {
             if ((cf.width != cur_w || cf.height != cur_h) && capture_) {
                 auto disps = capture_->list_displays();
                 for (const auto& d : disps) {
@@ -655,19 +948,37 @@ void HostEngine::video_loop() {
                 send_display_list(cur_disp);
             }
             if (encoder_) {
-                encoder_ready = encoder_->init(cf.width, cf.height, target_fps,
-                                               cfg.bitrate_kbps, cfg.video_codec, opts_.prefer_hw);
+                VideoEncodeConfig ecfg;
+                ecfg.width = cf.width;
+                ecfg.height = cf.height;
+                ecfg.fps = target_fps;
+                ecfg.bitrate_kbps = eff_kbps;
+                ecfg.codec = cfg.video_codec;
+                ecfg.prefer_hw = opts_.prefer_hw;
+                ecfg.chroma = cfg.chroma;
+                ecfg.color_depth = cfg.color_depth;
+                ecfg.backend_pref = eff_backend;
+                ecfg.rc_mode = cfg.rc_mode;
+                ecfg.intra_refresh = (cfg.intra_refresh != 0);
+                ecfg.preset = cfg.preset;
+
+                encoder_ready = encoder_->init(ecfg);
                 if (encoder_ready) {
                     cur_w = cf.width;
                     cur_h = cf.height;
                     cur_fps = target_fps;
                     cur_kbps = cfg.bitrate_kbps;
                     cur_codec = encoder_->codec();
+                    cur_chroma = cfg.chroma;
+                    cur_depth = cfg.color_depth;
+                    cur_backend = eff_backend;
+                    cur_rc = cfg.rc_mode;
+                    cur_intra = cfg.intra_refresh;
                     encoder_->force_keyframe();
                     beacon_.update_info(encoder_->name(), static_cast<uint16_t>(cur_w), static_cast<uint16_t>(cur_h));
                     log("Encoder active: " + encoder_->name() + " " +
                         std::to_string(cur_w) + "x" + std::to_string(cur_h) + "@" +
-                        std::to_string(cur_fps) + "fps " + std::to_string(cur_kbps) + "kbps");
+                        std::to_string(cur_fps) + "fps " + std::to_string(eff_kbps) + "kbps");
                 }
             }
         }
@@ -685,13 +996,23 @@ void HostEngine::video_loop() {
                 uint64_t t_enc0 = steady_now_us();
                 bool ok = encoder_->encode(cf, epkt);
                 uint64_t t_enc1 = steady_now_us();
+                if (capture_) {
+                    if (ok) {
+                        capture_->set_zero_copy_consumer(encoder_->is_zero_copy());
+                    } else if (!cf.bgra_data && cf.dmabuf_fd >= 0) {
+                        capture_->set_zero_copy_consumer(false);
+                    }
+                }
 
                 if (ok && !epkt.data.empty()) {
-                    uint8_t vflags = 0;
+                    uint8_t vflags = video_flags_from_codec(epkt.codec);
                     if (epkt.is_keyframe) vflags |= kVideoFlagKeyframe;
-                    if (epkt.codec == VideoCodec::HEVC) vflags |= kVideoFlagHevc;
+                    if (epkt.color_depth == ColorDepth::BIT10_HDR) vflags |= kVideoFlagHdr10;
+                    if (epkt.chroma == ChromaFormat::YUV444) vflags |= kVideoFlag444;
+                    if (epkt.intra_refresh) vflags |= kVideoFlagIntraRefresh;
 
-                    auto frags = fragmenter_.fragment_frame(frame_id++, vflags,
+                    uint32_t this_fid = frame_id++;
+                    auto frags = fragmenter_.fragment_frame(this_fid, vflags,
                                                             cf.capture_ts_us,
                                                             epkt.data.data(), epkt.data.size());
                     // Micro-pace large keyframes over Wi-Fi without OS sleep_for (Windows default 15.6ms timer)
@@ -707,17 +1028,43 @@ void HostEngine::video_loop() {
                             }
                         }
                     }
+
+                    uint8_t fec_parity = abr_.recommended_fec_parity(frags.size(), cfg.fec_mode);
+                    if (fec_parity > 0) {
+                        auto fec_pkts = fragmenter_.generate_fec_packets(
+                            this_fid, vflags, cf.capture_ts_us, frags, fec_parity);
+                        for (const auto& fp : fec_pkts) {
+                            send_udp_payload(fp);
+                        }
+                    }
+
                     bytes_window += epkt.data.size();
                     ++fps_counter;
 
-                    std::lock_guard<std::mutex> lk(stats_mu_);
-                    ++stats_.frames_captured;
-                    ++stats_.frames_encoded;
-                    stats_.capture_us = static_cast<uint32_t>(t_cap1 - t_cap0);
-                    stats_.encode_us = static_cast<uint32_t>(t_enc1 - t_enc0);
-                    stats_.width = static_cast<uint16_t>(cur_w);
-                    stats_.height = static_cast<uint16_t>(cur_h);
-                    stats_.encoder_name = encoder_->name();
+                    uint64_t tot_pkts = 0;
+                    uint64_t tot_retr = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mu_);
+                        ++stats_.frames_captured;
+                        ++stats_.frames_encoded;
+                        stats_.capture_us = static_cast<uint32_t>(t_cap1 - t_cap0);
+                        stats_.encode_us = static_cast<uint32_t>(t_enc1 - t_enc0);
+                        stats_.width = static_cast<uint16_t>(cur_w);
+                        stats_.height = static_cast<uint16_t>(cur_h);
+                        stats_.encoder_name = encoder_->name();
+                        stats_.active_chroma = epkt.chroma;
+                        stats_.active_color_depth = epkt.color_depth;
+                        stats_.zero_copy_active = encoder_->is_zero_copy();
+                        stats_.jitter_us = abr_.jitter_us();
+                        stats_.packet_loss_permille = abr_.loss_permille();
+                        stats_.abr_target_kbps = abr_.target_kbps();
+                        tot_pkts = stats_.packets_sent;
+                        tot_retr = stats_.packet_retransmits;
+                    }
+                    const bool abr_changed = abr_.on_tx_stats(tot_pkts, tot_retr, steady_now_us());
+                    if (cfg.abr_enabled && abr_changed && encoder_) {
+                        encoder_->set_bitrate(abr_.target_kbps());
+                    }
                 }
             }
         }
@@ -773,20 +1120,33 @@ void HostEngine::audio_loop() {
 
     constexpr size_t kFrames = 480; // 10ms @ 48kHz
     std::vector<int16_t> pcm(kFrames * 2);
+    std::vector<uint8_t> opus_pkt;
     ImaAdpcmEncoder adpcm;
     uint32_t audio_seq = 1;
+    bool host_muted = false;
+    bool opus_ready = false;
+    uint16_t opus_kbps = 0;
 
     while (session_active_ && running_) {
-        if (!audio_->read_frames(pcm.data(), kFrames)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
-        }
-
         StreamConfig cfg;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             cfg = active_cfg_;
         }
+
+        const bool want_mute = (cfg.mute_host_audio != 0);
+        if (want_mute != host_muted) {
+            audio_->set_host_speakers_muted(want_mute);
+            host_muted = want_mute;
+            log(std::string("Host speakers ") + (want_mute ? "muted cleanly" : "unmuted"));
+        }
+
+        if (!audio_->read_frames(pcm.data(), kFrames)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
+        if ((client_perms_.load(std::memory_order_relaxed) & kPermAudio) == 0) continue;
         if (!cfg.audio_enabled || cfg.audio_codec == AudioCodec::NONE) continue;
 
         bool has_udp = false;
@@ -796,13 +1156,35 @@ void HostEngine::audio_loop() {
         }
         if (!has_udp) continue;
 
+        AudioCodec wire_codec = cfg.audio_codec;
+        bool encoded_opus = false;
+        if (wire_codec == AudioCodec::OPUS) {
+            uint16_t target_kbps = cfg.audio_bitrate_kbps ? cfg.audio_bitrate_kbps : 128;
+            if (!opus_ready && audio_enc_) {
+                opus_ready = audio_enc_->init(48000, 2, target_kbps, false);
+                opus_kbps = target_kbps;
+            } else if (opus_ready && audio_enc_ && target_kbps != opus_kbps) {
+                audio_enc_->set_bitrate(target_kbps);
+                opus_kbps = target_kbps;
+            }
+            if (opus_ready && audio_enc_ && audio_enc_->encode(pcm.data(), kFrames, opus_pkt) &&
+                !opus_pkt.empty()) {
+                encoded_opus = true;
+            } else {
+                // Honest wire header fallback if Opus is unavailable or fails on this build
+                wire_codec = AudioCodec::IMA_ADPCM;
+            }
+        }
+
         ByteWriter w;
         w.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_AUDIO));
         w.write_u32(audio_seq++);
-        w.write_u8(static_cast<uint8_t>(cfg.audio_codec));
+        w.write_u8(static_cast<uint8_t>(wire_codec));
         w.write_u16(static_cast<uint16_t>(kFrames));
         w.write_u64(steady_now_us());
-        if (cfg.audio_codec == AudioCodec::IMA_ADPCM) {
+        if (encoded_opus) {
+            w.write_bytes(opus_pkt.data(), opus_pkt.size());
+        } else if (wire_codec == AudioCodec::IMA_ADPCM) {
             auto enc = adpcm.encode(pcm.data(), kFrames);
             w.write_bytes(enc.data(), enc.size());
         } else {
@@ -810,6 +1192,10 @@ void HostEngine::audio_loop() {
         }
         send_udp_payload(w.data());
     }
+    if (host_muted) {
+        audio_->set_host_speakers_muted(false);
+    }
+    if (audio_enc_) audio_enc_->close();
     audio_->close();
 }
 
@@ -828,7 +1214,35 @@ void HostEngine::udp_rx_loop() {
         float rel_dx = 0.0f, rel_dy = 0.0f;
 
         do {
-            if (!parse_udp_packet(buf, static_cast<size_t>(n), session_id_,
+            const uint8_t* raw_ptr = buf;
+            size_t raw_len = static_cast<size_t>(n);
+
+            // Handle hole-punch probes or blind relay envelopes transparently
+            if (raw_len >= 12) {
+                uint32_t magic = static_cast<uint32_t>(raw_ptr[0]) |
+                                 (static_cast<uint32_t>(raw_ptr[1]) << 8) |
+                                 (static_cast<uint32_t>(raw_ptr[2]) << 16) |
+                                 (static_cast<uint32_t>(raw_ptr[3]) << 24);
+                if (magic == kPunchMagic) {
+                    udp_sock_.send_to(raw_ptr, 12, src);
+                    continue;
+                }
+                uint64_t rtok = 0;
+                const uint8_t* inner = nullptr;
+                size_t inner_len = 0;
+                if (unpack_relay_udp(raw_ptr, raw_len, rtok, inner, inner_len)) {
+                    if (inner_len == 0) continue;
+                    active_relay_token_.store(rtok, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+                        relay_udp_ep_ = src;
+                    }
+                    raw_ptr = inner;
+                    raw_len = inner_len;
+                }
+            }
+
+            if (!parse_udp_packet(raw_ptr, raw_len, session_id_,
                                   udp_rx_cipher_, opts_.encrypt, payload)) {
                 continue;
             }
@@ -858,7 +1272,8 @@ void HostEngine::udp_rx_loop() {
                     uint8_t mflags = r.read_u8();
                     float x = r.read_f32();
                     float y = r.read_f32();
-                    if (r.ok() && input_) {
+                    if (r.ok() && input_ &&
+                        (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0) {
                         if ((mflags & kMouseFlagRelative) != 0) {
                             if (has_abs_move) {
                                 input_->inject_mouse_move(abs_x, abs_y, false);
@@ -906,12 +1321,51 @@ void HostEngine::udp_rx_loop() {
                 }
                 case UdpMsgType::UDP_GAMEPAD_STATE: {
                     GamepadState gs;
-                    if (parse_gamepad_state(r, gs) && gamepad_) {
+                    if (parse_gamepad_state(r, gs) && gamepad_ &&
+                        (client_perms_.load(std::memory_order_relaxed) & kPermGamepad) != 0) {
                         if ((gs.flags & GP_STATE_HAS_RAW_HID) != 0 && !gs.raw_hid_report.empty()) {
                             gamepad_->on_gamepad_raw_hid_in(gs.slot, gs.raw_hid_report.data(),
                                                             gs.raw_hid_report.size());
                         } else {
                             gamepad_->on_gamepad_state(gs);
+                        }
+                    }
+                    break;
+                }
+                case UdpMsgType::UDP_MIC_AUDIO: {
+                    (void)r.read_u32(); // seq
+                    auto mcodec = static_cast<AudioCodec>(r.read_u8());
+                    uint16_t frames = r.read_u16();
+                    (void)r.read_u64(); // ts_us
+                    uint8_t mic_on = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu_);
+                        mic_on = active_cfg_.mic_enabled;
+                    }
+                    if (r.ok() && mic_on && frames > 0 && frames <= 2880 &&
+                        (client_perms_.load(std::memory_order_relaxed) & kPermMic) != 0) {
+                        std::lock_guard<std::mutex> mlk(mic_mu_);
+                        if (mic_sink_) {
+                            if (!mic_sink_open_) {
+                                mic_sink_open_ = mic_sink_->init(48000, 1);
+                            }
+                            if (mic_sink_open_) {
+                                if (mcodec == AudioCodec::OPUS && mic_dec_) {
+                                    if (!mic_dec_open_) {
+                                        mic_dec_open_ = mic_dec_->init(48000, 1);
+                                    }
+                                    std::vector<int16_t> mpcm;
+                                    if (mic_dec_open_ &&
+                                        mic_dec_->decode(r.ptr(), r.remaining(), frames, mpcm) &&
+                                        !mpcm.empty()) {
+                                        mic_sink_->write_frames(mpcm.data(), mpcm.size());
+                                    }
+                                } else if (mcodec == AudioCodec::PCM16 &&
+                                           r.remaining() >= static_cast<size_t>(frames) * sizeof(int16_t)) {
+                                    mic_sink_->write_frames(
+                                        reinterpret_cast<const int16_t*>(r.ptr()), frames);
+                                }
+                            }
                         }
                     }
                     break;
@@ -949,7 +1403,10 @@ void HostEngine::tcp_rx_loop() {
                 uint16_t hid = r.read_u16();
                 uint8_t down = r.read_u8();
                 uint16_t mods = r.read_u16();
-                if (r.ok() && input_) input_->inject_key(hid, down != 0, mods);
+                if (r.ok() && input_ &&
+                    (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0) {
+                    input_->inject_key(hid, down != 0, mods);
+                }
                 break;
             }
             case TcpMsgType::INPUT_MOUSE_BUTTON: {
@@ -957,18 +1414,25 @@ void HostEngine::tcp_rx_loop() {
                 uint8_t down = r.read_u8();
                 float nx = r.read_f32();
                 float ny = r.read_f32();
-                if (r.ok() && input_) input_->inject_mouse_button(btn, down != 0, nx, ny);
+                if (r.ok() && input_ &&
+                    (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0) {
+                    input_->inject_mouse_button(btn, down != 0, nx, ny);
+                }
                 break;
             }
             case TcpMsgType::INPUT_MOUSE_WHEEL: {
                 float dx = r.read_f32();
                 float dy = r.read_f32();
-                if (r.ok() && input_) input_->inject_mouse_wheel(dx, dy);
+                if (r.ok() && input_ &&
+                    (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0) {
+                    input_->inject_mouse_wheel(dx, dy);
+                }
                 break;
             }
             case TcpMsgType::GAMEPAD_CONNECT: {
                 GamepadInfo info;
-                if (parse_gamepad_info(r, info)) {
+                if (parse_gamepad_info(r, info) &&
+                    (client_perms_.load(std::memory_order_relaxed) & kPermGamepad) != 0) {
                     log("Gamepad connected (slot=" + std::to_string(info.slot) +
                         ", name=" + info.name + ")");
                     if (gamepad_) gamepad_->on_gamepad_connect(info);
@@ -977,7 +1441,7 @@ void HostEngine::tcp_rx_loop() {
             }
             case TcpMsgType::GAMEPAD_DISCONNECT: {
                 uint8_t slot = r.read_u8();
-                if (r.ok()) {
+                if (r.ok() && (client_perms_.load(std::memory_order_relaxed) & kPermGamepad) != 0) {
                     log("Gamepad disconnected (slot=" + std::to_string(slot) + ")");
                     if (gamepad_) gamepad_->on_gamepad_disconnect(slot);
                 }
@@ -1011,6 +1475,7 @@ void HostEngine::tcp_rx_loop() {
                 if (r.remaining() >= 1) {
                     active_cfg_.virtual_display_mode = r.read_u8();
                 }
+                read_stream_config_v2_ext(r, active_cfg_);
                 cfg_dirty_ = true;
                 break;
             }
@@ -1020,12 +1485,23 @@ void HostEngine::tcp_rx_loop() {
             }
             case TcpMsgType::PING: {
                 uint64_t client_ts = r.read_u64();
+                if (r.remaining() >= 4) {
+                    uint32_t reported_rtt = r.read_u32();
+                    if (reported_rtt > 0) abr_.on_rtt_sample(reported_rtt);
+                }
                 HostStats st = stats();
                 ByteWriter pw;
                 pw.write_u64(client_ts);
                 pw.write_u32(st.current_fps);
                 pw.write_u32(st.encode_us);
                 pw.write_u32(st.bitrate_kbps);
+                pw.write_u16(0x5632); // "V2" telemetry marker
+                pw.write_u32(st.capture_us);
+                pw.write_u32(st.jitter_us);
+                pw.write_u32(st.packet_loss_permille);
+                pw.write_u32(st.abr_target_kbps);
+                pw.write_u8(st.zero_copy_active ? 1 : 0);
+                pw.write_str16(st.encoder_name);
                 tcp_ch_.send_msg(TcpMsgType::PONG, pw.data());
                 break;
             }
@@ -1043,10 +1519,14 @@ void HostEngine::tcp_rx_loop() {
             }
             case TcpMsgType::CLIPBOARD_TEXT: {
                 std::string text = r.read_str32();
-                if (r.ok() && clipboard_) clipboard_->set_text(text);
+                if (r.ok() && clipboard_ &&
+                    (client_perms_.load(std::memory_order_relaxed) & kPermClipboard) != 0) {
+                    clipboard_->set_text(text);
+                }
                 break;
             }
             case TcpMsgType::FILE_OFFER: {
+                if ((client_perms_.load(std::memory_order_relaxed) & kPermFiles) == 0) break;
                 uint32_t tid = r.read_u32();
                 uint64_t sz = r.read_u64();
                 std::string fname = r.read_str16();
@@ -1236,6 +1716,25 @@ void HostEngine::tcp_rx_loop() {
                     }
                     active_transfers_.fetch_sub(1);
                 }).detach();
+                break;
+            }
+            case TcpMsgType::DIAGNOSTICS_REQ: {
+                HostStats st = stats();
+                char jbuf[512];
+                std::snprintf(
+                    jbuf, sizeof(jbuf),
+                    "{\"version\":\"2.0.0\",\"encoder\":\"%s\",\"fps\":%u,"
+                    "\"capture_us\":%u,\"encode_us\":%u,\"bitrate_kbps\":%u,"
+                    "\"abr_kbps\":%u,\"loss_permille\":%u,\"fec_recovered\":%llu,"
+                    "\"zero_copy\":%s,\"permissions\":%u}",
+                    st.encoder_name.c_str(), st.current_fps, st.capture_us, st.encode_us,
+                    st.bitrate_kbps, st.abr_target_kbps, st.packet_loss_permille,
+                    static_cast<unsigned long long>(st.fec_recovered),
+                    st.zero_copy_active ? "true" : "false",
+                    client_perms_.load(std::memory_order_relaxed));
+                ByteWriter dw;
+                dw.write_str32(std::string(jbuf));
+                tcp_ch_.send_msg(TcpMsgType::DIAGNOSTICS_RESP, dw.data());
                 break;
             }
             case TcpMsgType::DISCONNECT: {

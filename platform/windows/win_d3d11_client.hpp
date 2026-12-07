@@ -2,6 +2,7 @@
 
 #include "../../core/host_engine.hpp"
 #include "../../core/protocol.hpp"
+#include "../../core/relay.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -28,6 +29,11 @@ struct WinClientConnectOptions {
     int benchmark_frames = 0;
     std::string send_file_path;
     StreamConfig stream{};
+    std::string relay_server;
+    uint16_t relay_port = kRelayTcpPort;
+    std::string relay_token;
+    std::string remote_id;
+    bool force_relay = false;
 
     // Optional GUI integration callbacks (invoked from session worker threads)
     std::function<void(const std::string&)> on_status;

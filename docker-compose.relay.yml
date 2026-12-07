@@ -1,0 +1,20 @@
+services:
+  ragudesk-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
+    container_name: ragudesk-relay
+    restart: unless-stopped
+    ports:
+      - "47998:47998/tcp"
+      - "47999:47999/udp"
+    command:
+      - "--bind"
+      - "0.0.0.0"
+      - "--tcp-port"
+      - "47998"
+      - "--udp-port"
+      - "47999"
+      - "--token"
+      - "${RAGUDESK_RELAY_TOKEN:-}"
+      - "--verbose"

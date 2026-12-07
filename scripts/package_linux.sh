@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 ARCH="$(uname -m)"
 PKG_NAME="RaguDesk-${VERSION}-linux-${ARCH}"
 DIST_DIR="$ROOT_DIR/dist"
@@ -20,6 +20,9 @@ if [[ -f build/ragudesk ]]; then
     install -m 0755 build/ragudesk        "$STAGE_DIR/bin/ragudesk"
 fi
 install -m 0755 build/ragudesk-host   "$STAGE_DIR/bin/ragudesk-host"
+if [[ -f build/ragudesk-relay ]]; then
+    install -m 0755 build/ragudesk-relay  "$STAGE_DIR/bin/ragudesk-relay"
+fi
 if [[ -f build/ragudesk-client ]]; then
     install -m 0755 build/ragudesk-client "$STAGE_DIR/bin/ragudesk-client"
 fi
@@ -56,6 +59,7 @@ DEV_ASSETS_DIR="$HOME/.local/share/ragudesk/devices"
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR" "$PNG_ICON_DIR" "$DEV_ASSETS_DIR"
 [[ -f "$PKG_DIR/bin/ragudesk" ]]        && install -m 0755 "$PKG_DIR/bin/ragudesk"        "$BIN_DIR/ragudesk"
 [[ -f "$PKG_DIR/bin/ragudesk-host" ]]   && install -m 0755 "$PKG_DIR/bin/ragudesk-host"   "$BIN_DIR/ragudesk-host"
+[[ -f "$PKG_DIR/bin/ragudesk-relay" ]]  && install -m 0755 "$PKG_DIR/bin/ragudesk-relay"  "$BIN_DIR/ragudesk-relay"
 [[ -f "$PKG_DIR/bin/ragudesk-client" ]] && install -m 0755 "$PKG_DIR/bin/ragudesk-client" "$BIN_DIR/ragudesk-client"
 
 if [[ -f "$PKG_DIR/share/icons/ragudesk.png" ]]; then

@@ -1,9 +1,11 @@
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
+#include "../common/opus_codec.hpp"
 #include "ffmpeg_encoder.hpp"
 #include "linux_backend.hpp"
 #include "linux_gamepad_host.hpp"
 #include "pulse_audio.hpp"
+#include "vulkan_dmabuf.hpp"
 #include "wayland_capture.hpp"
 #include "wayland_portal.hpp"
 
@@ -117,6 +119,23 @@ int run_host_probe() {
     }
     std::cout << "\n";
 
+    auto vk = novadesk::probe_vulkan_gpu();
+    std::cout << "Vulkan Video  : ";
+    if (vk.vulkan_available) {
+        std::cout << vk.device_name << " (idx=" << vk.hw_device_index << ")"
+                  << " | Enc[h264=" << (vk.has_encode_h264 ? "yes" : "no")
+                  << ",hevc=" << (vk.has_encode_hevc ? "yes" : "no")
+                  << ",av1=" << (vk.has_encode_av1 ? "yes" : "no")
+                  << ",intra=" << (vk.has_encode_intra_refresh ? "yes" : "no") << "]"
+                  << " | Dec[h264=" << (vk.has_decode_h264 ? "yes" : "no")
+                  << ",hevc=" << (vk.has_decode_hevc ? "yes" : "no")
+                  << ",av1=" << (vk.has_decode_av1 ? "yes" : "no") << "]"
+                  << " | DMA-BUF=" << ((vk.has_dmabuf_import && vk.has_drm_modifier) ? "ready" : "partial/none");
+    } else {
+        std::cout << "unavailable (" << vk.detail << ")";
+    }
+    std::cout << "\n";
+
     std::cout << "Input / Clip  : /dev/uinput=" << (::access("/dev/uinput", R_OK | W_OK) == 0 ? "rw" : "denied")
               << " | /dev/uhid=" << (::access("/dev/uhid", R_OK | W_OK) == 0 ? "rw" : "denied")
               << " | wl-copy=" << (cmd_exists("wl-copy") ? "yes" : "no") << "\n";
@@ -151,7 +170,13 @@ int run_host_probe() {
         novadesk::FFmpegVideoEncoder auto_hevc;
         std::string hevc_win = auto_hevc.init(1280, 720, 60, 15000, novadesk::VideoCodec::HEVC, true)
                                    ? auto_hevc.name() : "NONE";
-        std::cout << "Cascade Pick  : H264=" << h264_win << " | HEVC=" << hevc_win << "\n";
+        novadesk::FFmpegVideoEncoder auto_av1;
+        std::string av1_win = auto_av1.init(1280, 720, 60, 15000, novadesk::VideoCodec::AV1, true)
+                                  ? (auto_av1.name() + (auto_av1.codec() == novadesk::VideoCodec::AV1 ? "" : " (fallback)"))
+                                  : "NONE";
+        std::cout << "Cascade Pick  : H264=" << h264_win
+                  << " | HEVC=" << hevc_win
+                  << " | AV1=" << av1_win << "\n";
     }
     std::cout << "===========================\n";
     return 0;
@@ -191,12 +216,55 @@ int main(int argc, char** argv) {
         } else if (arg == "--codec" && i + 1 < argc) {
             std::string c = argv[++i];
             if (c == "hevc") opts.default_codec = novadesk::VideoCodec::HEVC;
+            else if (c == "av1") opts.default_codec = novadesk::VideoCodec::AV1;
             else if (c == "x264") {
                 opts.default_codec = novadesk::VideoCodec::H264;
                 opts.prefer_hw = false;
+                opts.encoder_pref = novadesk::EncoderBackendPref::SOFTWARE;
             } else {
                 opts.default_codec = novadesk::VideoCodec::H264;
             }
+        } else if (arg == "--encoder" && i + 1 < argc) {
+            std::string e = argv[++i];
+            if (e == "vulkan") opts.encoder_pref = novadesk::EncoderBackendPref::VULKAN;
+            else if (e == "nvenc") opts.encoder_pref = novadesk::EncoderBackendPref::NVENC;
+            else if (e == "vaapi") opts.encoder_pref = novadesk::EncoderBackendPref::VAAPI;
+            else if (e == "sw" || e == "software" || e == "x264") {
+                opts.encoder_pref = novadesk::EncoderBackendPref::SOFTWARE;
+                opts.prefer_hw = false;
+            } else {
+                opts.encoder_pref = novadesk::EncoderBackendPref::AUTO;
+            }
+        } else if (arg == "--chroma" && i + 1 < argc) {
+            std::string ch = argv[++i];
+            opts.chroma = (ch == "444") ? novadesk::ChromaFormat::YUV444 : novadesk::ChromaFormat::YUV420;
+        } else if (arg == "--hdr") {
+            opts.color_depth = novadesk::ColorDepth::BIT10_HDR;
+        } else if (arg == "--rc" && i + 1 < argc) {
+            std::string rc = argv[++i];
+            if (rc == "vbr") opts.rc_mode = novadesk::RateControlMode::VBR;
+            else if (rc == "cqp") opts.rc_mode = novadesk::RateControlMode::CQP;
+            else opts.rc_mode = novadesk::RateControlMode::CBR;
+        } else if (arg == "--intra-refresh") {
+            opts.intra_refresh = true;
+        } else if (arg == "--fec" && i + 1 < argc) {
+            std::string f = argv[++i];
+            if (f == "off") opts.fec_mode = novadesk::FecMode::OFF;
+            else if (f == "strong") opts.fec_mode = novadesk::FecMode::STRONG;
+            else opts.fec_mode = novadesk::FecMode::AUTO;
+        } else if (arg == "--abr" && i + 1 < argc) {
+            opts.abr_enabled = (std::atoi(argv[++i]) != 0);
+        } else if (arg == "--mute-host") {
+            opts.mute_host_audio = true;
+        } else if (arg == "--permissions" && i + 1 < argc) {
+            std::string p = argv[++i];
+            if (p == "guest") opts.default_permissions = novadesk::kPermGuestGamepadOnly;
+            else if (p == "all") opts.default_permissions = novadesk::kPermAll;
+            else opts.default_permissions = static_cast<uint32_t>(std::strtoul(p.c_str(), nullptr, 0));
+        } else if (arg == "--relay" && i + 1 < argc) {
+            novadesk::parse_host_port(argv[++i], novadesk::kRelayTcpPort, opts.relay_server, opts.relay_port);
+        } else if (arg == "--relay-token" && i + 1 < argc) {
+            opts.relay_token = argv[++i];
         } else if (arg == "--virtual-display" || arg == "--virtual-solo") {
             opts.virtual_display_mode = 2;
         } else if (arg == "--virtual-extend") {
@@ -217,10 +285,14 @@ int main(int argc, char** argv) {
         } else if (arg == "--probe") {
             return run_host_probe();
         } else if (arg == "-h" || arg == "--help") {
-            std::cout << "RaguDesk v1.3 Linux Host (X11 + Wayland Native)\n"
-                      << "Usage: ragudesk-host [--probe] [--backend auto|x11|wayland] [--pin <6digits|random>] [--port 47989] "
-                      << "[--fps 60] [--bitrate 15] [--codec h264|hevc|x264] [--display 0] "
-                      << "[--res <WxH>] [--virtual-solo|--virtual-extend|--no-virtual-display] [--no-audio]\n";
+            std::cout << "RaguDesk v2.0 Linux Host (X11 + Wayland Native + Vulkan Video)\n"
+                      << "Usage: ragudesk-host [--probe] [--backend auto|x11|wayland] [--encoder auto|vulkan|nvenc|vaapi|sw]\n"
+                      << "       [--pin <6digits|random>] [--port 47989] [--fps 60] [--bitrate 15]\n"
+                      << "       [--codec h264|hevc|av1|x264] [--chroma 420|444] [--hdr] [--rc cbr|vbr|cqp]\n"
+                      << "       [--intra-refresh] [--fec off|auto|strong] [--abr 0|1] [--display 0]\n"
+                      << "       [--mute-host] [--permissions all|guest|<mask>]\n"
+                      << "       [--relay <host[:port]>] [--relay-token <secret>]\n"
+                      << "       [--res <WxH>] [--virtual-solo|--virtual-extend|--no-virtual-display] [--no-audio]\n";
             return 0;
         }
     }
@@ -244,6 +316,9 @@ int main(int argc, char** argv) {
         std::cout << "[RaguDesk-Gamepad] " << m << std::endl;
     });
     engine.set_gamepad_host(std::move(gamepad));
+    engine.set_audio_encoder(std::make_unique<novadesk::OpusAudioEncoder>());
+    engine.set_mic_sink(std::make_unique<novadesk::PulseVirtualMicSink>());
+    engine.set_mic_decoder(std::make_unique<novadesk::OpusAudioDecoder>());
 
     if (!engine.start(opts)) {
         std::cerr << "Failed to start RaguDesk Host\n";

@@ -11,6 +11,7 @@
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <endpointvolume.h>
 #include <avrt.h>
 #include <initguid.h>
 #include <functiondiscoverykeys_devpkey.h>
@@ -122,6 +123,9 @@ struct WinWasapiCapture::Impl {
     size_t read_pos = 0;
     size_t write_pos = 0;
     size_t count_frames = 0;
+
+    bool speakers_muted_active = false;
+    BOOL prev_endpoint_mute = FALSE;
 
     void push_frames(const int16_t* pcm, size_t frames) {
         if (frames == 0 || ring_cap_frames == 0) return;
@@ -299,8 +303,45 @@ bool WinWasapiCapture::read_frames(int16_t* pcm_out, size_t frame_count) {
     return true;
 }
 
+void WinWasapiCapture::set_host_speakers_muted(bool muted) {
+    if (!impl_) return;
+    ensure_thread_com();
+    if (muted == impl_->speakers_muted_active) return;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                IID_PPV_ARGS(&enumerator))) || !enumerator) {
+        return;
+    }
+    ComPtr<IMMDevice> device;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device)) || !device) {
+        return;
+    }
+    ComPtr<IAudioEndpointVolume> epv;
+    if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(epv.GetAddressOf()))) || !epv) {
+        return;
+    }
+
+    if (muted) {
+        BOOL cur = FALSE;
+        if (SUCCEEDED(epv->GetMute(&cur))) {
+            impl_->prev_endpoint_mute = cur;
+        }
+        if (SUCCEEDED(epv->SetMute(TRUE, nullptr))) {
+            impl_->speakers_muted_active = true;
+        }
+    } else {
+        epv->SetMute(impl_->prev_endpoint_mute, nullptr);
+        impl_->speakers_muted_active = false;
+    }
+}
+
 void WinWasapiCapture::close() {
     if (!impl_) return;
+    if (impl_->speakers_muted_active) {
+        set_host_speakers_muted(false);
+    }
     impl_->running = false;
     impl_->ring_cv.notify_all();
     if (impl_->worker.joinable()) {

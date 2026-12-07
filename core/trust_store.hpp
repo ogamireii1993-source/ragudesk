@@ -58,6 +58,7 @@ std::string load_or_create_client_id();
 void add_trusted_client(const TrustedClient& tc);
 std::string find_trusted_token(const std::string& client_id);
 std::vector<TrustedClient> list_trusted_clients();
+bool remove_trusted_client(const std::string& client_id);
 void clear_trusted_clients();
 
 // Client-side saved paired remote hosts (1-click reconnect, no PIN)

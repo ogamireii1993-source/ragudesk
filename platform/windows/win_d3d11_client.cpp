@@ -11,9 +11,11 @@
 #include "../../core/gamepad_protocol.hpp"
 #include "../../core/keycodes.hpp"
 #include "../../core/net_socket.hpp"
+#include "../../core/relay.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
 #include "../../core/video_transport.hpp"
+#include "../common/opus_codec.hpp"
 #include "resource.h"
 #include "win_clipboard.hpp"
 #include "win_gamepad_client.hpp"
@@ -301,6 +303,8 @@ struct WinD3D11ClientSession::Impl {
     SecureTcpChannel tcp_ch;
     UdpSocket udp_sock;
     Endpoint host_udp_ep{};
+    uint64_t relay_bridge_token = 0;
+    bool udp_is_relayed = false;
     SessionCipher udp_tx_cipher;
     SessionCipher udp_rx_cipher;
     std::mutex udp_tx_mu;
@@ -484,6 +488,9 @@ struct WinD3D11ClientSession::Impl {
         std::lock_guard<std::mutex> lk(udp_tx_mu);
         auto pkt = build_udp_packet(session_id, udp_tx_seq++, udp_tx_cipher, opts.encrypt,
                                     payload.data(), payload.size());
+        if (udp_is_relayed && relay_bridge_token != 0) {
+            pkt = pack_relay_udp(relay_bridge_token, pkt.data(), pkt.size());
+        }
         udp_sock.send_to(pkt.data(), pkt.size(), host_udp_ep);
     }
 
@@ -1938,6 +1945,10 @@ struct WinD3D11ClientSession::Impl {
                             cw.write_u8(static_cast<uint8_t>(live_cfg.audio_codec));
                             cw.write_u8(live_cfg.audio_enabled);
                             cw.write_u8(live_cfg.low_latency_mode);
+                            cw.write_u16(live_cfg.desired_width);
+                            cw.write_u16(live_cfg.desired_height);
+                            cw.write_u8(live_cfg.virtual_display_mode);
+                            write_stream_config_v2_ext(cw, live_cfg);
                             enqueue_tcp_high(TcpMsgType::STREAM_CONFIG, std::move(cw.data()));
                         } else if (is_quit_shortcut) {
                             PostMessageW(w, WM_CLOSE, 0, 0);
@@ -2051,23 +2062,59 @@ struct WinD3D11ClientSession::Impl {
         HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         bool com_init = SUCCEEDED(com_hr);
 
-        TcpSocket sock = TcpSocket::connect_to(opts.host, opts.port, 5000);
-        if (!sock.valid()) {
-            closed_error = "Failed to connect to " + opts.host + ":" + std::to_string(opts.port);
+        if (!udp_sock.bind_any(0)) {
+            closed_error = "Failed to bind client UDP socket";
             std::cerr << closed_error << "\n";
             if (com_init) CoUninitialize();
             notify_closed();
             return 1;
         }
+        udp_sock.configure_buffers(4 * 1024 * 1024, 4 * 1024 * 1024);
+
+        TcpSocket sock;
+        relay_bridge_token = 0;
+        udp_is_relayed = false;
+        host_udp_ep = Endpoint{};
+
+        if (!opts.relay_server.empty() && !opts.remote_id.empty()) {
+            auto rres = relay_connect_client(
+                opts.relay_server, opts.relay_port, opts.remote_id,
+                opts.relay_token, udp_sock, 6000, opts.force_relay);
+            if (!rres.ok) {
+                closed_error = "Relay connection failed: " + rres.error;
+                std::cerr << closed_error << "\n";
+                udp_sock.close();
+                if (com_init) CoUninitialize();
+                notify_closed();
+                return 1;
+            }
+            sock = std::move(rres.tcp_sock);
+            host_udp_ep = rres.udp_ep;
+            relay_bridge_token = rres.bridge_token;
+            udp_is_relayed = rres.udp_is_relayed;
+        } else {
+            sock = TcpSocket::connect_to(opts.host, opts.port, 5000);
+            if (!sock.valid()) {
+                closed_error = "Failed to connect to " + opts.host + ":" + std::to_string(opts.port);
+                std::cerr << closed_error << "\n";
+                udp_sock.close();
+                if (com_init) CoUninitialize();
+                notify_closed();
+                return 1;
+            }
+        }
 
         SessionCipher cipher;
         std::string cid = load_or_create_client_id();
+        uint32_t cli_caps = kCapHevc | kCapAv1 | kCapChroma444 | kCapHdr10 | kCapFec;
+        if (OpusAudioDecoder::is_compiled()) cli_caps |= kCapOpus;
         HandshakeResult hs = perform_client_handshake(
             sock, opts.pin, opts.stream, get_local_hostname(), cipher, opts.encrypt,
-            cid, opts.trusted_token, opts.request_pair);
+            cid, opts.trusted_token, opts.request_pair, cli_caps);
         if (!hs.ok) {
             closed_error = "Handshake failed: " + hs.error;
             std::cerr << closed_error << "\n";
+            udp_sock.close();
             if (com_init) CoUninitialize();
             notify_closed();
             return 1;
@@ -2085,17 +2132,9 @@ struct WinD3D11ClientSession::Impl {
         audio_muted = (opts.stream.audio_enabled == 0);
 
         tcp_ch.attach(std::move(sock), cipher, opts.encrypt);
-
-        if (!udp_sock.bind_any(0)) {
-            closed_error = "Failed to bind client UDP socket";
-            std::cerr << closed_error << "\n";
-            tcp_ch.close();
-            if (com_init) CoUninitialize();
-            notify_closed();
-            return 1;
+        if (!host_udp_ep.valid) {
+            host_udp_ep = UdpSocket::resolve(opts.host, hs.udp_port);
         }
-        udp_sock.configure_buffers(4 * 1024 * 1024, 4 * 1024 * 1024);
-        host_udp_ep = UdpSocket::resolve(opts.host, hs.udp_port);
         udp_tx_cipher = cipher;
         udp_rx_cipher = cipher;
 
@@ -2213,7 +2252,7 @@ struct WinD3D11ClientSession::Impl {
                         dec_queue.pop_front();
                     }
 
-                    VideoCodec fcodec = (rf.video_flags & kVideoFlagHevc) ? VideoCodec::HEVC : VideoCodec::H264;
+                    VideoCodec fcodec = video_codec_from_flags(rf.video_flags);
                     if (fcodec != active_codec) {
                         decoder.init(fcodec);
                         active_codec = fcodec;
@@ -2393,6 +2432,10 @@ struct WinD3D11ClientSession::Impl {
 
             VideoReassembler reassembler;
             ImaAdpcmDecoder adpcm;
+            OpusAudioDecoder opus_dec;
+            bool opus_ok = false;
+            uint32_t last_audio_seq = 0;
+            std::vector<int16_t> opus_pcm;
             ImaAdpcm4chDecoder haptic_adpcm[kMaxGamepads];
             uint8_t buf[2048];
             std::vector<uint8_t> payload;
@@ -2401,14 +2444,22 @@ struct WinD3D11ClientSession::Impl {
             auto last_bind = last_maint;
 
             auto process_udp = [&](int n) {
-                if (!parse_udp_packet(buf, static_cast<size_t>(n), session_id,
+                const uint8_t* raw_ptr = buf;
+                size_t raw_len = static_cast<size_t>(n);
+                uint64_t rtok = 0;
+                const uint8_t* inner = nullptr;
+                size_t inner_len = 0;
+                if (unpack_relay_udp(raw_ptr, raw_len, rtok, inner, inner_len)) {
+                    if (inner_len == 0) return;
+                    raw_ptr = inner;
+                    raw_len = inner_len;
+                }
+                if (!parse_udp_packet(raw_ptr, raw_len, session_id,
                                       udp_rx_cipher, opts.encrypt, payload) || payload.empty()) {
                     return;
                 }
                 auto mtype = static_cast<UdpMsgType>(payload[0]);
-                if (mtype == UdpMsgType::UDP_VIDEO_FRAG) {
-                    completed.clear();
-                    reassembler.push_fragment(payload.data(), payload.size(), completed);
+                auto push_completed = [&]() {
                     for (auto& rf : completed) {
                         bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
                         if (reassembler.waiting_for_idr() && !is_key) {
@@ -2425,19 +2476,48 @@ struct WinD3D11ClientSession::Impl {
                         }
                         dec_cv.notify_one();
                     }
+                };
+                if (mtype == UdpMsgType::UDP_VIDEO_FRAG) {
+                    completed.clear();
+                    reassembler.push_fragment(payload.data(), payload.size(), completed);
+                    push_completed();
+                } else if (mtype == UdpMsgType::UDP_VIDEO_FEC) {
+                    completed.clear();
+                    reassembler.push_fec_packet(payload.data(), payload.size(), completed);
+                    push_completed();
                 } else if (mtype == UdpMsgType::UDP_AUDIO && audio_ok && !audio_muted.load()) {
                     ByteReader ar(payload);
                     (void)ar.read_u8();
-                    (void)ar.read_u32();
+                    uint32_t aseq = ar.read_u32();
                     auto acodec = static_cast<AudioCodec>(ar.read_u8());
                     uint16_t samples = ar.read_u16();
                     (void)ar.read_u64();
                     if (ar.ok() && samples > 0) {
-                        if (acodec == AudioCodec::IMA_ADPCM) {
+                        if (acodec == AudioCodec::OPUS) {
+                            if (!opus_ok) opus_ok = opus_dec.init(48000, 2);
+                            if (opus_ok) {
+                                if (last_audio_seq > 0 && aseq > last_audio_seq + 1 &&
+                                    aseq - last_audio_seq <= 4) {
+                                    uint32_t miss = aseq - last_audio_seq - 1;
+                                    for (uint32_t g = 0; g < miss; ++g) {
+                                        if (opus_dec.decode_plc(samples, opus_pcm) && !opus_pcm.empty()) {
+                                            audio_out.write_frames(opus_pcm.data(), opus_pcm.size() / 2);
+                                        }
+                                    }
+                                }
+                                if (opus_dec.decode(ar.ptr(), ar.remaining(), samples, opus_pcm) &&
+                                    !opus_pcm.empty()) {
+                                    audio_out.write_frames(opus_pcm.data(), opus_pcm.size() / 2);
+                                }
+                            }
+                            last_audio_seq = aseq;
+                        } else if (acodec == AudioCodec::IMA_ADPCM) {
                             auto pcm = adpcm.decode(ar.ptr(), ar.remaining(), samples);
                             if (!pcm.empty()) audio_out.write_frames(pcm.data(), pcm.size() / 2);
+                            last_audio_seq = aseq;
                         } else if (acodec == AudioCodec::PCM16 && ar.remaining() >= static_cast<size_t>(samples) * 4u) {
                             audio_out.write_frames(reinterpret_cast<const int16_t*>(ar.ptr()), samples);
+                            last_audio_seq = aseq;
                         }
                     }
                 } else if (mtype == UdpMsgType::UDP_GAMEPAD_HID_OUT) {
@@ -2518,8 +2598,14 @@ struct WinD3D11ClientSession::Impl {
                 auto now = std::chrono::steady_clock::now();
                 if (now - last_ping >= std::chrono::seconds(1)) {
                     last_ping = now;
+                    uint32_t cur_rtt = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mu);
+                        cur_rtt = rtt_us;
+                    }
                     ByteWriter pw;
                     pw.write_u64(steady_now_us());
+                    pw.write_u32(cur_rtt);
                     enqueue_tcp_high(TcpMsgType::PING, std::move(pw.data()));
                 }
                 if (!tcp_ch.poll_readable(50)) continue;
@@ -2541,6 +2627,15 @@ struct WinD3D11ClientSession::Impl {
                         uint32_t hfps = r.read_u32();
                         uint32_t henc = r.read_u32();
                         uint32_t hkbps = r.read_u32();
+                        if (r.remaining() >= 19 && r.read_u16() == 0x5632) {
+                            (void)r.read_u32(); // capture_us
+                            (void)r.read_u32(); // jitter_us
+                            (void)r.read_u32(); // loss_permille
+                            uint32_t abr_kbps = r.read_u32();
+                            (void)r.read_u8();  // zero_copy
+                            (void)r.read_str16();
+                            if (abr_kbps > 0) hkbps = abr_kbps;
+                        }
                         if (r.ok()) {
                             uint64_t now_us = steady_now_us();
                             std::lock_guard<std::mutex> lk(stats_mu);

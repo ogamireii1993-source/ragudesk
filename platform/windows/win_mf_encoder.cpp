@@ -32,6 +32,15 @@ namespace novadesk {
 
 namespace {
 
+constexpr GUID kMfSubTypeAv1 = {
+    0x31305641u, 0x0000u, 0x0010u, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}};
+
+GUID mf_subtype_for_codec(VideoCodec c) {
+    if (c == VideoCodec::AV1) return kMfSubTypeAv1;
+    if (c == VideoCodec::HEVC) return MFVideoFormat_HEVC;
+    return MFVideoFormat_H264;
+}
+
 struct ThreadComGuard {
     bool initialized = false;
     ThreadComGuard() {
@@ -148,6 +157,55 @@ void scan_nals(const uint8_t* data, size_t len, VideoCodec codec,
     }
 }
 
+void scan_av1_obus(const uint8_t* data, size_t len,
+                   bool& out_has_keyframe, bool& out_has_seq_hdr) {
+    out_has_keyframe = false;
+    out_has_seq_hdr = false;
+    if (!data || len < 2) return;
+
+    size_t pos = 0;
+    while (pos < len) {
+        uint8_t hdr = data[pos++];
+        if ((hdr & 0x80u) != 0) break; // forbidden bit must be 0
+        uint8_t obu_type = (hdr >> 3) & 0x0Fu;
+        bool has_ext = (hdr & 0x04u) != 0;
+        bool has_size = (hdr & 0x02u) != 0;
+        if (has_ext) {
+            if (pos >= len) break;
+            ++pos;
+        }
+        size_t payload_sz = len - pos;
+        if (has_size) {
+            uint64_t val = 0;
+            bool ok = false;
+            for (int b = 0; b < 8 && pos < len; ++b) {
+                uint8_t byte = data[pos++];
+                val |= static_cast<uint64_t>(byte & 0x7Fu) << (b * 7);
+                if ((byte & 0x80u) == 0) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (!ok || val > (len - pos)) break;
+            payload_sz = static_cast<size_t>(val);
+        }
+        if (obu_type == 1u) {
+            out_has_seq_hdr = true;
+        } else if ((obu_type == 3u || obu_type == 6u) && payload_sz >= 1u) {
+            uint8_t b0 = data[pos];
+            bool show_existing = (b0 & 0x80u) != 0;
+            uint8_t frame_type = (b0 >> 5) & 0x03u;
+            if (!show_existing && frame_type == 0u) {
+                out_has_keyframe = true;
+            }
+        }
+        pos += payload_sz;
+    }
+    if (out_has_seq_hdr) {
+        out_has_keyframe = true;
+    }
+}
+
 void bgra_to_nv12_bt709(const uint8_t* bgra, uint32_t src_stride,
                         uint32_t width, uint32_t height,
                         uint8_t* dst_nv12) {
@@ -177,6 +235,54 @@ void bgra_to_nv12_bt709(const uint8_t* bgra, uint32_t src_stride,
             int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
             uv_dst[x + 0] = static_cast<uint8_t>(((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128);
             uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+        }
+    }
+}
+
+void bgra_to_p010_bt709(const uint8_t* bgra, uint32_t src_stride,
+                        uint32_t width, uint32_t height,
+                        uint8_t* dst_p010) {
+    auto* y_plane = reinterpret_cast<uint16_t*>(dst_p010);
+    auto* uv_plane = reinterpret_cast<uint16_t*>(dst_p010 + static_cast<size_t>(width) * height * 2u);
+
+    auto pack10 = [](int v8, int off) -> uint16_t {
+        int c = std::clamp(v8, 0, 255);
+        int v10 = (c << 2) | (c >> 6);
+        (void)off;
+        return static_cast<uint16_t>((v10 & 0x3FF) << 6);
+    };
+    (void)pack10;
+
+    for (uint32_t y = 0; y + 1 < height; y += 2) {
+        const uint8_t* row0 = bgra + static_cast<size_t>(y) * src_stride;
+        const uint8_t* row1 = row0 + src_stride;
+        uint16_t* y_dst0 = y_plane + static_cast<size_t>(y) * width;
+        uint16_t* y_dst1 = y_dst0 + width;
+        uint16_t* uv_dst = uv_plane + static_cast<size_t>(y / 2) * width;
+
+        for (uint32_t x = 0; x + 1 < width; x += 2) {
+            const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4u;
+            const uint8_t* p01 = p00 + 4u;
+            const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4u;
+            const uint8_t* p11 = p10 + 4u;
+
+            auto y10 = [](const uint8_t* p) -> uint16_t {
+                int y8 = ((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8) + 16;
+                int v10 = std::clamp(y8 << 2, 64, 940);
+                return static_cast<uint16_t>(v10 << 6);
+            };
+            y_dst0[x + 0] = y10(p00);
+            y_dst0[x + 1] = y10(p01);
+            y_dst1[x + 0] = y10(p10);
+            y_dst1[x + 1] = y10(p11);
+
+            int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
+            int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
+            int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
+            int u8 = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
+            int v8 = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+            uv_dst[x + 0] = static_cast<uint16_t>(std::clamp(u8 << 2, 64, 960) << 6);
+            uv_dst[x + 1] = static_cast<uint16_t>(std::clamp(v8 << 2, 64, 960) << 6);
         }
     }
 }
@@ -212,6 +318,9 @@ struct WinMfEncoder::Impl {
     uint32_t fps = 60;
     uint64_t frame_index = 0;
     VideoCodec codec = VideoCodec::H264;
+    RateControlMode rc_mode = RateControlMode::CBR;
+    bool intra_refresh = false;
+    bool use_p010 = false;
     std::string encoder_name = "MediaFoundation";
     std::atomic<bool> force_idr{false};
     std::vector<uint8_t> cached_param_sets;
@@ -301,7 +410,7 @@ struct WinMfEncoder::Impl {
 
     bool try_activate_and_open_locked(IMFActivate* act, uint32_t w, uint32_t h,
                                       uint32_t target_fps, uint32_t bitrate_kbps,
-                                      VideoCodec target_codec) {
+                                      VideoCodec target_codec, bool try_p010) {
         cleanup_locked();
         if (!act) return false;
 
@@ -319,7 +428,9 @@ struct WinMfEncoder::Impl {
             CoTaskMemFree(fname_w);
         }
         if (friendly.empty()) {
-            friendly = (target_codec == VideoCodec::HEVC) ? "MF-HEVC" : "MF-H264";
+            friendly = (target_codec == VideoCodec::AV1)
+                           ? "MF-AV1"
+                           : ((target_codec == VideoCodec::HEVC) ? "MF-HEVC" : "MF-H264");
         }
 
         // Handle async MFT unlock & bind D3D11 DXGI device manager so HW encoders (NVENC/AMF/QSV) work
@@ -365,9 +476,7 @@ struct WinMfEncoder::Impl {
             return false;
         }
 
-        const GUID out_subtype = (target_codec == VideoCodec::HEVC)
-                                     ? MFVideoFormat_HEVC
-                                     : MFVideoFormat_H264;
+        const GUID out_subtype = mf_subtype_for_codec(target_codec);
 
         ComPtr<IMFMediaType> out_mt;
         if (FAILED(MFCreateMediaType(&out_mt)) || !out_mt) {
@@ -382,11 +491,14 @@ struct WinMfEncoder::Impl {
         MFSetAttributeSize(out_mt.Get(), MF_MT_FRAME_SIZE, w, h);
         MFSetAttributeRatio(out_mt.Get(), MF_MT_FRAME_RATE, target_fps, 1);
         MFSetAttributeRatio(out_mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
-        out_mt->SetUINT32(
-            MF_MT_MPEG2_PROFILE,
-            (target_codec == VideoCodec::HEVC)
-                ? static_cast<UINT32>(1) /* eAVEncH265VProfile_Main_420_8 */
-                : static_cast<UINT32>(eAVEncH264VProfile_Main));
+        if (target_codec != VideoCodec::AV1) {
+            UINT32 prof = static_cast<UINT32>(eAVEncH264VProfile_Main);
+            if (target_codec == VideoCodec::HEVC) {
+                prof = try_p010 ? static_cast<UINT32>(2) /* Main10 */
+                                : static_cast<UINT32>(1) /* Main */;
+            }
+            out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, prof);
+        }
 
         if (FAILED(cand->SetOutputType(oid, out_mt.Get(), 0))) {
             // Retry without explicit profile in case driver rejects profile attribute
@@ -398,6 +510,7 @@ struct WinMfEncoder::Impl {
             }
         }
 
+        const GUID in_subtype = try_p010 ? MFVideoFormat_P010 : MFVideoFormat_NV12;
         ComPtr<IMFMediaType> in_mt;
         if (FAILED(MFCreateMediaType(&in_mt)) || !in_mt) {
             cand.Reset();
@@ -405,20 +518,20 @@ struct WinMfEncoder::Impl {
             return false;
         }
         in_mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-        in_mt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
+        in_mt->SetGUID(MF_MT_SUBTYPE, in_subtype);
         in_mt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
         MFSetAttributeSize(in_mt.Get(), MF_MT_FRAME_SIZE, w, h);
         MFSetAttributeRatio(in_mt.Get(), MF_MT_FRAME_RATE, target_fps, 1);
         MFSetAttributeRatio(in_mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
         if (FAILED(cand->SetInputType(iid, in_mt.Get(), 0))) {
-            // Negotiate via GetInputAvailableType for NV12
+            // Negotiate via GetInputAvailableType for preferred subtype
             bool matched = false;
             for (DWORD idx = 0;; ++idx) {
                 ComPtr<IMFMediaType> avail;
                 if (FAILED(cand->GetInputAvailableType(iid, idx, &avail)) || !avail) break;
                 GUID sub{};
-                if (SUCCEEDED(avail->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == MFVideoFormat_NV12) {
+                if (SUCCEEDED(avail->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == in_subtype) {
                     MFSetAttributeSize(avail.Get(), MF_MT_FRAME_SIZE, w, h);
                     MFSetAttributeRatio(avail.Get(), MF_MT_FRAME_RATE, target_fps, 1);
                     if (SUCCEEDED(cand->SetInputType(iid, avail.Get(), 0))) {
@@ -439,10 +552,20 @@ struct WinMfEncoder::Impl {
             set_codec_bool(capi.Get(), CODECAPI_AVLowLatencyMode, true);
             set_codec_u32(capi.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0u);
             set_codec_u32(capi.Get(), CODECAPI_AVEncCommonQualityVsSpeed, 0u);
-            set_codec_u32(capi.Get(), CODECAPI_AVEncCommonRateControlMode,
-                          static_cast<UINT32>(eAVEncCommonRateControlMode_CBR));
+            UINT32 mf_rc = static_cast<UINT32>(eAVEncCommonRateControlMode_CBR);
+            if (rc_mode == RateControlMode::VBR) {
+                mf_rc = static_cast<UINT32>(eAVEncCommonRateControlMode_PeakConstrainedVBR);
+            } else if (rc_mode == RateControlMode::CQP) {
+                mf_rc = static_cast<UINT32>(eAVEncCommonRateControlMode_Quality);
+            }
+            if (!set_codec_u32(capi.Get(), CODECAPI_AVEncCommonRateControlMode, mf_rc) &&
+                rc_mode == RateControlMode::VBR) {
+                set_codec_u32(capi.Get(), CODECAPI_AVEncCommonRateControlMode,
+                              static_cast<UINT32>(eAVEncCommonRateControlMode_UnconstrainedVBR));
+            }
             set_codec_u32(capi.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate_kbps * 1000u);
-            set_codec_u32(capi.Get(), CODECAPI_AVEncMPVGOPSize, target_fps * 4u);
+            UINT32 gop = intra_refresh ? std::max<UINT32>(1u, target_fps / 2u) : (target_fps * 4u);
+            set_codec_u32(capi.Get(), CODECAPI_AVEncMPVGOPSize, gop);
         }
 
         if (FAILED(cand->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)) ||
@@ -470,6 +593,7 @@ struct WinMfEncoder::Impl {
             (osi.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
         min_out_size = std::max<DWORD>(osi.cbSize, w * h);
         encoder_name = friendly;
+        use_p010 = try_p010;
 
         // Pre-cache sequence header if MFT exposes Annex-B extradata on output media type
         ComPtr<IMFMediaType> cur_out_mt;
@@ -489,10 +613,9 @@ struct WinMfEncoder::Impl {
     }
 
     bool init_codec_locked(uint32_t w, uint32_t h, uint32_t target_fps,
-                           uint32_t bitrate_kbps, VideoCodec target_codec, bool prefer_hw) {
-        const GUID out_subtype = (target_codec == VideoCodec::HEVC)
-                                     ? MFVideoFormat_HEVC
-                                     : MFVideoFormat_H264;
+                           uint32_t bitrate_kbps, VideoCodec target_codec, bool prefer_hw,
+                           bool want_p010) {
+        const GUID out_subtype = mf_subtype_for_codec(target_codec);
         MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, out_subtype};
 
         const UINT32 hw_flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
@@ -503,32 +626,41 @@ struct WinMfEncoder::Impl {
         }
         passes.push_back(sw_flags);
 
-        for (UINT32 flags : passes) {
-            IMFActivate** activates = nullptr;
-            UINT32 count = 0;
-            HRESULT hr = MFTEnumEx(
-                MFT_CATEGORY_VIDEO_ENCODER,
-                flags,
-                nullptr,
-                &out_info,
-                &activates,
-                &count);
-            if (FAILED(hr) || !activates || count == 0) {
-                if (activates) CoTaskMemFree(activates);
-                continue;
-            }
+        std::vector<bool> p010_modes;
+        if (want_p010 && target_codec == VideoCodec::HEVC) {
+            p010_modes.push_back(true);
+        }
+        p010_modes.push_back(false);
 
-            bool opened = false;
-            for (UINT32 i = 0; i < count; ++i) {
-                if (!opened && try_activate_and_open_locked(activates[i], w, h, target_fps, bitrate_kbps, target_codec)) {
-                    opened = true;
+        for (bool try_p010 : p010_modes) {
+            for (UINT32 flags : passes) {
+                IMFActivate** activates = nullptr;
+                UINT32 count = 0;
+                HRESULT hr = MFTEnumEx(
+                    MFT_CATEGORY_VIDEO_ENCODER,
+                    flags,
+                    nullptr,
+                    &out_info,
+                    &activates,
+                    &count);
+                if (FAILED(hr) || !activates || count == 0) {
+                    if (activates) CoTaskMemFree(activates);
+                    continue;
                 }
-                activates[i]->Release();
-            }
-            CoTaskMemFree(activates);
-            if (opened) {
-                codec = target_codec;
-                return true;
+
+                bool opened = false;
+                for (UINT32 i = 0; i < count; ++i) {
+                    if (!opened && try_activate_and_open_locked(activates[i], w, h, target_fps,
+                                                                bitrate_kbps, target_codec, try_p010)) {
+                        opened = true;
+                    }
+                    activates[i]->Release();
+                }
+                CoTaskMemFree(activates);
+                if (opened) {
+                    codec = target_codec;
+                    return true;
+                }
             }
         }
         return false;
@@ -609,6 +741,17 @@ WinMfEncoder::~WinMfEncoder() {
 
 bool WinMfEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
                         uint32_t bitrate_kbps, VideoCodec codec, bool prefer_hw) {
+    VideoEncodeConfig cfg{};
+    cfg.width = width;
+    cfg.height = height;
+    cfg.fps = fps;
+    cfg.bitrate_kbps = bitrate_kbps;
+    cfg.codec = codec;
+    cfg.prefer_hw = prefer_hw;
+    return init(cfg);
+}
+
+bool WinMfEncoder::init(const VideoEncodeConfig& cfg) {
     ensure_thread_com();
     std::lock_guard<std::mutex> lk(impl_->mu);
     impl_->cleanup_locked();
@@ -621,24 +764,34 @@ bool WinMfEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
         }
     }
 
-    uint32_t even_w = width & ~1u;
-    uint32_t even_h = height & ~1u;
+    uint32_t even_w = cfg.width & ~1u;
+    uint32_t even_h = cfg.height & ~1u;
     if (even_w == 0 || even_h == 0) return false;
 
-    uint32_t target_fps = (fps > 0) ? fps : 60u;
-    uint32_t target_kbps = (bitrate_kbps > 0) ? bitrate_kbps : 8000u;
+    uint32_t target_fps = (cfg.fps > 0) ? cfg.fps : 60u;
+    uint32_t target_kbps = (cfg.bitrate_kbps > 0) ? cfg.bitrate_kbps : 8000u;
 
     impl_->width = even_w;
     impl_->height = even_h;
     impl_->fps = target_fps;
+    impl_->rc_mode = cfg.rc_mode;
+    impl_->intra_refresh = cfg.intra_refresh;
+    impl_->use_p010 = false;
     impl_->frame_index = 0;
     impl_->force_idr = true;
 
-    if (impl_->init_codec_locked(even_w, even_h, target_fps, target_kbps, codec, prefer_hw)) {
+    const bool want_p010 = (cfg.color_depth == ColorDepth::BIT10_HDR);
+    const bool prefer_hw = cfg.prefer_hw && (cfg.backend_pref != EncoderBackendPref::SOFTWARE);
+
+    if (impl_->init_codec_locked(even_w, even_h, target_fps, target_kbps, cfg.codec, prefer_hw, want_p010)) {
         return true;
     }
-    if (codec == VideoCodec::HEVC &&
-        impl_->init_codec_locked(even_w, even_h, target_fps, target_kbps, VideoCodec::H264, prefer_hw)) {
+    if (cfg.codec == VideoCodec::AV1 &&
+        impl_->init_codec_locked(even_w, even_h, target_fps, target_kbps, VideoCodec::HEVC, prefer_hw, want_p010)) {
+        return true;
+    }
+    if (cfg.codec != VideoCodec::H264 &&
+        impl_->init_codec_locked(even_w, even_h, target_fps, target_kbps, VideoCodec::H264, prefer_hw, false)) {
         return true;
     }
     impl_->cleanup_locked();
@@ -647,6 +800,13 @@ bool WinMfEncoder::init(uint32_t width, uint32_t height, uint32_t fps,
 
 void WinMfEncoder::force_keyframe() {
     impl_->force_idr = true;
+}
+
+bool WinMfEncoder::set_bitrate(uint32_t bitrate_kbps) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    if (!impl_->codec_api) return false;
+    uint32_t clamped = std::clamp<uint32_t>(bitrate_kbps, 1000u, 200000u);
+    return set_codec_u32(impl_->codec_api.Get(), CODECAPI_AVEncCommonMeanBitRate, clamped * 1000u);
 }
 
 std::string WinMfEncoder::name() const {
@@ -666,8 +826,10 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
         return false;
     }
 
-    const DWORD nv12_bytes = impl_->width * impl_->height * 3u / 2u;
-    ComPtr<IMFMediaBuffer> in_mbuf = impl_->acquire_input_buffer_locked(nv12_bytes);
+    const DWORD in_bytes = impl_->use_p010
+                               ? (impl_->width * impl_->height * 3u)
+                               : (impl_->width * impl_->height * 3u / 2u);
+    ComPtr<IMFMediaBuffer> in_mbuf = impl_->acquire_input_buffer_locked(in_bytes);
     if (!in_mbuf) {
         return false;
     }
@@ -676,9 +838,13 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     if (FAILED(in_mbuf->Lock(&dst, nullptr, nullptr)) || !dst) {
         return false;
     }
-    bgra_to_nv12_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
+    if (impl_->use_p010) {
+        bgra_to_p010_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
+    } else {
+        bgra_to_nv12_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
+    }
     in_mbuf->Unlock();
-    in_mbuf->SetCurrentLength(nv12_bytes);
+    in_mbuf->SetCurrentLength(in_bytes);
 
     ComPtr<IMFSample> in_sample;
     if (FAILED(MFCreateSample(&in_sample)) || !in_sample) {
@@ -775,10 +941,14 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     bool has_idr = false;
     bool has_params = false;
     std::vector<uint8_t> extracted_params;
-    scan_nals(encoded_bytes.data(), encoded_bytes.size(), impl_->codec,
-              has_idr, has_params, extracted_params);
-    if (!extracted_params.empty()) {
-        impl_->cached_param_sets = std::move(extracted_params);
+    if (impl_->codec == VideoCodec::AV1) {
+        scan_av1_obus(encoded_bytes.data(), encoded_bytes.size(), has_idr, has_params);
+    } else {
+        scan_nals(encoded_bytes.data(), encoded_bytes.size(), impl_->codec,
+                  has_idr, has_params, extracted_params);
+        if (!extracted_params.empty()) {
+            impl_->cached_param_sets = std::move(extracted_params);
+        }
     }
 
     bool is_key = clean_point || has_idr;
@@ -786,7 +956,7 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     out_pkt.codec = impl_->codec;
     out_pkt.capture_ts_us = frame.capture_ts_us;
 
-    if (is_key && !has_params && !impl_->cached_param_sets.empty()) {
+    if (impl_->codec != VideoCodec::AV1 && is_key && !has_params && !impl_->cached_param_sets.empty()) {
         out_pkt.data.clear();
         out_pkt.data.reserve(impl_->cached_param_sets.size() + encoded_bytes.size());
         out_pkt.data.insert(out_pkt.data.end(),
@@ -797,6 +967,74 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     }
 
     return !out_pkt.data.empty();
+}
+
+std::vector<WinEncoderProbeEntry> probe_win_mf_encoders() {
+    ensure_thread_com();
+    std::vector<WinEncoderProbeEntry> out;
+    bool mf_ok = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
+    const VideoCodec codecs[] = {VideoCodec::H264, VideoCodec::HEVC, VideoCodec::AV1};
+
+    for (VideoCodec c : codecs) {
+        const GUID out_subtype = mf_subtype_for_codec(c);
+        MFT_REGISTER_TYPE_INFO out_info{MFMediaType_Video, out_subtype};
+        struct Pass { UINT32 flags; bool hw; };
+        const Pass passes[] = {
+            {MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, true},
+            {MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER, false},
+        };
+        for (const auto& p : passes) {
+            IMFActivate** acts = nullptr;
+            UINT32 count = 0;
+            if (SUCCEEDED(MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, p.flags, nullptr, &out_info, &acts, &count)) &&
+                acts && count > 0) {
+                for (UINT32 i = 0; i < count; ++i) {
+                    std::string fname;
+                    wchar_t* fw = nullptr;
+                    UINT32 flen = 0;
+                    if (SUCCEEDED(acts[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &fw, &flen)) && fw) {
+                        fname = wide_to_utf8(fw);
+                        CoTaskMemFree(fw);
+                    }
+                    if (fname.empty()) fname = "MF-Encoder";
+                    ComPtr<IMFTransform> mft;
+                    bool ready = SUCCEEDED(acts[i]->ActivateObject(IID_PPV_ARGS(&mft))) && mft;
+                    mft.Reset();
+                    acts[i]->ShutdownObject();
+                    acts[i]->Release();
+                    out.push_back(WinEncoderProbeEntry{fname, c, p.hw, ready});
+                }
+                CoTaskMemFree(acts);
+            }
+        }
+    }
+    if (mf_ok) MFShutdown();
+    return out;
+}
+
+bool probe_win_vulkan_runtime(std::string& out_info) {
+    HMODULE vk = LoadLibraryW(L"vulkan-1.dll");
+    if (!vk) {
+        out_info = "vulkan-1.dll not present (Media Foundation / D3D11 active)";
+        return false;
+    }
+    using PFN_vkEnumerateInstanceVersion = uint32_t(__stdcall*)(uint32_t*);
+    auto fn = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        GetProcAddress(vk, "vkEnumerateInstanceVersion"));
+    uint32_t api_ver = (1u << 22);
+    bool ver_ok = (fn && fn(&api_ver) == 0);
+    FreeLibrary(vk);
+
+    if (ver_ok) {
+        uint32_t maj = (api_ver >> 22) & 0x7Fu;
+        uint32_t min = (api_ver >> 12) & 0x3FFu;
+        uint32_t pat = api_ver & 0xFFFu;
+        out_info = "vulkan-1.dll loaded (Vulkan " + std::to_string(maj) + "." +
+                   std::to_string(min) + "." + std::to_string(pat) + ")";
+    } else {
+        out_info = "vulkan-1.dll loaded (Vulkan 1.0 runtime)";
+    }
+    return true;
 }
 
 } // namespace novadesk

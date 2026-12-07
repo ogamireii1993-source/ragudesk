@@ -15,9 +15,11 @@ jobs:
       - name: Run portability check and core unit tests
         run: |
           make check-core-portable
-          make -j4 build/test_crypto build/test_transport build/test_gamepad build/test_usbip_dualsense
+          make -j4 build/test_crypto build/test_transport build/test_v2_core build/test_v2_relay build/test_gamepad build/test_usbip_dualsense
           ./build/test_crypto
           ./build/test_transport
+          ./build/test_v2_core
+          ./build/test_v2_relay
           ./build/test_gamepad
           ./build/test_usbip_dualsense
 
@@ -30,7 +32,8 @@ jobs:
         run: sudo bash scripts/install_linux_deps.sh
       - name: Build RaguDesk Linux Host, GTK4 App & Headless Tests
         run: |
-          make -j"$(nproc)" all build/test_wayland_backend build/test_encoder_cascade
+          make -j"$(nproc)" all build/test_v2_audio build/test_wayland_backend build/test_encoder_cascade
+          ./build/test_v2_audio
           ./build/test_wayland_backend
           ./build/test_encoder_cascade
           ./build/ragudesk-host --probe
@@ -59,7 +62,9 @@ jobs:
           }
       - name: Build Windows binaries, run CTest & build installer
         shell: pwsh
-        run: pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
+        run: |
+          pwsh -File scripts/build_windows.ps1 -Version 2.0.0 -Installer
+          .\dist\win-stage\ragudesk-host.exe --probe
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:

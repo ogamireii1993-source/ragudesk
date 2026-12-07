@@ -15,7 +15,7 @@ using namespace novadesk;
 
 namespace {
 
-bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
+bool run_codec_bench(VideoCodec codec, const char* label, int num_frames, bool enforce_fps) {
     auto backend = create_linux_host_backend(true);
     assert(backend.capture != nullptr);
     auto& cap = *backend.capture;
@@ -35,9 +35,17 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
     assert(got_first);
 
     FFmpegVideoEncoder enc;
-    assert(enc.init(first.width, first.height, 60, 25000, codec, true));
+    VideoEncodeConfig ecfg{};
+    ecfg.width = first.width;
+    ecfg.height = first.height;
+    ecfg.fps = 60;
+    ecfg.bitrate_kbps = 25000;
+    ecfg.codec = codec;
+    ecfg.prefer_hw = true;
+    ecfg.backend_pref = EncoderBackendPref::VULKAN;
+    assert(enc.init(ecfg));
     FFmpegVideoDecoder dec;
-    assert(dec.init(codec));
+    assert(dec.init(codec, DecoderBackendPref::VULKAN));
 
     Bytes32 secret{}, cn{}, hn{};
     csprng_bytes(secret.data(), 32);
@@ -60,6 +68,8 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
 
     double sum_cap_ms = 0, sum_enc_ms = 0, sum_dec_ms = 0;
     int decoded_cnt = 0;
+    bool saw_dmabuf = false;
+    bool saw_zero_copy = false;
     uint64_t udp_seq = 1;
     uint8_t udp_buf[2048];
     std::vector<uint8_t> dec_payload;
@@ -73,13 +83,23 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
         uint64_t t0 = steady_now_us();
         assert(cap.capture_frame(cf));
         uint64_t t1 = steady_now_us();
+        if (cf.dmabuf_fd >= 0) saw_dmabuf = true;
 
         EncodedPacket epkt;
-        assert(enc.encode(cf, epkt));
+        bool eok = enc.encode(cf, epkt);
         uint64_t t2 = steady_now_us();
+        if (eok) {
+            cap.set_zero_copy_consumer(enc.is_zero_copy());
+            if (enc.is_zero_copy()) saw_zero_copy = true;
+        } else {
+            cap.set_zero_copy_consumer(false);
+            assert(cap.capture_frame(cf));
+            eok = enc.encode(cf, epkt);
+            assert(eok);
+        }
 
-        uint8_t vflags = epkt.is_keyframe ? kVideoFlagKeyframe : 0;
-        if (epkt.codec == VideoCodec::HEVC) vflags |= kVideoFlagHevc;
+        uint8_t vflags = video_flags_from_codec(epkt.codec);
+        if (epkt.is_keyframe) vflags |= kVideoFlagKeyframe;
         auto frags = fragger.fragment_frame(static_cast<uint32_t>(f), vflags, cf.capture_ts_us,
                                             epkt.data.data(), epkt.data.size());
         for (const auto& frag : frags) {
@@ -124,6 +144,9 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
 
     std::cout << "[BENCH " << label << "] backend=" << backend.label
               << " encoder=" << enc.name()
+              << " decoder=" << dec.name()
+              << " dmabuf=" << (saw_dmabuf ? "yes" : "no")
+              << " zero_copy=" << (saw_zero_copy ? "yes" : "no")
               << " res=" << first.width << "x" << first.height
               << " decoded=" << decoded_cnt << "/" << num_frames
               << " fps=" << fps
@@ -133,7 +156,9 @@ bool run_codec_bench(VideoCodec codec, const char* label, int num_frames) {
               << " pipeline=" << (avg_cap + avg_enc + avg_dec) << "ms\n";
 
     assert(decoded_cnt >= num_frames - 2);
-    assert(fps >= 50.0);
+    if (enforce_fps) {
+        assert(fps >= 50.0);
+    }
     return true;
 }
 
@@ -156,13 +181,23 @@ bool verify_vaapi_resolution(VideoCodec codec, uint32_t w, uint32_t h) {
 
 } // namespace
 
-int main() {
-    run_codec_bench(VideoCodec::H264, "H264_VAAPI", 90);
-    run_codec_bench(VideoCodec::HEVC, "HEVC_VAAPI", 90);
-    const uint32_t presets[4][2] = {{1920, 1200}, {2560, 1600}, {3440, 1440}, {3840, 2160}};
-    for (const auto& r : presets) {
-        assert(verify_vaapi_resolution(VideoCodec::H264, r[0], r[1]));
-        assert(verify_vaapi_resolution(VideoCodec::HEVC, r[0], r[1]));
+int main(int argc, char** argv) {
+    int num_frames = 90;
+    bool enforce_fps = true;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--frames" && i + 1 < argc) {
+            num_frames = std::max(4, std::atoi(argv[++i]));
+            if (num_frames < 90) enforce_fps = false;
+        }
+    }
+    run_codec_bench(VideoCodec::H264, "H264_VULKAN", num_frames, enforce_fps);
+    run_codec_bench(VideoCodec::HEVC, "HEVC_VULKAN", num_frames, enforce_fps);
+    if (enforce_fps) {
+        const uint32_t presets[4][2] = {{1920, 1200}, {2560, 1600}, {3440, 1440}, {3840, 2160}};
+        for (const auto& r : presets) {
+            assert(verify_vaapi_resolution(VideoCodec::H264, r[0], r[1]));
+            assert(verify_vaapi_resolution(VideoCodec::HEVC, r[0], r[1]));
+        }
     }
     std::cout << "ALL LOOPBACK BENCHMARK TESTS PASSED\n";
     return 0;

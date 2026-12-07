@@ -8,8 +8,10 @@
 #include "../../core/discovery.hpp"
 #include "../../core/host_engine.hpp"
 #include "../../core/net_socket.hpp"
+#include "../../core/relay.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
+#include "../common/opus_codec.hpp"
 #include "resource.h"
 #include "win_clipboard.hpp"
 #include "win_d3d11_client.hpp"
@@ -672,8 +674,10 @@ void rebuild_device_cards(AppState* st) {
 void start_client_connection(AppState* st, const std::string& host, uint16_t port,
                              const std::string& pin, const std::string& token,
                              const std::string& host_id, const std::string& host_name,
-                             const std::string& send_file_path = "") {
-    if (!st || host.empty()) return;
+                             const std::string& send_file_path = "",
+                             const std::string& relay_spec = "",
+                             const std::string& remote_id = "") {
+    if (!st || (host.empty() && remote_id.empty())) return;
     if (st->active_client && st->active_client->is_running()) {
         st->active_client->stop();
         st->active_client.reset();
@@ -693,10 +697,19 @@ void start_client_connection(AppState* st, const std::string& host, uint16_t por
     opts.stream.target_fps = st->pref_fps;
     opts.stream.bitrate_kbps = st->pref_bitrate_kbps;
     opts.stream.video_codec = st->pref_codec;
-    opts.stream.audio_codec = novadesk::AudioCodec::IMA_ADPCM;
+    opts.stream.audio_codec = novadesk::OpusAudioEncoder::is_compiled()
+                                  ? novadesk::AudioCodec::OPUS
+                                  : novadesk::AudioCodec::IMA_ADPCM;
+    opts.stream.fec_mode = novadesk::FecMode::AUTO;
+    opts.stream.abr_enabled = 1;
     opts.stream.audio_enabled = st->pref_audio ? 1 : 0;
     opts.stream.low_latency_mode = 1;
     opts.stream.virtual_display_mode = 0;
+    if (!relay_spec.empty() && !remote_id.empty()) {
+        novadesk::parse_host_port(relay_spec, novadesk::kRelayTcpPort,
+                                  opts.relay_server, opts.relay_port);
+        opts.remote_id = remote_id;
+    }
 
     opts.on_status = [st](const std::string& msg) {
         set_bottom_status(st, msg);
@@ -708,7 +721,9 @@ void start_client_connection(AppState* st, const std::string& host, uint16_t por
         set_bottom_status(st, err.empty() ? "Session disconnected" : err);
     };
 
-    set_bottom_status(st, "Connecting to " + host + ":" + std::to_string(opts.port) + "...");
+    set_bottom_status(st, !opts.remote_id.empty()
+                              ? ("Connecting via WAN relay to " + opts.remote_id + "...")
+                              : ("Connecting to " + host + ":" + std::to_string(opts.port) + "..."));
     st->active_client = std::make_unique<novadesk::WinD3D11ClientSession>(std::move(opts));
     st->active_client->start_async();
     InvalidateRect(st->hwnd, nullptr, FALSE);
@@ -733,6 +748,7 @@ void start_or_stop_host(AppState* st) {
 
     auto engine = std::make_unique<novadesk::HostEngine>(
         std::move(cap), std::move(enc), std::move(inp), std::move(aud), std::move(clip));
+    engine->set_audio_encoder(std::make_unique<novadesk::OpusAudioEncoder>());
 
     auto gamepad = std::make_unique<novadesk::WinGamepadHost>();
     gamepad->set_log_callback([st](const std::string& m) {
@@ -756,6 +772,16 @@ void start_or_stop_host(AppState* st) {
     hopts.enable_audio = st->pref_audio;
     hopts.encrypt = st->pref_encrypt;
     hopts.virtual_display_mode = 0;
+    {
+        std::string rspec = get_field_utf8(st, TextFieldId::RelayHost);
+        if (!rspec.empty() && rspec.find('/') == std::string::npos) {
+            std::string lo = lower_ascii(rspec);
+            if (lo.rfind("rd-", 0) != 0) {
+                novadesk::parse_host_port(rspec, novadesk::kRelayTcpPort,
+                                          hopts.relay_server, hopts.relay_port);
+            }
+        }
+    }
 
     if (engine->start(hopts)) {
         st->host_pin = engine->pin();
@@ -2020,7 +2046,14 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             std::string pin = get_field_utf8(st, TextFieldId::RelayPin);
             uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
             if (!h.empty()) {
-                start_client_connection(st, h, port, pin, "", "", h);
+                size_t slash = h.find('/');
+                if (slash != std::string::npos && slash + 1 < h.size()) {
+                    std::string rspec = h.substr(0, slash);
+                    std::string rid = h.substr(slash + 1);
+                    start_client_connection(st, rspec, port, pin, "", rid, rid, "", rspec, rid);
+                } else {
+                    start_client_connection(st, h, port, pin, "", "", h);
+                }
             }
             break;
         }

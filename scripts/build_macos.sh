@@ -9,7 +9,7 @@ DIST_DIR="$ROOT_DIR/dist"
 APP_NAME="RaguDesk.app"
 APP_DIR="$BUILD_DIR/$APP_NAME"
 LOCAL_APP="$HOME/Applications/$APP_NAME"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}"
 INSTALL_LOCAL=0
 UNIVERSAL=0
@@ -66,12 +66,68 @@ CORE_SRCS=(
     "$ROOT_DIR/core/audio_codec.cpp"
     "$ROOT_DIR/core/net_socket.cpp"
     "$ROOT_DIR/core/discovery.cpp"
+    "$ROOT_DIR/core/fec.cpp"
+    "$ROOT_DIR/core/congestion.cpp"
+    "$ROOT_DIR/core/stun.cpp"
+    "$ROOT_DIR/core/relay.cpp"
     "$ROOT_DIR/core/video_transport.cpp"
     "$ROOT_DIR/core/session.cpp"
     "$ROOT_DIR/core/trust_store.cpp"
     "$ROOT_DIR/core/usbip_tunnel.cpp"
     "$ROOT_DIR/core/host_engine.cpp"
 )
+
+OPUS_FLAGS=()
+OPUS_LIBS=()
+CORE_SRCS+=("$ROOT_DIR/platform/common/opus_codec.cpp")
+
+opus_supports_target() {
+    local lib_path="$1"
+    if [[ "$UNIVERSAL" != "1" ]]; then
+        return 0
+    fi
+    if [[ -z "$lib_path" || ! -e "$lib_path" ]]; then
+        return 1
+    fi
+    local archs
+    archs="$(lipo -archs "$lib_path" 2>/dev/null || lipo -info "$lib_path" 2>/dev/null || true)"
+    if [[ "$archs" == *arm64* && "$archs" == *x86_64* ]]; then
+        return 0
+    fi
+    return 1
+}
+
+if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists opus; then
+    _opus_lib_dir="$(pkg-config --variable=libdir opus 2>/dev/null || true)"
+    _opus_lib="${_opus_lib_dir}/libopus.dylib"
+    [[ -e "$_opus_lib" ]] || _opus_lib="${_opus_lib_dir}/libopus.a"
+    if opus_supports_target "$_opus_lib"; then
+        # shellcheck disable=SC2207
+        OPUS_FLAGS=(-DRAGUDESK_HAVE_OPUS=1 $(pkg-config --cflags opus))
+        # shellcheck disable=SC2207
+        OPUS_LIBS=($(pkg-config --libs opus))
+    else
+        echo "[macOS] Skipping single-arch pkg-config libopus for --universal build (falling back to IMA-ADPCM)."
+    fi
+elif [[ -f "/opt/homebrew/opt/opus/include/opus/opus.h" ]]; then
+    _opus_lib="/opt/homebrew/opt/opus/lib/libopus.dylib"
+    [[ -e "$_opus_lib" ]] || _opus_lib="/opt/homebrew/opt/opus/lib/libopus.a"
+    if opus_supports_target "$_opus_lib"; then
+        OPUS_FLAGS=(-DRAGUDESK_HAVE_OPUS=1 "-I/opt/homebrew/opt/opus/include")
+        OPUS_LIBS=("-L/opt/homebrew/opt/opus/lib" -lopus)
+    else
+        echo "[macOS] Skipping single-arch Homebrew libopus for --universal build (falling back to IMA-ADPCM)."
+    fi
+elif [[ -f "/usr/local/opt/opus/include/opus/opus.h" ]]; then
+    _opus_lib="/usr/local/opt/opus/lib/libopus.dylib"
+    [[ -e "$_opus_lib" ]] || _opus_lib="/usr/local/opt/opus/lib/libopus.a"
+    if opus_supports_target "$_opus_lib"; then
+        OPUS_FLAGS=(-DRAGUDESK_HAVE_OPUS=1 "-I/usr/local/opt/opus/include")
+        OPUS_LIBS=("-L/usr/local/opt/opus/lib" -lopus)
+    else
+        echo "[macOS] Skipping single-arch /usr/local libopus for --universal build (falling back to IMA-ADPCM)."
+    fi
+fi
 
 MM_SRCS=(
     "$ROOT_DIR/platform/macos/mac_videotoolbox.mm"
@@ -99,7 +155,7 @@ echo "[1/4] Compiling C++20 Core Engine (${#CORE_SRCS[@]} files, arch=${ARCH_LAB
 for src in "${CORE_SRCS[@]}"; do
     obj="$STAGE_OBJ/$(basename "${src%.cpp}").o"
     OBJ_FILES+=("$obj")
-    clang++ "${COMMON_FLAGS[@]}" -c "$src" -o "$obj" &
+    clang++ "${COMMON_FLAGS[@]}" ${OPUS_FLAGS[@]+"${OPUS_FLAGS[@]}"} -c "$src" -o "$obj" &
     PIDS+=($!)
     wait_slot
 done
@@ -108,7 +164,7 @@ echo "[2/4] Compiling Native Objective-C++ (${#MM_SRCS[@]} files, Cocoa + Metal 
 for src in "${MM_SRCS[@]}"; do
     obj="$STAGE_OBJ/$(basename "${src%.mm}").o"
     OBJ_FILES+=("$obj")
-    clang++ "${COMMON_FLAGS[@]}" -fobjc-arc -c "$src" -o "$obj" &
+    clang++ "${COMMON_FLAGS[@]}" ${OPUS_FLAGS[@]+"${OPUS_FLAGS[@]}"} -fobjc-arc -c "$src" -o "$obj" &
     PIDS+=($!)
     wait_slot
 done
@@ -133,6 +189,7 @@ clang++ -std=c++20 ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} "-mmacosx-version-min=$DE
     -framework GameController \
     -framework CoreHaptics \
     -weak_framework ScreenCaptureKit \
+    ${OPUS_LIBS[@]+"${OPUS_LIBS[@]}"} \
     -o "$STAGE_MACOS/RaguDesk"
 
 cp "$ROOT_DIR/platform/macos/Info.plist" "$STAGE_APP/Contents/Info.plist"

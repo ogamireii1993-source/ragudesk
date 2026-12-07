@@ -21,7 +21,7 @@ if command -v apt-get >/dev/null 2>&1; then
     $SUDO apt-get update -y
     $SUDO apt-get install -y \
         g++ make pkg-config git \
-        libavcodec-dev libavutil-dev libswscale-dev \
+        libavcodec-dev libavfilter-dev libavutil-dev libswscale-dev libopus-dev \
         libx11-dev libxext-dev libxtst-dev libxfixes-dev libxrandr-dev \
         libpipewire-0.3-dev libglib2.0-dev libwayland-dev libxkbcommon-dev \
         libpulse-dev libgtk-4-dev wl-clipboard
@@ -33,13 +33,13 @@ if command -v apt-get >/dev/null 2>&1; then
     fi
 elif command -v dnf >/dev/null 2>&1; then
     echo "[RaguDesk] Detected DNF (Fedora / Nobara)"
-    FFMPEG_PKGS="libavcodec-free-devel libavutil-free-devel libswscale-free-devel"
+    FFMPEG_PKGS="libavcodec-free-devel libavfilter-free-devel libavutil-free-devel libswscale-free-devel"
     if rpm -q ffmpeg-devel >/dev/null 2>&1 || dnf info ffmpeg-devel >/dev/null 2>&1; then
         FFMPEG_PKGS="ffmpeg-devel"
     fi
     $SUDO dnf install -y \
         gcc-c++ make pkgconfig git \
-        $FFMPEG_PKGS \
+        $FFMPEG_PKGS opus-devel \
         libX11-devel libXext-devel libXtst-devel libXfixes-devel libXrandr-devel \
         pipewire-devel glib2-devel wayland-devel libxkbcommon-devel \
         pulseaudio-libs-devel gtk4-devel SDL3-devel wl-clipboard
@@ -47,13 +47,13 @@ elif command -v dnf >/dev/null 2>&1; then
 elif command -v pacman >/dev/null 2>&1; then
     echo "[RaguDesk] Detected Pacman (Arch / CachyOS / RaguOS)"
     $SUDO pacman -Syu --noconfirm --needed \
-        base-devel pkgconf git gtk4 sdl3 ffmpeg libpulse \
+        base-devel pkgconf git gtk4 sdl3 ffmpeg libpulse opus \
         libx11 libxext libxtst libxfixes libxrandr libpipewire wayland libxkbcommon wl-clipboard
 elif command -v zypper >/dev/null 2>&1; then
     echo "[RaguDesk] Detected Zypper (openSUSE)"
     $SUDO zypper --non-interactive install -y \
         gcc-c++ make pkg-config git wl-clipboard \
-        "pkgconfig(libavcodec)" "pkgconfig(libavutil)" "pkgconfig(libswscale)" \
+        "pkgconfig(libavcodec)" "pkgconfig(libavfilter)" "pkgconfig(libavutil)" "pkgconfig(libswscale)" "pkgconfig(opus)" \
         "pkgconfig(x11)" "pkgconfig(xext)" "pkgconfig(xtst)" "pkgconfig(xfixes)" "pkgconfig(xrandr)" \
         "pkgconfig(libpipewire-0.3)" "pkgconfig(gio-2.0)" "pkgconfig(gio-unix-2.0)" \
         "pkgconfig(wayland-client)" "pkgconfig(xkbcommon)" "pkgconfig(libpulse-simple)" "pkgconfig(gtk4)"

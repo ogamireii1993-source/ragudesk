@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/banner.png" alt="RaguDesk v1.3.0 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
+<img src="docs/images/banner.png" alt="RaguDesk v2.0.0 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
 
 <br/><br/>
 
@@ -9,6 +9,7 @@
 <br/>
 
 [![Release](https://img.shields.io/github/v/release/ogamireii1993-source/ragudesk?style=flat-square&color=EF4444&label=Release)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
+[![Version 2.0](https://img.shields.io/badge/Version-2.0.0%20Vulkan-E9534F?style=flat-square&logo=vulkan&logoColor=white)](CHANGELOG_v2.0.md)
 [![macOS Universal DMG](https://img.shields.io/badge/macOS-Universal%20.dmg-22C55E?style=flat-square&logo=apple&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Linux Packages](https://img.shields.io/badge/Linux-.AppImage%20%7C%20.deb%20%7C%20.rpm%20%7C%20Arch-22C55E?style=flat-square&logo=linux&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Windows x64 Beta](https://img.shields.io/badge/Windows-x64%20Beta%20(Known%20Bugs)-F59E0B?style=flat-square&logo=windows&logoColor=white)](#windows-beta-known-issues)
@@ -35,55 +36,63 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 
 ## Downloads (Releases)
 
-<img src="docs/images/platforms.png" alt="RaguDesk v1.3.0 Platform Availability" width="100%" />
+<img src="docs/images/platforms.png" alt="RaguDesk v2.0.0 Platform Availability" width="100%" />
 
 | Platform | Package | Status | Notes |
 |---|---|---|---|
-| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-1.3.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.AppImage` | **Available** | Portable across **any modern distro** (bundles `ragudesk` GTK4, `ragudesk-host`, `ragudesk-client` with static SDL3, and FFmpeg; zero SONAME mismatch). |
-| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-1.3.0-{ubuntu24.04,ubuntu26.04,ubuntu26.10,debian13}-amd64.deb` | **Available** | Match your release (or use `.AppImage` on other versions): `sudo apt install ./RaguDesk-1.3.0-ubuntu26.04-amd64.deb` (includes `udev` rules + `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
-| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-1.3.0-fc{43,44,45}-x86_64.rpm` | **Available** | `sudo dnf install ./RaguDesk-1.3.0-fc44-x86_64.rpm` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3, matched per Fedora `libavcodec` SONAME). |
-| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` | **Available** | `sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3). |
-| **Linux — Portable Archive** (`x86_64`) | `RaguDesk-1.3.0-linux-x86_64.tar.gz` | **Available** | Extract and run `./install.sh` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
-| **Windows 10 / 11** (`x64`) | `RaguDesk-1.3.0-Windows-x64-Setup.exe` | **Beta · Known Bugs** | Native Win32 + Direct2D / DXGI / D3D11 / Media Foundation installer bundling `usbip-win2` & `ViGEmBus`. **Still under active testing with known bugs (see warning below).** |
+| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-2.0.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-2.0.0-linux-x86_64.AppImage` | **Available** | Portable across **any modern distro** (bundles `ragudesk` GTK4, `ragudesk-host`, `ragudesk-client` with static SDL3, `ragudesk-relay`, and FFmpeg; zero SONAME mismatch). |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-2.0.0-{ubuntu24.04,ubuntu26.04,ubuntu26.10,debian13}-amd64.deb` | **Available** | Match your release (or use `.AppImage` on other versions): `sudo apt install ./RaguDesk-2.0.0-ubuntu26.04-amd64.deb` (includes `udev` rules + `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
+| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-2.0.0-fc{43,44,45}-x86_64.rpm` | **Available** | `sudo dnf install ./RaguDesk-2.0.0-fc44-x86_64.rpm` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3, matched per Fedora `libavcodec` SONAME). |
+| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst` | **Available** | `sudo pacman -U ./RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3). |
+| **Linux — Portable Archive** (`x86_64`) | `RaguDesk-2.0.0-linux-x86_64.tar.gz` | **Available** | Extract and run `./install.sh` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
+| **Windows 10 / 11** (`x64`) | `RaguDesk-2.0.0-Windows-x64-Setup.exe` | **Beta · Known Bugs** | Native Win32 + Direct2D / DXGI / D3D11 / Media Foundation installer bundling `usbip-win2` & `ViGEmBus` (`--probe`, VDD, WAN relay, `test_win_smoke`). **Still under active testing on physical Windows hardware.** |
 
 > [!WARNING]
-> **Windows x64 Beta Status — Known Bugs:** The Windows build (`RaguDesk-1.3.0-Windows-x64-Setup.exe`) is published for early testing and **still has known bugs**. Fresh fixes for DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics, COM MTA initialization, and Parsec-style Immersive Mode (`Ctrl+Alt+I`) are included in this release but **have not yet been verified on physical Windows hardware**, alongside remaining Windows stability/driver edge cases under active investigation.
+> **Windows x64 Beta Status — Known Bugs:** The Windows build (`RaguDesk-2.0.0-Windows-x64-Setup.exe`) is published for early testing and **still has known bugs**. v2.0 adds `WinMfEncoder` AV1/10-bit/rate-control stabilization, Virtual Display Driver detection, `--probe`, WAN relay, and `test_win_smoke`, alongside DualSense 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`), which **still require verification on physical Windows hardware**.
 
 > Always grab the latest verified build from **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
 
 ---
 
-## RaguOS Coral-Obsidian Interface (v1.3.0)
+## RaguOS Coral-Obsidian Interface (v2.0.0)
 
 <div align="center">
-<img src="docs/images/macos-ui.png" alt="RaguDesk v1.3.0 macOS Cocoa & Metal 3-Pane UI" width="92%" />
+<img src="docs/images/macos-ui.png" alt="RaguDesk v2.0.0 macOS Cocoa & Metal 3-Pane UI" width="92%" />
 <br/>
-<sub><b>RaguDesk v1.3.0 on macOS (Cocoa + Metal + VideoToolbox):</b> 3-pane workspace with live device thumbnail previews, Remote ID (<code>RD-XXXX-XXXX</code>), Wake-on-LAN (<code>Wake PC</code>) for offline machines, Quick Connect bar, 1-click LAN Direct connect, and integrated SHA-256 <i>File Transfers</i> drawer.</sub>
+<sub><b>RaguDesk on macOS (Cocoa + Metal + VideoToolbox):</b> 3-pane workspace with live device thumbnail previews, Remote ID (<code>RD-XXXX-XXXX</code>), Wake-on-LAN (<code>Wake PC</code>) for offline machines, Quick Connect bar, 1-click LAN/WAN Relay connect, and integrated SHA-256 <i>File Transfers</i> drawer.</sub>
 <br/><br/>
-<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v1.3.0 Live Metal Stream HUD & Control Center" width="92%" />
+<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v2.0.0 Live Metal Stream HUD & Control Center" width="92%" />
 <br/>
-<sub><b>Live Session HUD &amp; Control Center (macOS → Linux):</b> Floating telemetry pill (<code>60 FPS · 2.6 ms · 1636×1024</code>), live bitrate/FPS/codec controls (<code>H.264 HW</code> / <code>HEVC HW</code>), dedicated <code>HDMI-A-1 (1636×1024)</code> display picker, Game Mode, Cmd↔Ctrl swap, Privacy blackout, and 1-click file transfers.</sub>
+<sub><b>Live Session HUD &amp; Control Center (macOS → Linux):</b> Floating telemetry pill (<code>60 FPS · 2.6 ms · 1636×1024</code>), live bitrate/FPS/codec controls (<code>H.264 HW</code> / <code>HEVC HW</code> / <code>AV1</code>), dedicated <code>HDMI-A-1 (1636×1024)</code> display picker, Game Mode, Cmd↔Ctrl swap, Privacy blackout, and 1-click file transfers.</sub>
 <br/><br/>
-<img src="docs/images/windows-ui.png" alt="RaguDesk v1.3.0 Windows x64 Direct2D UI (Beta)" width="92%" />
+<img src="docs/images/windows-ui.png" alt="RaguDesk v2.0.0 Windows x64 Direct2D UI (Beta)" width="92%" />
 <br/>
-<sub><b>RaguDesk v1.3.0 on Windows x64 (Beta — Win32 + Direct2D + DXGI + D3D11 + Media Foundation):</b> Zero-WebView Coral-Obsidian interface matching macOS/Linux, native Direct2D PIN/text inputs, movable/collapsible floating favicon HUD (<code>Ctrl+Alt+H</code>), and Parsec-style Immersive Mode (<code>Ctrl+Alt+I</code>). <i>Note: Windows port is still in Beta with known issues.</i></sub>
+<sub><b>RaguDesk on Windows x64 (Beta — Win32 + Direct2D + DXGI + D3D11 + Media Foundation):</b> Zero-WebView Coral-Obsidian interface matching macOS/Linux, native Direct2D PIN/text inputs, movable/collapsible floating favicon HUD (<code>Ctrl+Alt+H</code>), and Parsec-style Immersive Mode (<code>Ctrl+Alt+I</code>). <i>Note: Windows port is still in Beta with known issues.</i></sub>
 <br/><br/>
-<img src="docs/images/linux-host-ui.png" alt="RaguDesk v1.3.0 Linux Host GTK4 3-Pane UI" width="92%" />
+<img src="docs/images/linux-host-ui.png" alt="RaguDesk v2.0.0 Linux Host GTK4 3-Pane UI" width="92%" />
 <br/>
-<sub><b>RaguDesk v1.3.0 Host on Linux (GTK4 — Wayland PipeWire + VAAPI):</b> Individual PIN keycaps, live connected client telemetry with sparklines (<code>1636×1024 · 60 FPS · 4.5 ms · 2.7 Mbps</code>), virtual display / bitrate / codec controls, Remote ID, and E2EE File Transfers drawer.</sub>
+<sub><b>RaguDesk Host on Linux (GTK4 — Wayland PipeWire DMA-BUF + Vulkan/VAAPI):</b> Individual PIN keycaps, live connected client telemetry with sparklines, presets, virtual display / bitrate (<code>2–150 Mbps</code>) / codec / RBAC controls, Remote ID, and interactive <code>--probe</code> diagnostics.</sub>
 <br/><br/>
 <img src="docs/images/game-mode-overwatch.jpg" alt="RaguDesk Game Mode streaming Overwatch at 60 FPS and 2.9 ms from Linux Wayland to macOS" width="92%" />
 <br/>
 <sub><b>Game Mode in Action (<code>60 FPS · 2.9 ms · 1636×1024</code> — Overwatch via Steam Proton on Linux Wayland/PipeWire + VAAPI → macOS Metal):</b> Pre-warmed kernel USB keyboard &amp; mouse passthrough with automatic <code>WM_TAKE_FOCUS</code> handling and raw relative aim lock.</sub>
 </div>
 
+### What's New in v2.0.0
+
+- **Vulkan Video Hardware Pipeline (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`) + PipeWire DMA-BUF**: Zero-dependency runtime `libvulkan.so.1` GPU discovery (skipping `llvmpipe`), hardware Vulkan Video encode/decode cascade (`Vulkan -> VAAPI` on AMD/Intel, `NVENC -> Vulkan -> VAAPI` on NVIDIA), PipeWire DMA-BUF negotiation, and SDL3 Vulkan presenter (`7.02ms` HEVC / `8.98ms` H.264 full Wayland loopback pipeline on RX 6700 XT). See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md).
+- **Opus 48 kHz + PLC + Bidirectional Mic + Mute Host Speakers**: Ultra-low-latency stereo Opus audio with packet-loss concealment, virtual host microphone passthrough (`Ctrl+Alt+V`), and automatic host speaker muting.
+- **GF(2^8) Reed-Solomon FEC + Hybrid ABR**: Erasure recovery (`UDP_VIDEO_FEC`) + EWMA queuing/loss bitrate control (`2–150 Mbps`) + `Ctrl+Alt+O` live telemetry HUD with sparkline.
+- **AV1, YUV 4:4:4 & 10-bit HDR (Metal EDR)**: Mac M3+ AV1 decoding, `4:4:4` crisp desktop mode, and P010 HDR10 -> `RGBA16Float` Metal Extended Dynamic Range rendering, plus one-click presets & live RBAC client permissions.
+- **Zero-Knowledge WAN Relay (`ragudesk-relay`) + Embedded STUN & P2P Hole-Punching**: Self-hostable rendezvous + embedded RFC 5389 STUN reflector + simultaneous P2P UDP hole-punching with blind encrypted TCP/UDP fallback on CGNAT (`docker-compose.relay.yml`, `Dockerfile.relay`, `packaging/linux/ragudesk-relay.service`, [docs/RELAY_SELFHOST.md](docs/RELAY_SELFHOST.md)) + `Ctrl+Alt+1..4` monitor switching.
+
 ### Key Features
 
-- **Real 60–120 FPS with ultra-low latency**:
-  - **macOS**: Direct **Metal** rendering from `CVPixelBuffer` NV12 (BT.709 GPU shader, **zero CPU copies**) + Apple **VideoToolbox** (`H.264` / `HEVC`).
-  - **Linux**: Automatic GPU/SW encoder cascade — **NVIDIA `NVENC`** (`h264_nvenc` / `hevc_nvenc`, validated on Tesla T4) → **AMD/Intel `VAAPI`** (scans all `/dev/dri/renderD*` nodes) → **`libx264` / `libopenh264`** fallback + `ragudesk-host --probe` diagnostics, over **X11 MIT-SHM** or native **Wayland (`PipeWire` + `xdg-desktop-portal`)** with 125%/150% fractional scaling, multi-monitor mapping, **GTK4** & **SDL3**.
-  - **Windows x64 (Beta — Known Bugs)**: Zero-WebView **Win32 + Direct2D** launcher, **DXGI Desktop Duplication** capture, **D3D11** NV12 GPU viewer shader, hardware **Media Foundation** H.264/HEVC (`NVENC` / `AMD AMF` / `Intel QSV`), and **WASAPI** audio/haptics.
+- **Real 60–144 FPS with ultra-low latency**:
+  - **macOS**: Direct **Metal** rendering (`NV12`, `32BGRA 4:4:4`, `P010 HDR10` -> `RGBA16Float` EDR, **zero CPU copies**) + Apple **VideoToolbox** (`H.264` / `HEVC Main10` / `AV1` M3+).
+  - **Linux**: Automatic GPU/SW encoder cascade — **Vulkan Video** (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`) → **NVIDIA `NVENC`** → **AMD/Intel `VAAPI`** → **`libx264`** fallback + `ragudesk-host --probe` diagnostics, over **X11 MIT-SHM** or native **Wayland (`PipeWire DMA-BUF` + `xdg-desktop-portal`)** with fractional scaling, multi-monitor (`Ctrl+Alt+1..4`), **GTK4** & **SDL3 Vulkan**.
+  - **Windows x64 (Beta — Known Bugs)**: Zero-WebView **Win32 + Direct2D** launcher, **DXGI Desktop Duplication** capture, **D3D11** viewer shader + FEC, hardware **Media Foundation** H.264/HEVC/AV1 (`NVENC` / `AMD AMF` / `Intel QSV`), live `set_bitrate()`, and **WASAPI** audio/speaker-mute/4ch haptics.
 - **Full DualSense & Gamepad Passthrough (USB & Bluetooth)**:
   - Preserves native **Sony DualSense & DualSense Edge** features end-to-end: **Adaptive Triggers**, **4-channel 48 kHz HD Voice-Coil Haptics** (`IMA-ADPCM 4ch`), 6-axis **Gyroscope/IMU**, capacitive **Touchpad**, player/mute LEDs, and RGB lightbar — alongside **DualShock 4** and **Xbox 360** (`ViGEmBus` / `uinput`).
   - Uses **`IOHIDManager` + CoreAudio AUHAL** (macOS), **`/dev/uhid` + 4ch PipeWire/PulseAudio virtual sink** (Linux), and **Raw HID + 4ch WASAPI + XInput + `usbip-win2`/`ViGEmBus`** (Windows).
@@ -91,7 +100,7 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 - **Floating Favicon HUD (`Ctrl+Alt+H`) Across macOS, Linux & Windows + Parsec-Style Immersive Mode (`Ctrl+Alt+I`, Windows)**:
   - **Floating Favicon HUD (macOS, Linux SDL3 & Windows)**: Drag the telemetry pill anywhere on screen, click the favicon or `—` (`Ctrl+Alt+H`) to collapse it into a compact **42×42 floating favicon bubble** (ideal while gaming), and toggle fullscreen with `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
   - **Immersive Mode on Windows (`Ctrl+Alt+I` or HUD button / Settings)**: Low-level `WH_KEYBOARD_LL` capture forwards `Alt+Tab`, `Alt+Shift+Tab`, `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space`, and `PrintScreen` directly to the remote desktop while keeping RaguDesk escape shortcuts (`Ctrl+Alt+*`, `F11`) and `Ctrl+Shift+Esc` local.
-- **Unified v1.3 Workspace**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, **Wake-on-LAN (`Wake PC`)**, **Remote Relay & USB/IP Tunnel** page, Quick Connect bar, and 1-click persistent pairing.
+- **Unified v2.0 Workspace**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, **Wake-on-LAN (`Wake PC`)**, **Remote Relay & USB/IP Tunnel** page, Quick Connect bar, 1-click persistent pairing with individual client revocation, and `systemd --user` unattended host autostart.
 - **Native Wayland & X11 Auto-Detection (`--backend auto|x11|wayland`)**:
   - **PipeWire + `xdg-desktop-portal`** (`RemoteDesktop + ScreenCast`) with persistent `restore_token` on GNOME & KDE Plasma, plus automatic `/dev/uinput` + `wl-clipboard` fallback on Hyprland, Sway, and `labwc`/wlroots.
   - Dedicated X11 **Virtual Monitor (VKMS Solo / Extend)** with pure C++20 exact even-pixel **VESA CVT-RBv2** modelines (`1636×1024`, `1470×956`, `1512×982`, `2880×1800`, `3840×2160`, custom `W × H`) and automatic `picom` GLX resync.
@@ -101,7 +110,7 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 
 ## Architecture
 
-<img src="docs/images/architecture.png" alt="RaguDesk v1.3.0 Zero-Copy Pipeline Architecture" width="100%" />
+<img src="docs/images/architecture.png" alt="RaguDesk v2.0.0 Zero-Copy Pipeline Architecture" width="100%" />
 
 ```text
 ragudesk/
@@ -139,7 +148,7 @@ ragudesk/
 ## Quick Install
 
 ### macOS (`RaguDesk.app` from `.dmg`)
-1. Download `RaguDesk-1.3.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Download `RaguDesk-2.0.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Open the `.dmg` and drag **RaguDesk** into `Applications`.
 3. If macOS Gatekeeper warns about the ad-hoc local signature on first launch:
    ```bash
@@ -151,26 +160,26 @@ ragudesk/
 
 - **Universal (any Linux distro — zero FFmpeg SONAME conflicts)**:
   ```bash
-  chmod +x RaguDesk-1.3.0-linux-x86_64.AppImage
-  ./RaguDesk-1.3.0-linux-x86_64.AppImage           # Launch GUI
-  ./RaguDesk-1.3.0-linux-x86_64.AppImage --probe   # Diagnostics
+  chmod +x RaguDesk-2.0.0-linux-x86_64.AppImage
+  ./RaguDesk-2.0.0-linux-x86_64.AppImage           # Launch GUI
+  ./RaguDesk-2.0.0-linux-x86_64.AppImage --probe   # Diagnostics
   ```
 - **Ubuntu / Debian / Pop!_OS / Mint** *(pick the `.deb` matching your release: `ubuntu24.04`, `ubuntu26.04`, `ubuntu26.10`, or `debian13`)*:
   ```bash
-  sudo apt install ./RaguDesk-1.3.0-ubuntu26.04-amd64.deb   # or ubuntu24.04 / ubuntu26.10 / debian13
+  sudo apt install ./RaguDesk-2.0.0-ubuntu26.04-amd64.deb   # or ubuntu24.04 / ubuntu26.10 / debian13
   ```
 - **Fedora 43 / 44 / 45** *(pick the `.rpm` matching your Fedora version, e.g. `fc43`, `fc44`, or `fc45`)*:
   ```bash
-  sudo dnf install ./RaguDesk-1.3.0-fc"$(rpm -E %fedora)"-x86_64.rpm
+  sudo dnf install ./RaguDesk-2.0.0-fc"$(rpm -E %fedora)"-x86_64.rpm
   ```
 - **Arch Linux / CachyOS / Manjaro / RaguOS**:
   ```bash
-  sudo pacman -U ./RaguDesk-1.3.0-arch-x86_64.pkg.tar.zst
+  sudo pacman -U ./RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst
   ```
 - **Portable `.tar.gz` (any distro)**:
   ```bash
-  tar -xzf RaguDesk-1.3.0-linux-x86_64.tar.gz
-  cd RaguDesk-1.3.0-linux-x86_64
+  tar -xzf RaguDesk-2.0.0-linux-x86_64.tar.gz
+  cd RaguDesk-2.0.0-linux-x86_64
   ./install.sh
   ```
 
@@ -188,7 +197,7 @@ sudo bash scripts/setup_virtual_display.sh     # X11 VKMS virtual monitor
 ```
 
 ### Windows 10 / 11 `x64` (Beta · Known Bugs)
-1. Download [`RaguDesk-1.3.0-Windows-x64-Setup.exe`](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Download [`RaguDesk-2.0.0-Windows-x64-Setup.exe`](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Run the Inno Setup installer — it includes official WHQL **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`), and `ViGEmClient.dll` (you can also re-launch driver installers offline from the **Host** tab).
 3. Remember this build is **Beta**: please report Windows-specific bugs on GitHub Issues.
 
@@ -229,7 +238,8 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 
 ### Windows x64 (MSVC / Visual Studio Build Tools + CMake)
 ```powershell
-pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
+pwsh -File scripts/build_windows.ps1 -Version 2.0.0 -Installer
+pwsh -File scripts/windows/smoke_test_windows.ps1
 ```
 
 ---
@@ -254,22 +264,22 @@ pwsh -File scripts/build_windows.ps1 -Version 1.3.0 -Installer
 
 <a id="windows-beta-known-issues"></a>
 
-## Changelog & Known Issues (v1.3.0)
+## Changelog & Known Issues (v2.0.0)
 
-### What's New in v1.3.0
+See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md) for full v2.0.0 benchmarks and architecture notes.
+
+### Highlights in v2.0.0 & v1.3.0
+- **Vulkan Video Hardware Pipeline + PipeWire DMA-BUF**: Native `h264_vulkan` / `hevc_vulkan` / `av1_vulkan` encoding/decoding, zero-dependency GPU probe (`--probe`), Reed-Solomon `GF(2^8)` FEC, Hybrid ABR, Opus 48 kHz + PLC + Mic Passthrough (`Ctrl+Alt+V`), AV1 / 4:4:4 / 10-bit HDR10 Metal EDR, Stream Presets, live RBAC guest co-op permissions, interactive `--probe` UI, and Zero-Knowledge WAN Relay (`ragudesk-relay`) with embedded STUN + P2P UDP hole-punching (`docker-compose.relay.yml` / `ragudesk-relay.service`).
+- **Windows x64 Stabilization (Beta)**: Fixed `WinMfEncoder` bitrate/rate-control/AV1 OBU scanning/10-bit `P010` fallback, Virtual Display Driver detection, `--probe`, WAN relay + Opus + FEC parity, and automated `test_win_smoke` (`CTest`).
 - **Native Windows x64 Port (Beta)**: Pure Win32 + Direct2D Coral-Obsidian launcher, DXGI Desktop Duplication capture, D3D11 NV12 viewer shader, Media Foundation hardware encoding/decoding (`NVENC`/`AMF`/`QSV`), WASAPI audio, native Direct2D PIN/text fields (fixing unusable GDI edit inputs), high-FPS `timeBeginPeriod(1)` pacing, non-blocking input-first event loop, and standalone Inno Setup x64 installer with bundled **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`), and static-CRT `ViGEmClient.dll`.
-- **Movable & Collapsible Favicon HUD (`Ctrl+Alt+H` / `Ctrl+Opt+H`) + Windows Immersive Mode (`Ctrl+Alt+I`)**: Drag the floating HUD pill anywhere across **Linux (SDL3)**, **macOS (Metal)**, and **Windows (D3D11)**, and collapse/expand it into a floating RaguDesk favicon bubble.
-- **Full DualSense, DualShock 4 & Xbox Gamepad Passthrough**:
-  - Complete USB/BT HID descriptor replication (`RGF1` Feature Reports `0x05`/`0x09`/`0x20`), 4-channel 48 kHz IMA-ADPCM voice-coil haptics, Adaptive Triggers, gyro/accel IMU, touchpad, lightbar/LEDs across macOS, Linux, and Windows.
-  - Linux `/dev/uhid` virtual DualSense + PulseAudio/PipeWire 4ch haptic sink, plus XWayland Steam Proton focus fixes (`WM_TAKE_FOCUS` + `WM_HINTS.input=True`).
-- **v1.3 Unified Interface**: Remote ID (`RD-XXXX-XXXX`), device thumbnail previews, Wake-on-LAN (`Wake PC`), Remote Relay / USB-IP tunnel tab, and synchronized 1.3 badges/assets across macOS, Linux, and Windows.
+- **Movable & Collapsible Favicon HUD (`Ctrl+Alt+H` / `Ctrl+Opt+H`) + Windows Immersive Mode (`Ctrl+Alt+I`)**: Drag the floating HUD pill anywhere across **Linux (SDL3)**, **macOS (Metal)**, and **Windows (D3D11)**, collapse/expand it into a floating favicon bubble, and open live latency sparklines with `Ctrl+Alt+O`.
+- **Full DualSense, DualShock 4 & Xbox Gamepad Passthrough**: Complete USB/BT HID descriptor replication (`RGF1` Feature Reports `0x05`/`0x09`/`0x20`), 4-channel 48 kHz IMA-ADPCM voice-coil haptics, Adaptive Triggers, gyro/accel IMU, touchpad, and lightbar/LEDs across macOS, Linux (`/dev/uhid`), and Windows.
 
 ### Windows Beta — Known Issues (Not Yet Production-Ready)
-- **Pending real-hardware validation on latest Windows patches**: Commit `01343b2` fixed WASAPI native 4ch mix selection & `ISimpleAudioVolume` unmute, moved HID/WASAPI scan onto an MTA COM thread, added non-blocking HID writes with `HidD_SetOutputReport` fallback & firmware rumble flag compatibility, fixed 10-byte BT padding (`hidbth.sys`), and added Parsec-style Immersive Mode (`Ctrl+Alt+I`). These fixes compiled and passed Wine startup smoke tests, **but have not yet been verified on physical Windows hardware**.
-- **Active bugs still expected on Windows**: Host-side DXGI/MF/driver interactions (`usbip-win2`, `ViGEmBus`), virtual display IDD support (not implemented yet on Windows), and physical DualSense USB/Bluetooth feedback edge cases on Windows are still being debugged.
+- **Pending real-hardware validation on latest Windows patches**: v2.0 stabilization (`test_win_smoke`, VDD detection, `WinMfEncoder` fixes, `--probe`, WAN relay) plus DualSense 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`) still require physical Windows hardware QA via `scripts/windows/smoke_test_windows.ps1`.
 - **Workaround for Gyro → Left Stick or missing triggers in Steam**: Disable **Steam Input** per game on the Linux host (`Properties → Controller → Disable Steam Input`) so Steam does not convert the virtual DualSense into Xbox 360 (`xinput`).
 
-📖 [Full v1.3.0 Release Notes (EN)](docs/posts/v1.3.0-launch-en.md) · [Notas de lanzamiento v1.3.0 (ES)](docs/posts/v1.3.0-launch-es.md) · [Previous v1.2.1 Notes](docs/posts/v1.2.1-launch-en.md)
+📖 [v2.0.0 Changelog](CHANGELOG_v2.0.md) · [Self-Hosted Relay Guide](docs/RELAY_SELFHOST.md) · [Previous v1.3.0 Release Notes (EN)](docs/posts/v1.3.0-launch-en.md) · [Notas v1.3.0 (ES)](docs/posts/v1.3.0-launch-es.md)
 
 ---
 

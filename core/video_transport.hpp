@@ -27,6 +27,13 @@ public:
                                                            uint16_t base_idx,
                                                            uint64_t missing_mask);
 
+    // Build GF(2^8) Reed-Solomon parity packets (UdpMsgType::UDP_VIDEO_FEC) for a frame's fragments.
+    std::vector<std::vector<uint8_t>> generate_fec_packets(uint32_t frame_id,
+                                                           uint8_t video_flags,
+                                                           uint64_t capture_ts_us,
+                                                           const std::vector<std::vector<uint8_t>>& frags,
+                                                           uint8_t parity_per_block);
+
 private:
     struct CachedFrame {
         uint32_t frame_id = 0;
@@ -60,6 +67,9 @@ public:
     // If one or more frames complete in order, appends them to out_frames.
     void push_fragment(const uint8_t* payload, size_t len, std::vector<ReassembledFrame>& out_frames);
 
+    // Feed a decrypted UDP_VIDEO_FEC payload; recovers missing fragments immediately via RS FEC.
+    void push_fec_packet(const uint8_t* payload, size_t len, std::vector<ReassembledFrame>& out_frames);
+
     // Periodic maintenance (every ~3ms): generates NACKs for missing fragments (>=4ms old)
     // and sets request_pli=true (debounced >=300ms) if an incomplete frame stalls.
     void poll_maintenance(std::vector<NackRequest>& out_nacks, bool& request_pli);
@@ -69,9 +79,19 @@ public:
     uint64_t frames_completed() const { return frames_completed_; }
     uint64_t frames_dropped() const { return frames_dropped_; }
     uint64_t nacks_sent() const { return nacks_sent_; }
+    uint64_t fec_recovered() const { return fec_recovered_; }
     bool waiting_for_idr() const { return waiting_for_idr_; }
 
 private:
+    struct FecBlockState {
+        uint16_t block_base = 0;
+        uint8_t block_k = 0;
+        uint8_t parity_count = 0;
+        uint16_t shard_len = 0;
+        std::vector<std::vector<uint8_t>> parity_shards;
+        std::vector<uint8_t> parity_present;
+    };
+
     struct Slot {
         bool active = false;
         uint32_t frame_id = 0;
@@ -81,10 +101,14 @@ private:
         uint16_t received_count = 0;
         std::vector<std::vector<uint8_t>> frags;
         std::vector<uint8_t> present;
+        std::vector<FecBlockState> fec_blocks;
         std::chrono::steady_clock::time_point first_rx;
         std::chrono::steady_clock::time_point last_nack;
         int nack_rounds = 0;
     };
+
+    Slot* acquire_slot(uint32_t frame_id, uint16_t frag_count, uint8_t video_flags, uint64_t capture_ts_us);
+    void try_deliver_slot(Slot* target, std::vector<ReassembledFrame>& out_frames);
 
     Slot slots_[kMaxSlots];
     uint32_t last_delivered_frame_ = 0;
@@ -94,6 +118,7 @@ private:
     uint64_t frames_completed_ = 0;
     uint64_t frames_dropped_ = 0;
     uint64_t nacks_sent_ = 0;
+    uint64_t fec_recovered_ = 0;
 };
 
 } // namespace novadesk

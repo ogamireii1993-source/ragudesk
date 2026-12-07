@@ -139,7 +139,16 @@ int main() {
         assert(load_or_create_host_pin() == "987654");
 
         add_trusted_client(TrustedClient{"cli-abc", "MacBook-Neo", "tok-secret-123"});
+        add_trusted_client(TrustedClient{"cli-def", "SteamDeck-OLED", "tok-secret-456"});
         assert(find_trusted_token("cli-abc") == "tok-secret-123");
+        assert(find_trusted_token("cli-def") == "tok-secret-456");
+        assert(list_trusted_clients().size() == 2);
+
+        // Individual trusted client revocation preserves remaining clients
+        assert(remove_trusted_client("cli-abc") == true);
+        assert(remove_trusted_client("cli-missing") == false);
+        assert(find_trusted_token("cli-abc").empty());
+        assert(find_trusted_token("cli-def") == "tok-secret-456");
         assert(list_trusted_clients().size() == 1);
 
         SavedDevice sd;

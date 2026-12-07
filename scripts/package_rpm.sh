@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 ARCH="$(uname -m)"
 
 if [[ -z "${RPM_DISTRO_TAG:-}" ]]; then
@@ -62,7 +62,7 @@ mkdir -p \
 
 : > %{_builddir}/files.lst
 
-for b in ragudesk ragudesk-host ragudesk-client; do
+for b in ragudesk ragudesk-host ragudesk-client ragudesk-relay; do
     if [ -f "%{_srcdir}/build/${b}" ]; then
         install -m 0755 "%{_srcdir}/build/${b}" "%{buildroot}%{_bindir}/${b}"
         echo "%{_bindir}/${b}" >> %{_builddir}/files.lst

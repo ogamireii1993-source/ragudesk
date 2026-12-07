@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 DPKG_ARCH="$(dpkg --print-architecture)"
 
 if [[ -z "${DISTRO_TAG:-}" ]]; then
@@ -36,7 +36,7 @@ mkdir -p \
     "$STAGE_DIR/usr/lib/modules-load.d"
 
 BIN_ARGS=()
-for b in ragudesk ragudesk-host ragudesk-client; do
+for b in ragudesk ragudesk-host ragudesk-client ragudesk-relay; do
     if [[ -f "build/$b" ]]; then
         install -m 0755 "build/$b" "$STAGE_DIR/usr/bin/$b"
         BIN_ARGS+=("$STAGE_DIR/usr/bin/$b")

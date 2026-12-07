@@ -19,6 +19,7 @@ public:
 
     bool init(uint32_t sample_rate = 48000, uint8_t channels = 2) override;
     bool read_frames(int16_t* pcm_out, size_t frame_count) override;
+    void set_host_speakers_muted(bool muted) override;
     void close() override;
 
 private:

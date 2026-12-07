@@ -446,6 +446,20 @@ std::vector<TrustedClient> list_trusted_clients() {
     return read_trusted_locked(get_config_dir_locked());
 }
 
+bool remove_trusted_client(const std::string& client_id) {
+    if (client_id.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_store_mu);
+    std::string dir = get_config_dir_locked();
+    auto list = read_trusted_locked(dir);
+    auto old_sz = list.size();
+    list.erase(std::remove_if(list.begin(), list.end(),
+                              [&](const TrustedClient& tc) { return tc.client_id == client_id; }),
+               list.end());
+    if (list.size() == old_sz) return false;
+    write_trusted_locked(dir, list);
+    return true;
+}
+
 void clear_trusted_clients() {
     std::lock_guard<std::mutex> lk(g_store_mu);
     write_trusted_locked(get_config_dir_locked(), {});

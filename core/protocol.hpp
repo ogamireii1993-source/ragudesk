@@ -21,12 +21,84 @@ inline constexpr size_t kMaxUdpPacket = 1500;
 enum class VideoCodec : uint8_t {
     H264 = 1,
     HEVC = 2,
+    AV1 = 3,
 };
 
 enum class AudioCodec : uint8_t {
     NONE = 0,
     PCM16 = 1,
     IMA_ADPCM = 2,
+    OPUS = 3,
+};
+
+enum class ChromaFormat : uint8_t {
+    YUV420 = 0,
+    YUV444 = 1,
+};
+
+enum class ColorDepth : uint8_t {
+    BIT8_SDR = 0,
+    BIT10_HDR = 1,
+};
+
+enum class EncoderBackendPref : uint8_t {
+    AUTO = 0,
+    VULKAN = 1,
+    NVENC = 2,
+    VAAPI = 3,
+    SOFTWARE = 4,
+};
+
+enum class DecoderBackendPref : uint8_t {
+    AUTO = 0,
+    VULKAN = 1,
+    VAAPI = 2,
+    NVDEC = 3,
+    SOFTWARE = 4,
+};
+
+enum class RateControlMode : uint8_t {
+    CBR = 0,
+    VBR = 1,
+    CQP = 2,
+};
+
+enum class FecMode : uint8_t {
+    OFF = 0,
+    AUTO = 1,
+    STRONG = 2,
+};
+
+enum class StreamPreset : uint8_t {
+    CUSTOM = 0,
+    DESKTOP_444 = 1,
+    GAMING_ULL = 2,
+    CINEMA_4K_HDR = 3,
+    WAN_SAVER = 4,
+};
+
+inline constexpr uint16_t kCapsMagic = 0x4332u; // "C2" optional v2 capability trailer
+
+enum SessionCaps : uint32_t {
+    kCapHevc           = 1u << 0,
+    kCapAv1            = 1u << 1,
+    kCapChroma444      = 1u << 2,
+    kCapHdr10          = 1u << 3,
+    kCapOpus           = 1u << 4,
+    kCapFec            = 1u << 5,
+    kCapVulkanZeroCopy = 1u << 6,
+    kCapMicPassthrough = 1u << 7,
+};
+
+enum ClientPermissions : uint32_t {
+    kPermInput = 1u << 0,
+    kPermClipboard = 1u << 1,
+    kPermFiles = 1u << 2,
+    kPermAudio = 1u << 3,
+    kPermMic = 1u << 4,
+    kPermGamepad = 1u << 5,
+    kPermAll = 0x3Fu,
+    kPermGuestGamepadOnly = kPermAudio | kPermGamepad,
 };
 
 enum class TcpMsgType : uint8_t {
@@ -45,6 +117,9 @@ enum class TcpMsgType : uint8_t {
     PRIVACY_MODE = 0x14,
     DISPLAY_LIST = 0x15,
     PAIR_GRANT = 0x16,
+    CLIENT_PERMISSIONS = 0x17,
+    DIAGNOSTICS_REQ = 0x18,
+    DIAGNOSTICS_RESP = 0x19,
     DISCONNECT = 0x1F,
 
     // Reliable input (encrypted)
@@ -89,6 +164,8 @@ enum class UdpMsgType : uint8_t {
     UDP_GAMEPAD_STATE = 0x07,
     UDP_GAMEPAD_HID_OUT = 0x08,
     UDP_HAPTIC_AUDIO = 0x09,
+    UDP_VIDEO_FEC = 0x0A,
+    UDP_MIC_AUDIO = 0x0B,
 };
 
 // TCP frame header (8 bytes):
@@ -108,6 +185,25 @@ inline constexpr size_t kUdpHeaderSize = 16;
 // Video fragment flags
 inline constexpr uint8_t kVideoFlagKeyframe = 0x01;
 inline constexpr uint8_t kVideoFlagHevc = 0x02;
+inline constexpr uint8_t kVideoFlagAv1 = 0x04;
+inline constexpr uint8_t kVideoFlagHdr10 = 0x08;
+inline constexpr uint8_t kVideoFlag444 = 0x10;
+inline constexpr uint8_t kVideoFlagIntraRefresh = 0x20;
+
+inline VideoCodec video_codec_from_flags(uint8_t flags) {
+    if ((flags & kVideoFlagAv1) != 0) return VideoCodec::AV1;
+    if ((flags & kVideoFlagHevc) != 0) return VideoCodec::HEVC;
+    return VideoCodec::H264;
+}
+
+inline uint8_t video_flags_from_codec(VideoCodec codec) {
+    switch (codec) {
+        case VideoCodec::AV1: return kVideoFlagAv1;
+        case VideoCodec::HEVC: return kVideoFlagHevc;
+        case VideoCodec::H264:
+        default: return 0;
+    }
+}
 
 // Mouse move flags
 inline constexpr uint8_t kMouseFlagRelative = 0x01;
@@ -202,7 +298,70 @@ struct StreamConfig {
     uint16_t desired_width = 0;  // 0 = keep host native resolution
     uint16_t desired_height = 0;
     uint8_t virtual_display_mode = 2; // 0 = physical/legacy, 1 = virtual extend, 2 = virtual solo
+    // v2.0 extensions (backward-compatible defaults)
+    ChromaFormat chroma = ChromaFormat::YUV420;
+    ColorDepth color_depth = ColorDepth::BIT8_SDR;
+    EncoderBackendPref encoder_pref = EncoderBackendPref::AUTO;
+    RateControlMode rc_mode = RateControlMode::CBR;
+    uint8_t intra_refresh = 0;
+    uint8_t abr_enabled = 1;
+    FecMode fec_mode = FecMode::AUTO;
+    uint8_t mic_enabled = 0;
+    uint8_t mute_host_audio = 0;
+    uint16_t audio_bitrate_kbps = 128;
+    StreamPreset preset = StreamPreset::CUSTOM;
 };
+
+inline void apply_stream_preset(StreamConfig& cfg, StreamPreset preset) {
+    cfg.preset = preset;
+    switch (preset) {
+        case StreamPreset::DESKTOP_444:
+            cfg.target_fps = 60;
+            cfg.bitrate_kbps = 25000;
+            cfg.video_codec = VideoCodec::H264;
+            cfg.chroma = ChromaFormat::YUV444;
+            cfg.color_depth = ColorDepth::BIT8_SDR;
+            cfg.rc_mode = RateControlMode::VBR;
+            cfg.low_latency_mode = 1;
+            cfg.fec_mode = FecMode::AUTO;
+            break;
+        case StreamPreset::GAMING_ULL:
+            cfg.target_fps = 120;
+            cfg.bitrate_kbps = 35000;
+            cfg.chroma = ChromaFormat::YUV420;
+            cfg.color_depth = ColorDepth::BIT8_SDR;
+            cfg.rc_mode = RateControlMode::CBR;
+            cfg.intra_refresh = 1;
+            cfg.low_latency_mode = 1;
+            cfg.fec_mode = FecMode::AUTO;
+            break;
+        case StreamPreset::CINEMA_4K_HDR:
+            cfg.target_fps = 60;
+            cfg.bitrate_kbps = 60000;
+            cfg.video_codec = VideoCodec::HEVC;
+            cfg.chroma = ChromaFormat::YUV420;
+            cfg.color_depth = ColorDepth::BIT10_HDR;
+            cfg.rc_mode = RateControlMode::VBR;
+            cfg.low_latency_mode = 1;
+            cfg.fec_mode = FecMode::AUTO;
+            break;
+        case StreamPreset::WAN_SAVER:
+            cfg.target_fps = 60;
+            cfg.bitrate_kbps = 10000;
+            cfg.video_codec = VideoCodec::HEVC;
+            cfg.audio_codec = AudioCodec::OPUS;
+            cfg.audio_bitrate_kbps = 96;
+            cfg.chroma = ChromaFormat::YUV420;
+            cfg.color_depth = ColorDepth::BIT8_SDR;
+            cfg.rc_mode = RateControlMode::CBR;
+            cfg.abr_enabled = 1;
+            cfg.fec_mode = FecMode::STRONG;
+            break;
+        case StreamPreset::CUSTOM:
+        default:
+            break;
+    }
+}
 
 struct FsEntry {
     std::string name;
@@ -237,6 +396,15 @@ struct HostStats {
     bool client_connected = false;
     std::string client_addr;
     std::string encoder_name;
+    // v2.0 telemetry
+    uint32_t jitter_us = 0;
+    uint32_t packet_loss_permille = 0;
+    uint64_t fec_recovered = 0;
+    uint32_t abr_target_kbps = 0;
+    ChromaFormat active_chroma = ChromaFormat::YUV420;
+    ColorDepth active_color_depth = ColorDepth::BIT8_SDR;
+    bool zero_copy_active = false;
+    std::string active_audio_codec = "ima-adpcm";
 };
 
 // Endian-safe binary writer (little-endian)
@@ -416,5 +584,52 @@ private:
     size_t pos_;
     bool error_ = false;
 };
+
+inline constexpr uint16_t kStreamConfigV2Magic = 0x5632; // "V2"
+inline constexpr size_t kStreamConfigV2ExtBytes = 14;
+
+inline void write_stream_config_v2_ext(ByteWriter& w, const StreamConfig& cfg) {
+    w.write_u16(kStreamConfigV2Magic);
+    w.write_u8(static_cast<uint8_t>(cfg.chroma));
+    w.write_u8(static_cast<uint8_t>(cfg.color_depth));
+    w.write_u8(static_cast<uint8_t>(cfg.encoder_pref));
+    w.write_u8(static_cast<uint8_t>(cfg.rc_mode));
+    w.write_u8(cfg.intra_refresh);
+    w.write_u8(cfg.abr_enabled);
+    w.write_u8(static_cast<uint8_t>(cfg.fec_mode));
+    w.write_u8(cfg.mic_enabled);
+    w.write_u8(cfg.mute_host_audio);
+    w.write_u16(cfg.audio_bitrate_kbps);
+    w.write_u8(static_cast<uint8_t>(cfg.preset));
+}
+
+inline bool read_stream_config_v2_ext(ByteReader& r, StreamConfig& cfg) {
+    if (r.remaining() < kStreamConfigV2ExtBytes) return false;
+    uint16_t magic = r.read_u16();
+    if (!r.ok() || magic != kStreamConfigV2Magic) return false;
+    uint8_t ch = r.read_u8();
+    uint8_t cd = r.read_u8();
+    uint8_t ep = r.read_u8();
+    uint8_t rc = r.read_u8();
+    cfg.chroma = (ch == static_cast<uint8_t>(ChromaFormat::YUV444)) ? ChromaFormat::YUV444 : ChromaFormat::YUV420;
+    cfg.color_depth = (cd == static_cast<uint8_t>(ColorDepth::BIT10_HDR)) ? ColorDepth::BIT10_HDR : ColorDepth::BIT8_SDR;
+    cfg.encoder_pref = (ep <= static_cast<uint8_t>(EncoderBackendPref::SOFTWARE))
+                           ? static_cast<EncoderBackendPref>(ep) : EncoderBackendPref::AUTO;
+    cfg.rc_mode = (rc <= static_cast<uint8_t>(RateControlMode::CQP))
+                      ? static_cast<RateControlMode>(rc) : RateControlMode::CBR;
+    cfg.intra_refresh = r.read_u8() ? 1 : 0;
+    cfg.abr_enabled = r.read_u8() ? 1 : 0;
+    uint8_t fm = r.read_u8();
+    cfg.fec_mode = (fm <= static_cast<uint8_t>(FecMode::STRONG))
+                       ? static_cast<FecMode>(fm) : FecMode::AUTO;
+    cfg.mic_enabled = r.read_u8() ? 1 : 0;
+    cfg.mute_host_audio = r.read_u8() ? 1 : 0;
+    uint16_t ab = r.read_u16();
+    cfg.audio_bitrate_kbps = std::clamp<uint16_t>(ab, 24, 510);
+    uint8_t pr = r.read_u8();
+    cfg.preset = (pr <= static_cast<uint8_t>(StreamPreset::WAN_SAVER))
+                     ? static_cast<StreamPreset>(pr) : StreamPreset::CUSTOM;
+    return r.ok();
+}
 
 } // namespace novadesk
