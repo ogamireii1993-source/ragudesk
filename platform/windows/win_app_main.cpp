@@ -729,6 +729,8 @@ void start_client_connection(AppState* st, const std::string& host, uint16_t por
     InvalidateRect(st->hwnd, nullptr, FALSE);
 }
 
+std::string get_field_utf8(const AppState* st, TextFieldId id);
+
 void start_or_stop_host(AppState* st) {
     if (!st) return;
     if (st->host_engine && st->host_engine->is_running()) {
