@@ -1042,7 +1042,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     SDL_WindowFlags wflags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (opts.fullscreen) wflags |= SDL_WINDOW_FULLSCREEN;
 
-    std::string title = "RaguDesk - " + hs.peer_name + " (" + opts.host + ")";
+    std::string title = "RaguDesk 2.0 - " + hs.peer_name + " (" + opts.host + ")";
     SDL_Window* win = SDL_CreateWindow(title.c_str(), init_w, init_h, wflags);
     SDL_Renderer* ren = nullptr;
     if (win) {

@@ -93,7 +93,7 @@ ifeq ($(HAVE_GTK4),1)
 ALL_TARGETS += $(BUILD)/ragudesk
 endif
 
-.PHONY: all tests macos check-core-portable clean
+.PHONY: all install tests macos check-core-portable clean
 
 all: $(ALL_TARGETS)
 
@@ -244,6 +244,23 @@ ifeq ($(HAVE_SDL3),1)
 	./$(BUILD)/test_linux_gamepad
 endif
 	./$(BUILD)/test_loopback_bench
+
+PREFIX ?= $(HOME)/.local
+
+install: all
+	install -d "$(PREFIX)/bin" "$(PREFIX)/share/ragudesk/devices" \
+		"$(PREFIX)/share/icons/hicolor/256x256/apps" \
+		"$(PREFIX)/share/icons/hicolor/scalable/apps" \
+		"$(PREFIX)/share/applications"
+	@if [ -f "$(BUILD)/ragudesk" ]; then install -m 0755 "$(BUILD)/ragudesk" "$(PREFIX)/bin/ragudesk"; fi
+	install -m 0755 "$(BUILD)/ragudesk-host" "$(PREFIX)/bin/ragudesk-host"
+	install -m 0755 "$(BUILD)/ragudesk-relay" "$(PREFIX)/bin/ragudesk-relay"
+	@if [ -f "$(BUILD)/ragudesk-client" ]; then install -m 0755 "$(BUILD)/ragudesk-client" "$(PREFIX)/bin/ragudesk-client"; fi
+	install -m 0644 assets/devices/*.png "$(PREFIX)/share/ragudesk/devices/"
+	install -m 0755 scripts/setup_wayland_uinput.sh "$(PREFIX)/share/ragudesk/setup_wayland_uinput.sh"
+	install -m 0644 assets/ragudesk-icon.png "$(PREFIX)/share/icons/hicolor/256x256/apps/ragudesk.png"
+	install -m 0644 assets/ragudesk-icon.svg "$(PREFIX)/share/icons/hicolor/scalable/apps/ragudesk.svg"
+	printf '[Desktop Entry]\nType=Application\nName=RaguDesk 2.0\nComment=Ultra-Low Latency Native Remote Desktop\nExec=%s/bin/ragudesk\nIcon=ragudesk\nTerminal=false\nCategories=Network;RemoteAccess;\nStartupWMClass=com.ragudesk.app\n' "$(PREFIX)" > "$(PREFIX)/share/applications/ragudesk.desktop"
 
 macos:
 	bash scripts/build_macos.sh

@@ -230,7 +230,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     b.title = title ?: @"";
 
     NSStackView* contentStack = nil;
-    if (sym.length > 0) {
+    if (sym.length > 0 && (title.length > 0)) {
         b->_iconView = [[NSImageView alloc] init];
         if (@available(macOS 11.0, *)) {
             b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
@@ -240,6 +240,16 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [b->_iconView.widthAnchor constraintEqualToConstant:14].active = YES;
         [b->_iconView.heightAnchor constraintEqualToConstant:14].active = YES;
         contentStack = [NSStackView stackViewWithViews:@[b->_iconView, b->_labelView]];
+    } else if (sym.length > 0) {
+        b->_iconView = [[NSImageView alloc] init];
+        if (@available(macOS 11.0, *)) {
+            b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Action"];
+            b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightSemibold];
+        }
+        b->_iconView.translatesAutoresizingMaskIntoConstraints = NO;
+        [b->_iconView.widthAnchor constraintEqualToConstant:15].active = YES;
+        [b->_iconView.heightAnchor constraintEqualToConstant:15].active = YES;
+        contentStack = [NSStackView stackViewWithViews:@[b->_iconView]];
     } else {
         contentStack = [NSStackView stackViewWithViews:@[b->_labelView]];
     }
@@ -433,12 +443,18 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @interface NDNavButton : NSButton
 @property(nonatomic, assign) BOOL navActive;
 @property(nonatomic, assign) BOOL drawerOpen;
+@property(nonatomic, assign) BOOL compactTopStyle;
 @property(nonatomic, assign) NSInteger badgeCount;
 + (instancetype)navWithTitle:(NSString*)title
                       symbol:(NSString*)sym
                          tag:(NSInteger)tag
                       target:(id)target
                       action:(SEL)action;
++ (instancetype)topNavWithTitle:(NSString*)title
+                         symbol:(NSString*)sym
+                            tag:(NSInteger)tag
+                         target:(id)target
+                         action:(SEL)action;
 @end
 
 @implementation NDNavButton {
@@ -451,47 +467,51 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSTextField* _badgeView;
 }
 
-+ (instancetype)navWithTitle:(NSString*)title
-                      symbol:(NSString*)sym
-                         tag:(NSInteger)tag
-                      target:(id)target
-                      action:(SEL)action {
++ (instancetype)buildNavWithTitle:(NSString*)title
+                           symbol:(NSString*)sym
+                              tag:(NSInteger)tag
+                           target:(id)target
+                           action:(SEL)action
+                          compact:(BOOL)compact {
     NDNavButton* b = [[NDNavButton alloc] initWithFrame:NSZeroRect];
     b.tag = tag;
     b.target = target;
     b.action = action;
+    b.compactTopStyle = compact;
     b.bordered = NO;
     b.title = @"";
     b.wantsLayer = YES;
-    b.layer.cornerRadius = 10.0;
+    b.layer.cornerRadius = compact ? 8.0 : 10.0;
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    [b.heightAnchor constraintEqualToConstant:38].active = YES;
+    [b.heightAnchor constraintEqualToConstant:(compact ? 30.0 : 38.0)].active = YES;
 
     b->_iconView = [[NSImageView alloc] init];
     if (@available(macOS 11.0, *)) {
         b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
-        b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:14 weight:NSFontWeightMedium];
+        b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration
+            configurationWithPointSize:(compact ? 12.5 : 14.0) weight:NSFontWeightMedium];
     }
     b->_iconView.translatesAutoresizingMaskIntoConstraints = NO;
-    [b addSubview:b->_iconView];
+    [b->_iconView.widthAnchor constraintEqualToConstant:(compact ? 14 : 16)].active = YES;
+    [b->_iconView.heightAnchor constraintEqualToConstant:(compact ? 14 : 16)].active = YES;
 
     b->_labelView = [NSTextField labelWithString:title];
-    b->_labelView.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+    b->_labelView.font = [NSFont systemFontOfSize:(compact ? 12.0 : 13.0) weight:NSFontWeightSemibold];
     b->_labelView.lineBreakMode = NSLineBreakByTruncatingTail;
     b->_labelView.translatesAutoresizingMaskIntoConstraints = NO;
-    [b->_labelView setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+    [b->_labelView setContentCompressionResistancePriority:compact ? NSLayoutPriorityRequired : NSLayoutPriorityDefaultLow
                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [b addSubview:b->_labelView];
 
     b->_badgePill = [[NSView alloc] init];
     b->_badgePill.wantsLayer = YES;
-    b->_badgePill.layer.cornerRadius = 9.0;
+    b->_badgePill.layer.cornerRadius = 8.5;
     b->_badgePill.layer.backgroundColor = kBgSecondary().CGColor;
     b->_badgePill.layer.borderWidth = 1.0;
     b->_badgePill.layer.borderColor = kBorderHair(0.12).CGColor;
     b->_badgePill.hidden = YES;
     b->_badgePill.translatesAutoresizingMaskIntoConstraints = NO;
-    [b addSubview:b->_badgePill];
+    [b->_badgePill.widthAnchor constraintGreaterThanOrEqualToConstant:19].active = YES;
+    [b->_badgePill.heightAnchor constraintEqualToConstant:17].active = YES;
 
     b->_badgeView = [NSTextField labelWithString:@""];
     b->_badgeView.font = [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightBold];
@@ -499,30 +519,59 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     b->_badgeView.textColor = kTextBtnSec();
     b->_badgeView.translatesAutoresizingMaskIntoConstraints = NO;
     [b->_badgePill addSubview:b->_badgeView];
-
     [NSLayoutConstraint activateConstraints:@[
-        [b->_iconView.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:12],
-        [b->_iconView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-        [b->_iconView.widthAnchor constraintEqualToConstant:16],
-        [b->_iconView.heightAnchor constraintEqualToConstant:16],
-
-        [b->_labelView.leadingAnchor constraintEqualToAnchor:b->_iconView.trailingAnchor constant:10],
-        [b->_labelView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:-6],
-        [b->_labelView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-
-        [b->_badgePill.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-10],
-        [b->_badgePill.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-        [b->_badgePill.widthAnchor constraintGreaterThanOrEqualToConstant:20],
-        [b->_badgePill.heightAnchor constraintEqualToConstant:18],
-
         [b->_badgeView.centerXAnchor constraintEqualToAnchor:b->_badgePill.centerXAnchor],
         [b->_badgeView.centerYAnchor constraintEqualToAnchor:b->_badgePill.centerYAnchor],
-        [b->_badgeView.leadingAnchor constraintGreaterThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:6],
-        [b->_badgeView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.trailingAnchor constant:-6]
+        [b->_badgeView.leadingAnchor constraintGreaterThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:5],
+        [b->_badgeView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.trailingAnchor constant:-5]
     ]];
+
+    if (compact) {
+        NSStackView* row = [NSStackView stackViewWithViews:@[b->_iconView, b->_labelView, b->_badgePill]];
+        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+        row.alignment = NSLayoutAttributeCenterY;
+        row.spacing = 6;
+        row.detachesHiddenViews = YES;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [b addSubview:row];
+        [NSLayoutConstraint activateConstraints:@[
+            [row.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+            [row.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:11],
+            [row.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-11]
+        ]];
+    } else {
+        [b addSubview:b->_iconView];
+        [b addSubview:b->_labelView];
+        [b addSubview:b->_badgePill];
+        [NSLayoutConstraint activateConstraints:@[
+            [b->_iconView.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:12],
+            [b->_iconView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+            [b->_labelView.leadingAnchor constraintEqualToAnchor:b->_iconView.trailingAnchor constant:10],
+            [b->_labelView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:-6],
+            [b->_labelView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+            [b->_badgePill.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-10],
+            [b->_badgePill.centerYAnchor constraintEqualToAnchor:b.centerYAnchor]
+        ]];
+    }
 
     [b refreshVisuals];
     return b;
+}
+
++ (instancetype)navWithTitle:(NSString*)title
+                      symbol:(NSString*)sym
+                         tag:(NSInteger)tag
+                      target:(id)target
+                      action:(SEL)action {
+    return [self buildNavWithTitle:title symbol:sym tag:tag target:target action:action compact:NO];
+}
+
++ (instancetype)topNavWithTitle:(NSString*)title
+                         symbol:(NSString*)sym
+                            tag:(NSInteger)tag
+                         target:(id)target
+                         action:(SEL)action {
+    return [self buildNavWithTitle:title symbol:sym tag:tag target:target action:action compact:YES];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -596,6 +645,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
             (id)ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, 0.10).CGColor,
             (id)ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.20).CGColor
         ];
+        _grad.cornerRadius = _compactTopStyle ? 8.0 : 10.0;
         _grad.frame = self.bounds;
         self.layer.backgroundColor = [NSColor clearColor].CGColor;
         self.layer.borderWidth = 1.0;
@@ -615,20 +665,26 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         }
         self.layer.shadowOpacity = 0.0f;
         if (_hovered) {
-            self.layer.backgroundColor = kBgNavHover().CGColor;
-            self.layer.borderWidth = 0.0;
+            self.layer.backgroundColor = (_compactTopStyle
+                ? ndColor(0x23 / 255.0, 0x2D / 255.0, 0x40 / 255.0)
+                : kBgNavHover()).CGColor;
+            self.layer.borderWidth = _compactTopStyle ? 1.0 : 0.0;
+            self.layer.borderColor = kBorderHair(0.14).CGColor;
             _labelView.textColor = kTextPrimary();
             if (@available(macOS 10.14, *)) _iconView.contentTintColor = kTextPrimary();
         } else if (_drawerOpen) {
-            self.layer.backgroundColor = [kBgNavHover() colorWithAlphaComponent:0.65].CGColor;
+            self.layer.backgroundColor = [kBgNavHover() colorWithAlphaComponent:0.85].CGColor;
             self.layer.borderWidth = 1.0;
-            self.layer.borderColor = kBorderHair(0.08).CGColor;
+            self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.35).CGColor;
             _labelView.textColor = kTextBody();
             if (@available(macOS 10.14, *)) _iconView.contentTintColor = kCoralEnd();
         } else {
-            self.layer.backgroundColor = [NSColor clearColor].CGColor;
-            self.layer.borderWidth = 0.0;
-            _labelView.textColor = kTextSec();
+            self.layer.backgroundColor = (_compactTopStyle
+                ? ndColor(0x18 / 255.0, 0x20 / 255.0, 0x2E / 255.0)
+                : [NSColor clearColor]).CGColor;
+            self.layer.borderWidth = _compactTopStyle ? 1.0 : 0.0;
+            self.layer.borderColor = kBorderHair(0.09).CGColor;
+            _labelView.textColor = _compactTopStyle ? ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0) : kTextSec();
             if (@available(macOS 10.14, *)) _iconView.contentTintColor = kTextSec();
         }
     }
@@ -1009,7 +1065,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @end
 
 // ============================================================================
-// RaguDesk 1.3 Sparkline & Desktop Thumbnail Preview Views
+// RaguDesk 2.0 Sparkline & Desktop Thumbnail Preview Views
 // ============================================================================
 
 @interface NDMiniSparklineView : NSView
@@ -1107,6 +1163,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @property(nonatomic, strong) NSImage* fallbackPreviewImage;
 @property(nonatomic, strong) NSImage* osIconImage;
 @property(nonatomic, copy) NSString* osName;
+@property(nonatomic, copy) NSString* customRouteBadge;
 @property(nonatomic, assign) BOOL online;
 @property(nonatomic, assign) BOOL isRemoteRoute;
 @end
@@ -1295,7 +1352,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                textColor:kTextPrimary()];
 
     // Top-right route pill (exact mockup & Linux #24B874 / #28C2EB high-contrast pills + globe icon)
-    NSString* routeTxt = !_online ? @"Offline" : (_isRemoteRoute ? @"Remote P2P" : @"LAN · Direct");
+    NSString* routeTxt = (_customRouteBadge.length > 0)
+        ? _customRouteBadge
+        : (!_online ? @"Offline" : (_isRemoteRoute ? @"Remote P2P" : @"LAN · Direct"));
     NSColor* rBg = !_online ? ndColor(0x1E / 255.0, 0x26 / 255.0, 0x34 / 255.0, 0.90)
                             : (_isRemoteRoute ? ndColor(0x28 / 255.0, 0xC2 / 255.0, 0xEB / 255.0, 0.96)
                                               : ndColor(0x24 / 255.0, 0xB8 / 255.0, 0x74 / 255.0, 0.96));
@@ -1371,15 +1430,29 @@ struct NDDisplayDevice {
     NDNavButton* _navSettings;
     NDPillButton* _sidebarQuitBtn;
 
-    // Sidebar Local Node & Bottom Telemetry Bar
+    // Bottom Telemetry Bar & Split Hub Left/Right Telemetry
     NSView* _localNodeDot;
     NSTextField* _localNodeTitle;
     NSTextField* _localNodeSub;
+    NSView* _bottomBarDot;
     NSTextField* _bottomBarLabel;
+    NSTextField* _bottomBarRightLabel;
     NSTimer* _uiTickTimer;
     std::string _localHostId;
     std::string _remoteIdStr;
     uint16_t _activeHostPort;
+
+    // Dual-Mode Split Hub Left Pane (Host Controls & Profiles)
+    NDToggleSwitch* _hubHostSwitch;
+    NSBox* _hubHostPill;
+    NSTextField* _hubHostPillLabel;
+    NSMutableArray<NSTextField*>* _hubPinKeycaps;
+    NDMiniSparklineView* _hubSparkView;
+    NSMutableArray<NSNumber*>* _hubEncHistory;
+    NSTextField* _hubTelemetryLabel;
+    NSMutableArray<NSBox*>* _hubPresetBtns;
+    NSBox* _hubPeersPill;
+    NSTextField* _hubPeersPillLabel;
 
     // Right Drawer (File Transfers)
     NSView* _fileDrawer;
@@ -1393,15 +1466,12 @@ struct NDDisplayDevice {
     std::mutex _transfersMu;
     std::vector<NDTransferRecord> _transfers;
 
-    // Devices page (v1.3 2-column grid + filters + collapsible Quick Connect)
+    // Devices / Split Hub page (v2.0 Dual-Mode Split Hub)
     NSInteger _deviceFilter;
     NSMutableArray<NDPillButton*>* _filterBtns;
     NSTextField* _searchField;
-    NDPillButton* _quickConnectToggleBtn;
     BOOL _quickConnectVisible;
     NSBox* _quickConnectBox;
-    NSLayoutConstraint* _scrollTopToHeaderConstraint;
-    NSLayoutConstraint* _scrollTopToQcConstraint;
     NSTextField* _ipField;
     NSTextField* _portField;
     NSTextField* _pinField;
@@ -1473,13 +1543,16 @@ struct NDDisplayDevice {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     [NSApp setAppearance:[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]];
 
-    _drawerVisible = YES;
+    _drawerVisible = NO;
     _deviceFilter = 0;
-    _quickConnectVisible = NO;
+    _quickConnectVisible = YES;
     _localHostId = novadesk::load_or_create_host_id();
     _remoteIdStr = novadesk::format_remote_id(_localHostId);
     _activeHostPort = novadesk::kControlPort;
     _pinKeycaps = [NSMutableArray arrayWithCapacity:6];
+    _hubPinKeycaps = [NSMutableArray arrayWithCapacity:6];
+    _hubPresetBtns = [NSMutableArray arrayWithCapacity:4];
+    _hubEncHistory = [NSMutableArray arrayWithArray:@[@0.2, @0.22, @0.21, @0.23, @0.2, @0.21, @0.22, @0.2]];
     _filterBtns = [NSMutableArray arrayWithCapacity:4];
     _sparkMap = [NSMutableDictionary dictionary];
     _rttMap = [NSMutableDictionary dictionary];
@@ -1499,7 +1572,7 @@ struct NDDisplayDevice {
             if ([val isEqualToString:@"host"]) [self selectPage:1];
             else if ([val isEqualToString:@"relay"]) [self selectPage:2];
             else if ([val isEqualToString:@"settings"]) [self selectPage:3];
-            else if ([val isEqualToString:@"devices"]) [self selectPage:0];
+            else if ([val isEqualToString:@"devices"] || [val isEqualToString:@"hub"]) [self selectPage:0];
             break;
         }
     }
@@ -1670,10 +1743,10 @@ struct NDDisplayDevice {
 }
 
 // ============================================================================
-// Main 3-Pane Window (Left Sidebar + Center Workspace + Right File Transfers)
+// Main Split-Hub Window (Top Utility Bar + Center Workspace + Toggleable Drawer)
 // ============================================================================
 - (void)buildMainWindow {
-    NSRect frame = NSMakeRect(120, 120, 1240, 720);
+    NSRect frame = NSMakeRect(100, 100, 1320, 780);
     _mainWindow = [[NSWindow alloc]
         initWithContentRect:frame
                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
@@ -1685,42 +1758,44 @@ struct NDDisplayDevice {
     _mainWindow.titlebarAppearsTransparent = YES;
     _mainWindow.titleVisibility = NSWindowTitleHidden;
     _mainWindow.backgroundColor = kBgTop();
-    _mainWindow.minSize = NSMakeSize(1120, 640);
+    _mainWindow.minSize = NSMakeSize(1160, 680);
 
     NSView* root = _mainWindow.contentView;
 
-    // 1. Left Sidebar (220pt, #111722 + 1px right hairline)
-    NSView* sidebar = [[NSView alloc] init];
-    sidebar.wantsLayer = YES;
-    sidebar.layer.backgroundColor = kBgSidebar().CGColor;
-    sidebar.translatesAutoresizingMaskIntoConstraints = NO;
-    [root addSubview:sidebar];
+    // 1. Top Utility Bar (54pt, #10151F + 1px bottom hairline; x>=82 clears traffic lights)
+    NSView* topBar = [[NSView alloc] init];
+    topBar.wantsLayer = YES;
+    topBar.layer.backgroundColor = ndColor(0x10 / 255.0, 0x15 / 255.0, 0x1F / 255.0).CGColor;
+    topBar.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:topBar];
 
-    NSView* sideBorder = [[NSView alloc] init];
-    sideBorder.wantsLayer = YES;
-    sideBorder.layer.backgroundColor = kBorderHair(0.08).CGColor;
-    sideBorder.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:sideBorder];
+    NSView* topBorder = [self makeHairline];
+    [topBar addSubview:topBorder];
+
+    NSView* brandArea = [[NSView alloc] init];
+    brandArea.translatesAutoresizingMaskIntoConstraints = NO;
+    NSClickGestureRecognizer* brandClick = [[NSClickGestureRecognizer alloc] initWithTarget:self action:@selector(brandClicked:)];
+    [brandArea addGestureRecognizer:brandClick];
+    [topBar addSubview:brandArea];
 
     NSView* badgeGlow = [[NSView alloc] init];
     badgeGlow.wantsLayer = YES;
     badgeGlow.layer.shadowColor = kCoralStart().CGColor;
     badgeGlow.layer.shadowOpacity = 0.45f;
-    badgeGlow.layer.shadowRadius = 12.0;
+    badgeGlow.layer.shadowRadius = 10.0;
     badgeGlow.layer.shadowOffset = CGSizeZero;
     badgeGlow.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:badgeGlow];
+    [brandArea addSubview:badgeGlow];
 
     NSView* badgeContainer = [[NSView alloc] init];
     badgeContainer.wantsLayer = YES;
-    badgeContainer.layer.cornerRadius = 10.0;
+    badgeContainer.layer.cornerRadius = 9.0;
     badgeContainer.layer.masksToBounds = YES;
     badgeContainer.layer.borderWidth = 1.0;
     badgeContainer.layer.borderColor = ndColor(1.0, 1.0, 1.0, 0.22).CGColor;
     badgeContainer.translatesAutoresizingMaskIntoConstraints = NO;
     [badgeGlow addSubview:badgeContainer];
 
-    // Glowing coral RD squircle matching mockup & Linux sidebar (AppIcon.icns handles Dock/Finder)
     NDGradientView* badge = [[NDGradientView alloc] initWithTopColor:kCoralStart()
                                                          bottomColor:kCoralEnd()
                                                           startPoint:CGPointMake(0.0, 1.0)
@@ -1729,7 +1804,7 @@ struct NDDisplayDevice {
     [badgeContainer addSubview:badge];
 
     NSTextField* badgeLbl = [NSTextField labelWithString:@"RD"];
-    badgeLbl.font = [NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightHeavy];
+    badgeLbl.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightHeavy];
     badgeLbl.textColor = [NSColor whiteColor];
     badgeLbl.alignment = NSTextAlignmentCenter;
     badgeLbl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1744,88 +1819,52 @@ struct NDDisplayDevice {
     ]];
 
     NSTextField* brand = [NSTextField labelWithString:@"RaguDesk"];
-    brand.font = [NSFont systemFontOfSize:15.5 weight:NSFontWeightBold];
+    brand.font = [NSFont systemFontOfSize:15 weight:NSFontWeightBold];
     brand.textColor = kTextPrimary();
     brand.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:brand];
+    [brandArea addSubview:brand];
 
-    NSBox* verPill = [self makeCardBoxWithBg:kBgPillVer() radius:5.5 borderColor:kBorderHair(0.10)];
-    [sidebar addSubview:verPill];
+    NSBox* verPill = [self makeCardBoxWithBg:kBgPillVer() radius:5.5 borderColor:kCoralGlowBdr()];
+    [brandArea addSubview:verPill];
 
-    NSTextField* verPillTxt = [NSTextField labelWithString:@"1.3"];
-    verPillTxt.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightSemibold];
-    verPillTxt.textColor = kTextSec();
+    NSTextField* verPillTxt = [NSTextField labelWithString:@"2.0"];
+    verPillTxt.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold];
+    verPillTxt.textColor = kCoralEnd();
     verPillTxt.translatesAutoresizingMaskIntoConstraints = NO;
     [verPill.contentView addSubview:verPillTxt];
 
-    NSTextField* tag = [NSTextField labelWithString:@"Native Remote Desktop"];
-    tag.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
+    NSTextField* tag = [NSTextField labelWithString:@"ScreenCaptureKit · Zero-Copy Engine"];
+    tag.font = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
     tag.textColor = kTextMuted();
     tag.lineBreakMode = NSLineBreakByTruncatingTail;
     tag.translatesAutoresizingMaskIntoConstraints = NO;
-    [tag setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [sidebar addSubview:tag];
+    [brandArea addSubview:tag];
 
-    _navDevices = [NDNavButton navWithTitle:@"Devices" symbol:@"desktopcomputer" tag:0 target:self action:@selector(navClicked:)];
-    _navHost = [NDNavButton navWithTitle:@"Host" symbol:@"terminal" tag:1 target:self action:@selector(navClicked:)];
-    _navRelay = [NDNavButton navWithTitle:@"Remote Relay" symbol:@"arrow.up.right" tag:2 target:self action:@selector(navClicked:)];
-    _navTransfers = [NDNavButton navWithTitle:@"File Transfers" symbol:@"folder" tag:99 target:self action:@selector(toggleDrawerClicked:)];
+    _navDevices = [NDNavButton topNavWithTitle:@"Split Hub" symbol:@"rectangle.split.2x1" tag:0 target:self action:@selector(navClicked:)];
+    _navHost = [NDNavButton topNavWithTitle:@"Host Studio" symbol:@"terminal" tag:1 target:self action:@selector(navClicked:)];
+    _navRelay = [NDNavButton topNavWithTitle:@"WAN Relay" symbol:@"arrow.up.right" tag:2 target:self action:@selector(navClicked:)];
+    _navTransfers = [NDNavButton topNavWithTitle:@"Transfers" symbol:@"folder" tag:99 target:self action:@selector(toggleDrawerClicked:)];
     _navTransfers.drawerOpen = _drawerVisible;
-    _navSettings = [NDNavButton navWithTitle:@"Settings" symbol:@"gearshape" tag:3 target:self action:@selector(navClicked:)];
+    _navSettings = [NDNavButton topNavWithTitle:@"Settings" symbol:@"gearshape" tag:3 target:self action:@selector(navClicked:)];
 
-    NSStackView* navStack = [NSStackView stackViewWithViews:@[_navDevices, _navHost, _navRelay, _navTransfers, _navSettings]];
-    navStack.orientation = NSUserInterfaceLayoutOrientationVertical;
-    navStack.alignment = NSLayoutAttributeLeading;
-    navStack.spacing = 5;
-    navStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:navStack];
-    for (NDNavButton* nb in @[_navDevices, _navHost, _navRelay, _navTransfers, _navSettings]) {
-        [nb.widthAnchor constraintEqualToAnchor:navStack.widthAnchor].active = YES;
-    }
-
-    // Local Node Status Card
-    NSBox* localCard = [self makeCardBoxWithBg:kBgSurface() radius:10.0 borderColor:kBorderHair(0.08)];
-    [sidebar addSubview:localCard];
-    NSView* lcv = localCard.contentView;
-
-    _localNodeTitle = [NSTextField labelWithString:@"This Mac · Ready"];
-    _localNodeTitle.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-    _localNodeTitle.textColor = kTextBody();
-    _localNodeTitle.lineBreakMode = NSLineBreakByTruncatingTail;
-    _localNodeTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    [_localNodeTitle setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                              forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-    _localNodeDot = [[NSView alloc] init];
-    _localNodeDot.wantsLayer = YES;
-    _localNodeDot.layer.backgroundColor = kEmerald().CGColor;
-    _localNodeDot.layer.cornerRadius = 4.0;
-    _localNodeDot.layer.shadowColor = kEmerald().CGColor;
-    _localNodeDot.layer.shadowOpacity = 0.65f;
-    _localNodeDot.layer.shadowRadius = 4.0;
-    _localNodeDot.layer.shadowOffset = CGSizeZero;
-    _localNodeDot.translatesAutoresizingMaskIntoConstraints = NO;
-
-    _localNodeSub = [NSTextField labelWithString:@"X25519 · Metal"];
-    _localNodeSub.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular];
-    _localNodeSub.textColor = kTextMuted();
-    _localNodeSub.lineBreakMode = NSLineBreakByTruncatingTail;
-    _localNodeSub.translatesAutoresizingMaskIntoConstraints = NO;
-    [_localNodeSub setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-    [lcv addSubview:_localNodeTitle];
-    [lcv addSubview:_localNodeDot];
-    [lcv addSubview:_localNodeSub];
-
-    _sidebarQuitBtn = [NDPillButton buttonWithTitle:@"Quit RaguDesk"
-                                             symbol:nil
+    _sidebarQuitBtn = [NDPillButton buttonWithTitle:@""
+                                             symbol:@"power"
                                               style:NDButtonStyleDangerSubtle
                                              target:self
                                              action:@selector(sidebarQuitClicked:)];
+    _sidebarQuitBtn.toolTip = @"Quit RaguDesk";
     _sidebarQuitBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [sidebar addSubview:_sidebarQuitBtn];
+    [_sidebarQuitBtn.widthAnchor constraintEqualToConstant:32].active = YES;
+    [_sidebarQuitBtn.heightAnchor constraintEqualToConstant:30].active = YES;
+
+    NSStackView* navStack = [NSStackView stackViewWithViews:@[
+        _navDevices, _navHost, _navRelay, _navTransfers, _navSettings, _sidebarQuitBtn
+    ]];
+    navStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    navStack.alignment = NSLayoutAttributeCenterY;
+    navStack.spacing = 6;
+    navStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [topBar addSubview:navStack];
 
     // 2. Center Workspace (#0E131D -> #0A0E15)
     NDGradientView* center = [[NDGradientView alloc] initWithTopColor:kBgTop()
@@ -1850,35 +1889,95 @@ struct NDDisplayDevice {
         ]];
     }
 
-    // 3. Right File Transfers Drawer (292pt, #111722 + 1px left hairline)
+    // 3. Right File Transfers Drawer (292pt, hidden by default — toggle via Top Bar Transfers)
     _fileDrawer = [self buildFileTransfersDrawer];
+    _fileDrawer.hidden = YES;
     [root addSubview:_fileDrawer];
-    _drawerWidthConstraint = [_fileDrawer.widthAnchor constraintEqualToConstant:292];
+    _drawerWidthConstraint = [_fileDrawer.widthAnchor constraintEqualToConstant:0.0];
 
-    // 4. Bottom Telemetry Bar (28pt full-width strip)
+    // 4. Bottom 3-Zone Telemetry Strip (28pt)
     NSView* bottomBar = [[NSView alloc] init];
     bottomBar.wantsLayer = YES;
     bottomBar.layer.backgroundColor = ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0).CGColor;
     bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:bottomBar];
 
-    NSView* bottomLine = [[NSView alloc] init];
-    bottomLine.wantsLayer = YES;
-    bottomLine.layer.backgroundColor = kBorderHair(0.08).CGColor;
-    bottomLine.translatesAutoresizingMaskIntoConstraints = NO;
+    NSView* bottomLine = [self makeHairline];
     [bottomBar addSubview:bottomLine];
 
-    _bottomBarLabel = [NSTextField labelWithString:@"LAN Direct: 0 hosts · NAT: Direct UDP · ChaCha20-Poly1305 · Port 47989"];
+    _bottomBarDot = [[NSView alloc] init];
+    _bottomBarDot.wantsLayer = YES;
+    _bottomBarDot.layer.backgroundColor = kTextMuted().CGColor;
+    _bottomBarDot.layer.cornerRadius = 3.5;
+    _bottomBarDot.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomBar addSubview:_bottomBarDot];
+
+    _bottomBarLabel = [NSTextField labelWithString:@"VideoToolbox · Host Standby · Port 47989"];
     _bottomBarLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
-    _bottomBarLabel.textColor = kTextMuted();
-    _bottomBarLabel.alignment = NSTextAlignmentCenter;
+    _bottomBarLabel.textColor = kTextSec();
+    _bottomBarLabel.alignment = NSTextAlignmentLeft;
     _bottomBarLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _bottomBarLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [_bottomBarLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
                                               forOrientation:NSLayoutConstraintOrientationHorizontal];
     [bottomBar addSubview:_bottomBarLabel];
 
+    NSTextField* bottomMid = [NSTextField labelWithString:@"X25519 + ChaCha20 · Opus · RS-FEC"];
+    bottomMid.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    bottomMid.textColor = kTextMuted();
+    bottomMid.alignment = NSTextAlignmentCenter;
+    bottomMid.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomBar addSubview:bottomMid];
+
+    _bottomBarRightLabel = [NSTextField labelWithString:@"0 online · v2.0"];
+    _bottomBarRightLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    _bottomBarRightLabel.textColor = kTextMuted();
+    _bottomBarRightLabel.alignment = NSTextAlignmentRight;
+    _bottomBarRightLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [bottomBar addSubview:_bottomBarRightLabel];
+
     [NSLayoutConstraint activateConstraints:@[
+        [topBar.topAnchor constraintEqualToAnchor:root.topAnchor],
+        [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
+        [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
+        [topBar.heightAnchor constraintEqualToConstant:54],
+
+        [topBorder.bottomAnchor constraintEqualToAnchor:topBar.bottomAnchor],
+        [topBorder.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor],
+        [topBorder.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor],
+
+        [brandArea.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor constant:82],
+        [brandArea.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [brandArea.heightAnchor constraintEqualToConstant:36],
+
+        [badgeGlow.leadingAnchor constraintEqualToAnchor:brandArea.leadingAnchor],
+        [badgeGlow.centerYAnchor constraintEqualToAnchor:brandArea.centerYAnchor],
+        [badgeGlow.widthAnchor constraintEqualToConstant:32],
+        [badgeGlow.heightAnchor constraintEqualToConstant:32],
+
+        [badgeContainer.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor],
+        [badgeContainer.bottomAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor],
+        [badgeContainer.leadingAnchor constraintEqualToAnchor:badgeGlow.leadingAnchor],
+        [badgeContainer.trailingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor],
+
+        [brand.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor constant:-1],
+        [brand.leadingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor constant:9],
+
+        [verPill.centerYAnchor constraintEqualToAnchor:brand.centerYAnchor],
+        [verPill.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:6],
+        [verPill.widthAnchor constraintEqualToConstant:28],
+        [verPill.heightAnchor constraintEqualToConstant:17],
+        [verPillTxt.centerXAnchor constraintEqualToAnchor:verPill.contentView.centerXAnchor],
+        [verPillTxt.centerYAnchor constraintEqualToAnchor:verPill.contentView.centerYAnchor],
+
+        [tag.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:1],
+        [tag.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
+        [tag.trailingAnchor constraintEqualToAnchor:brandArea.trailingAnchor],
+
+        [navStack.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
+        [navStack.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-14],
+        [navStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:brandArea.trailingAnchor constant:12],
+
         [bottomBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
         [bottomBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
         [bottomBar.bottomAnchor constraintEqualToAnchor:root.bottomAnchor],
@@ -1887,80 +1986,28 @@ struct NDDisplayDevice {
         [bottomLine.topAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [bottomLine.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor],
         [bottomLine.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor],
-        [bottomLine.heightAnchor constraintEqualToConstant:1],
 
+        [_bottomBarDot.leadingAnchor constraintEqualToAnchor:bottomBar.leadingAnchor constant:14],
+        [_bottomBarDot.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
+        [_bottomBarDot.widthAnchor constraintEqualToConstant:7],
+        [_bottomBarDot.heightAnchor constraintEqualToConstant:7],
+
+        [_bottomBarLabel.leadingAnchor constraintEqualToAnchor:_bottomBarDot.trailingAnchor constant:8],
         [_bottomBarLabel.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
-        [_bottomBarLabel.centerXAnchor constraintEqualToAnchor:bottomBar.centerXAnchor],
-        [_bottomBarLabel.leadingAnchor constraintGreaterThanOrEqualToAnchor:bottomBar.leadingAnchor constant:16],
-        [_bottomBarLabel.trailingAnchor constraintLessThanOrEqualToAnchor:bottomBar.trailingAnchor constant:-16],
+        [_bottomBarLabel.trailingAnchor constraintLessThanOrEqualToAnchor:bottomMid.leadingAnchor constant:-12],
 
-        [sidebar.topAnchor constraintEqualToAnchor:root.topAnchor],
-        [sidebar.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
-        [sidebar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-        [sidebar.widthAnchor constraintEqualToConstant:220],
+        [bottomMid.centerXAnchor constraintEqualToAnchor:bottomBar.centerXAnchor],
+        [bottomMid.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
 
-        [sideBorder.topAnchor constraintEqualToAnchor:sidebar.topAnchor],
-        [sideBorder.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor],
-        [sideBorder.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
-        [sideBorder.widthAnchor constraintEqualToConstant:1],
+        [_bottomBarRightLabel.trailingAnchor constraintEqualToAnchor:bottomBar.trailingAnchor constant:-14],
+        [_bottomBarRightLabel.centerYAnchor constraintEqualToAnchor:bottomBar.centerYAnchor],
 
-        [badgeGlow.topAnchor constraintEqualToAnchor:sidebar.topAnchor constant:36],
-        [badgeGlow.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:14],
-        [badgeGlow.widthAnchor constraintEqualToConstant:38],
-        [badgeGlow.heightAnchor constraintEqualToConstant:38],
-
-        [badgeContainer.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor],
-        [badgeContainer.bottomAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor],
-        [badgeContainer.leadingAnchor constraintEqualToAnchor:badgeGlow.leadingAnchor],
-        [badgeContainer.trailingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor],
-
-        [brand.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor constant:1],
-        [brand.leadingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor constant:10],
-
-        [verPill.centerYAnchor constraintEqualToAnchor:brand.centerYAnchor],
-        [verPill.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:6],
-        [verPill.widthAnchor constraintEqualToConstant:28],
-        [verPill.heightAnchor constraintEqualToConstant:18],
-        [verPillTxt.centerXAnchor constraintEqualToAnchor:verPill.contentView.centerXAnchor],
-        [verPillTxt.centerYAnchor constraintEqualToAnchor:verPill.contentView.centerYAnchor],
-
-        [tag.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:1],
-        [tag.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
-        [tag.trailingAnchor constraintLessThanOrEqualToAnchor:sidebar.trailingAnchor constant:-12],
-
-        [navStack.topAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor constant:18],
-        [navStack.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
-        [navStack.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-
-        [localCard.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
-        [localCard.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-        [localCard.bottomAnchor constraintEqualToAnchor:_sidebarQuitBtn.topAnchor constant:-10],
-
-        [_localNodeTitle.topAnchor constraintEqualToAnchor:lcv.topAnchor constant:9],
-        [_localNodeTitle.leadingAnchor constraintEqualToAnchor:lcv.leadingAnchor constant:11],
-        [_localNodeTitle.trailingAnchor constraintLessThanOrEqualToAnchor:_localNodeDot.leadingAnchor constant:-8],
-
-        [_localNodeDot.centerYAnchor constraintEqualToAnchor:_localNodeTitle.centerYAnchor],
-        [_localNodeDot.trailingAnchor constraintEqualToAnchor:lcv.trailingAnchor constant:-11],
-        [_localNodeDot.widthAnchor constraintEqualToConstant:8],
-        [_localNodeDot.heightAnchor constraintEqualToConstant:8],
-
-        [_localNodeSub.topAnchor constraintEqualToAnchor:_localNodeTitle.bottomAnchor constant:3],
-        [_localNodeSub.leadingAnchor constraintEqualToAnchor:lcv.leadingAnchor constant:11],
-        [_localNodeSub.trailingAnchor constraintLessThanOrEqualToAnchor:lcv.trailingAnchor constant:-11],
-        [_localNodeSub.bottomAnchor constraintEqualToAnchor:lcv.bottomAnchor constant:-9],
-
-        [_sidebarQuitBtn.leadingAnchor constraintEqualToAnchor:sidebar.leadingAnchor constant:12],
-        [_sidebarQuitBtn.trailingAnchor constraintEqualToAnchor:sidebar.trailingAnchor constant:-12],
-        [_sidebarQuitBtn.heightAnchor constraintEqualToConstant:32],
-        [_sidebarQuitBtn.bottomAnchor constraintEqualToAnchor:sidebar.bottomAnchor constant:-12],
-
-        [center.topAnchor constraintEqualToAnchor:root.topAnchor],
+        [center.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
         [center.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
-        [center.leadingAnchor constraintEqualToAnchor:sidebar.trailingAnchor],
+        [center.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
         [center.trailingAnchor constraintEqualToAnchor:_fileDrawer.leadingAnchor],
 
-        [_fileDrawer.topAnchor constraintEqualToAnchor:root.topAnchor],
+        [_fileDrawer.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
         [_fileDrawer.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [_fileDrawer.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
         _drawerWidthConstraint
@@ -1972,7 +2019,7 @@ struct NDDisplayDevice {
 }
 
 // ============================================================================
-// Page 0: Devices (RaguDesk 1.3 Two-Column Card Grid + Filters + Quick Connect)
+// Page 0: Devices (RaguDesk 2.0 Two-Column Card Grid + Filters + Quick Connect)
 // ============================================================================
 - (std::vector<novadesk::DiscoveredHost>)deduplicatedLiveHosts {
     std::vector<novadesk::DiscoveredHost> raw;
@@ -2028,22 +2075,55 @@ struct NDDisplayDevice {
     return (std::find(localIps.begin(), localIps.end(), h.ip) != localIps.end()) ? YES : NO;
 }
 
-- (void)setQuickConnectVisible:(BOOL)visible {
-    _quickConnectVisible = visible;
-    _quickConnectBox.hidden = !visible;
-    if (visible) {
-        _scrollTopToHeaderConstraint.active = NO;
-        _scrollTopToQcConstraint.active = YES;
-    } else {
-        _scrollTopToQcConstraint.active = NO;
-        _scrollTopToHeaderConstraint.active = YES;
+- (void)brandClicked:(id)sender {
+    (void)sender;
+    [_mainWindow makeFirstResponder:nil];
+    [self selectPage:0];
+}
+
+- (void)openHostStudioClicked:(id)sender {
+    (void)sender;
+    [_mainWindow makeFirstResponder:nil];
+    [self selectPage:1];
+}
+
+- (void)hubHostSwitchChanged:(id)sender {
+    (void)sender;
+    [self toggleHostClicked:sender];
+}
+
+- (void)syncHubPresetTiles {
+    if (!_presetPopup || !_hubPresetBtns) return;
+    NSInteger activeTag = _presetPopup.indexOfSelectedItem;
+    for (NSBox* tile in _hubPresetBtns) {
+        BOOL active = (tile.identifier != nil && tile.identifier.integerValue == activeTag);
+        tile.fillColor = active
+            ? ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, 0.14)
+            : kBgSurface();
+        tile.borderColor = active ? kCoralGlowBdr() : kBorderHair(0.09);
     }
+}
+
+- (void)hubPresetTileClicked:(NSButton*)sender {
+    if (!_presetPopup) return;
+    NSInteger idx = sender.tag;
+    if (idx >= 0 && idx < _presetPopup.numberOfItems) {
+        [_presetPopup selectItemAtIndex:idx];
+        [self presetChanged:nil];
+    }
+}
+
+- (void)setQuickConnectVisible:(BOOL)visible {
+    (void)visible;
+    _quickConnectVisible = YES;
+    if (_quickConnectBox) _quickConnectBox.hidden = NO;
 }
 
 - (void)toggleQuickConnectClicked:(id)sender {
     (void)sender;
-    [self setQuickConnectVisible:!_quickConnectVisible];
-    if (_quickConnectVisible) {
+    if (_ipField && _ipField.stringValue.length > 0 && _pinField) {
+        [_mainWindow makeFirstResponder:_pinField];
+    } else if (_ipField) {
         [_mainWindow makeFirstResponder:_ipField];
     }
 }
@@ -2096,8 +2176,20 @@ struct NDDisplayDevice {
     uint16_t port = _activeHostPort ? _activeHostPort : novadesk::kControlPort;
     if (_bottomBarLabel) {
         _bottomBarLabel.stringValue = [NSString stringWithFormat:
-            @"LAN Direct: %zu host%@ · NAT: Direct UDP · ChaCha20-Poly1305 · %@ · Port %u",
-            lanOnline, lanOnline == 1 ? @"" : @"s", hosting ? @"Hosting Active" : @"Idle", port];
+            @"VideoToolbox · %@ (Port %u)",
+            hosting ? @"Host Live · E2EE Ready" : @"Host Standby", port];
+    }
+    if (_bottomBarDot) {
+        _bottomBarDot.layer.backgroundColor = ((hosting || lanOnline > 0) ? kEmerald() : kTextMuted()).CGColor;
+    }
+    if (_bottomBarRightLabel) {
+        _bottomBarRightLabel.stringValue = [NSString stringWithFormat:@"%zu online · v2.0", lanOnline];
+    }
+    if (_hubPeersPill && _hubPeersPillLabel) {
+        _hubPeersPill.fillColor = lanOnline > 0 ? kEmeraldBg() : kBgPillVer();
+        _hubPeersPill.borderColor = lanOnline > 0 ? kEmeraldBdr() : kBorderHair(0.10);
+        _hubPeersPillLabel.textColor = lanOnline > 0 ? kEmerald() : kTextSec();
+        _hubPeersPillLabel.stringValue = [NSString stringWithFormat:@"● %zu online", lanOnline];
     }
     if (_localNodeTitle) {
         _localNodeTitle.stringValue = hosting ? @"This Mac · Hosting" : @"This Mac · Ready";
@@ -2112,17 +2204,243 @@ struct NDDisplayDevice {
 - (NSView*)buildDevicesPage {
     NSView* page = [[NSView alloc] init];
 
-    NSTextField* hdr = [NSTextField labelWithString:@"Devices"];
-    hdr.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
+    // ---------- LEFT SPLIT PANE (432pt): THIS PC · HOST ----------
+    NSView* hostPane = [[NSView alloc] init];
+    hostPane.wantsLayer = YES;
+    hostPane.layer.backgroundColor = ndColor(0x10 / 255.0, 0x15 / 255.0, 0x1F / 255.0).CGColor;
+    hostPane.translatesAutoresizingMaskIntoConstraints = NO;
+    [page addSubview:hostPane];
+
+    NSView* splitBorder = [[NSView alloc] init];
+    splitBorder.wantsLayer = YES;
+    splitBorder.layer.backgroundColor = kBorderHair(0.08).CGColor;
+    splitBorder.translatesAutoresizingMaskIntoConstraints = NO;
+    [hostPane addSubview:splitBorder];
+
+    NSTextField* hlTitle = [NSTextField labelWithString:@"THIS PC · HOST"];
+    hlTitle.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightHeavy];
+    hlTitle.textColor = kTextPrimary();
+    hlTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    [hostPane addSubview:hlTitle];
+
+    _hubHostSwitch = [NDToggleSwitch switchWithOn:NO emerald:YES target:self action:@selector(hubHostSwitchChanged:)];
+    [hostPane addSubview:_hubHostSwitch];
+
+    _hubHostPill = [self makeCardBoxWithBg:kBgPillVer() radius:11.0 borderColor:kBorderHair(0.10)];
+    [hostPane addSubview:_hubHostPill];
+    _hubHostPillLabel = [NSTextField labelWithString:@"● Offline"];
+    _hubHostPillLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    _hubHostPillLabel.textColor = kTextSec();
+    _hubHostPillLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_hubHostPill.contentView addSubview:_hubHostPillLabel];
+
+    // Self Preview Card
+    NDDevicePreviewView* hlPreview = [[NDDevicePreviewView alloc] initWithFrame:NSZeroRect];
+    hlPreview.osName = @"macOS · Metal";
+    hlPreview.osIconImage = [self loadDeviceAsset:@"os-macos"];
+    hlPreview.fallbackPreviewImage = [self loadDeviceAsset:@"preview-macos"];
+    hlPreview.online = YES;
+    hlPreview.customRouteBadge = @"VideoToolbox HW";
+    hlPreview.translatesAutoresizingMaskIntoConstraints = NO;
+    [hostPane addSubview:hlPreview];
+
+    // Remote ID + LAN IP Card
+    auto ips = novadesk::get_local_lan_ips();
+    NSString* localIp = ips.empty() ? @"127.0.0.1" : safeNSString(ips[0]);
+    NSBox* hlRidCard = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+                                        radius:10.0
+                                   borderColor:kBorderHair(0.09)];
+    [hostPane addSubview:hlRidCard];
+    NSView* rcv = hlRidCard.contentView;
+
+    NSTextField* hlRidK = [self makeSectionKicker:[NSString stringWithFormat:@"REMOTE ID · %@", localIp]];
+    NSTextField* hlRidV = [NSTextField labelWithString:safeNSString(_remoteIdStr)];
+    hlRidV.font = [NSFont monospacedSystemFontOfSize:14.5 weight:NSFontWeightHeavy];
+    hlRidV.textColor = kTextPrimary();
+    hlRidV.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NDPillButton* hlRidCopy = [NDPillButton buttonWithTitle:@"Copy"
+                                                     symbol:nil
+                                                      style:NDButtonStyleSecondaryDark
+                                                     target:self
+                                                     action:@selector(copyRemoteIdClicked:)];
+    hlRidCopy.translatesAutoresizingMaskIntoConstraints = NO;
+    [rcv addSubview:hlRidK];
+    [rcv addSubview:hlRidV];
+    [rcv addSubview:hlRidCopy];
+
+    // Coral ACCESS PIN Hero Card
+    NSBox* hlPinCard = [self makeCardBoxWithBg:kBgPinHero() radius:12.0 borderColor:kCoralGlowBdr()];
+    [hostPane addSubview:hlPinCard];
+    NSView* hpv = hlPinCard.contentView;
+
+    NSTextField* hlPinK = [self makeSectionKicker:@"ACCESS PIN"];
+    NDPillButton* hlPinCopy = [NDPillButton buttonWithTitle:@"Copy"
+                                                     symbol:nil
+                                                      style:NDButtonStyleSecondaryDark
+                                                     target:self
+                                                     action:@selector(copyHostPin:)];
+    hlPinCopy.translatesAutoresizingMaskIntoConstraints = NO;
+    NDPillButton* hlPinNew = [NDPillButton buttonWithTitle:@"New PIN"
+                                                    symbol:nil
+                                                     style:NDButtonStyleSecondaryDark
+                                                    target:self
+                                                    action:@selector(regenerateHostPin:)];
+    hlPinNew.translatesAutoresizingMaskIntoConstraints = NO;
+    [hpv addSubview:hlPinK];
+    [hpv addSubview:hlPinCopy];
+    [hpv addSubview:hlPinNew];
+
+    NSString* initPin = safeNSString(novadesk::load_or_create_host_pin());
+    [_hubPinKeycaps removeAllObjects];
+    NSMutableArray<NSView*>* hubCapBoxes = [NSMutableArray arrayWithCapacity:6];
+    for (NSUInteger i = 0; i < 6; ++i) {
+        NSBox* kc = [self makeCardBoxWithBg:kBgSecondary() radius:8.0 borderColor:kBorderHair(0.11)];
+        [kc.widthAnchor constraintEqualToConstant:40].active = YES;
+        [kc.heightAnchor constraintEqualToConstant:38].active = YES;
+        NSString* ch = (i < initPin.length) ? [initPin substringWithRange:NSMakeRange(i, 1)] : @"0";
+        NSTextField* d = [NSTextField labelWithString:ch];
+        d.font = [NSFont monospacedDigitSystemFontOfSize:19 weight:NSFontWeightHeavy];
+        d.textColor = [NSColor whiteColor];
+        d.alignment = NSTextAlignmentCenter;
+        d.translatesAutoresizingMaskIntoConstraints = NO;
+        [kc.contentView addSubview:d];
+        [NSLayoutConstraint activateConstraints:@[
+            [d.centerXAnchor constraintEqualToAnchor:kc.contentView.centerXAnchor],
+            [d.centerYAnchor constraintEqualToAnchor:kc.contentView.centerYAnchor]
+        ]];
+        [_hubPinKeycaps addObject:d];
+        [hubCapBoxes addObject:kc];
+    }
+    NSStackView* hlKeycapStack = [NSStackView stackViewWithViews:hubCapBoxes];
+    hlKeycapStack.spacing = 6;
+    hlKeycapStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [hpv addSubview:hlKeycapStack];
+
+    // Live Pipeline & Telemetry Sparkline Card
+    NSBox* hlWaveCard = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+                                         radius:10.0
+                                    borderColor:kBorderHair(0.09)];
+    [hostPane addSubview:hlWaveCard];
+    NSView* wcv = hlWaveCard.contentView;
+
+    NSBox* pipePill = [self makeCardBoxWithBg:ndColor(0x0D / 255.0, 0x11 / 255.0, 0x1A / 255.0)
+                                       radius:7.0
+                                  borderColor:kBorderHair(0.08)];
+    [wcv addSubview:pipePill];
+    NSTextField* pipePillLbl = [NSTextField labelWithString:@"ScreenCaptureKit -> VideoToolbox -> Opus 48k"];
+    pipePillLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    pipePillLbl.textColor = ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0);
+    pipePillLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    pipePillLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    [pipePill.contentView addSubview:pipePillLbl];
+
+    _hubSparkView = [[NDMiniSparklineView alloc] initWithFrame:NSZeroRect];
+    _hubSparkView.strokeColor = kEmerald();
+    _hubSparkView.samples = _hubEncHistory;
+    _hubSparkView.translatesAutoresizingMaskIntoConstraints = NO;
+    [wcv addSubview:_hubSparkView];
+
+    _hubTelemetryLabel = [NSTextField labelWithString:@"Standby · VideoToolbox Ready"];
+    _hubTelemetryLabel.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
+    _hubTelemetryLabel.textColor = kTextMono();
+    _hubTelemetryLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [wcv addSubview:_hubTelemetryLabel];
+
+    NDPillButton* hlStudioBtn = [NDPillButton buttonWithTitle:@"Studio ->"
+                                                       symbol:nil
+                                                        style:NDButtonStyleSecondaryDark
+                                                       target:self
+                                                       action:@selector(openHostStudioClicked:)];
+    hlStudioBtn.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    hlStudioBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [wcv addSubview:hlStudioBtn];
+
+    // 2x2 Quick Profile Tiles
+    [_hubPresetBtns removeAllObjects];
+    auto makePresetTile = ^NSBox*(NSString* title, NSString* sub, NSInteger tag) {
+        NSBox* tile = [self makeCardBoxWithBg:kBgSurface() radius:9.0 borderColor:kBorderHair(0.09)];
+        tile.identifier = [NSString stringWithFormat:@"%ld", (long)tag];
+        NSView* tv = tile.contentView;
+        NSTextField* tt = [NSTextField labelWithString:title];
+        tt.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
+        tt.textColor = kTextPrimary();
+        tt.translatesAutoresizingMaskIntoConstraints = NO;
+        NSTextField* ts = [NSTextField labelWithString:sub];
+        ts.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular];
+        ts.textColor = kTextSec();
+        ts.translatesAutoresizingMaskIntoConstraints = NO;
+        NSButton* hit = [[NSButton alloc] initWithFrame:NSZeroRect];
+        hit.bordered = NO;
+        hit.title = @"";
+        hit.transparent = YES;
+        hit.tag = tag;
+        hit.target = self;
+        hit.action = @selector(hubPresetTileClicked:);
+        hit.translatesAutoresizingMaskIntoConstraints = NO;
+        [tv addSubview:tt];
+        [tv addSubview:ts];
+        [tv addSubview:hit];
+        [NSLayoutConstraint activateConstraints:@[
+            [tile.heightAnchor constraintEqualToConstant:44],
+            [tt.topAnchor constraintEqualToAnchor:tv.topAnchor constant:7],
+            [tt.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:10],
+            [tt.trailingAnchor constraintLessThanOrEqualToAnchor:tv.trailingAnchor constant:-8],
+            [ts.topAnchor constraintEqualToAnchor:tt.bottomAnchor constant:1],
+            [ts.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:10],
+            [ts.trailingAnchor constraintLessThanOrEqualToAnchor:tv.trailingAnchor constant:-8],
+            [hit.topAnchor constraintEqualToAnchor:tv.topAnchor],
+            [hit.bottomAnchor constraintEqualToAnchor:tv.bottomAnchor],
+            [hit.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor],
+            [hit.trailingAnchor constraintEqualToAnchor:tv.trailingAnchor]
+        ]];
+        return tile;
+    };
+
+    NSBox* t0 = makePresetTile(@"Gaming 120",    @"120 FPS · 50 Mbps", 2);
+    NSBox* t1 = makePresetTile(@"Desktop 4:4:4", @"Crisp Text · 25M",  1);
+    NSBox* t2 = makePresetTile(@"4K HDR",        @"10-bit P010 · 60M", 3);
+    NSBox* t3 = makePresetTile(@"WAN Saver",     @"HEVC · 10 Mbps",    4);
+    [_hubPresetBtns addObjectsFromArray:@[t0, t1, t2, t3]];
+
+    NSStackView* pRow1 = [NSStackView stackViewWithViews:@[t0, t1]];
+    pRow1.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    pRow1.distribution = NSStackViewDistributionFillEqually;
+    pRow1.spacing = 8;
+    pRow1.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSStackView* pRow2 = [NSStackView stackViewWithViews:@[t2, t3]];
+    pRow2.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    pRow2.distribution = NSStackViewDistributionFillEqually;
+    pRow2.spacing = 8;
+    pRow2.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [hostPane addSubview:pRow1];
+    [hostPane addSubview:pRow2];
+
+    // ---------- RIGHT SPLIT PANE (62%): REMOTE MACHINES ----------
+    NSView* remotePane = [[NSView alloc] init];
+    remotePane.translatesAutoresizingMaskIntoConstraints = NO;
+    [page addSubview:remotePane];
+
+    NSTextField* hdr = [NSTextField labelWithString:@"REMOTE MACHINES"];
+    hdr.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightHeavy];
     hdr.textColor = kTextPrimary();
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
-    [page addSubview:hdr];
+    [remotePane addSubview:hdr];
 
-    // Unified Segmented Filter Track (All | Online | LAN | Remote)
+    _hubPeersPill = [self makeCardBoxWithBg:kBgPillVer() radius:11.0 borderColor:kBorderHair(0.10)];
+    [remotePane addSubview:_hubPeersPill];
+    _hubPeersPillLabel = [NSTextField labelWithString:@"● 0 online"];
+    _hubPeersPillLabel.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightSemibold];
+    _hubPeersPillLabel.textColor = kTextSec();
+    _hubPeersPillLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_hubPeersPill.contentView addSubview:_hubPeersPillLabel];
+
     NSBox* filterTrack = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
                                           radius:8.5
                                      borderColor:kBorderHair(0.10)];
-    [page addSubview:filterTrack];
+    [remotePane addSubview:filterTrack];
     NSView* ftv = filterTrack.contentView;
 
     [_filterBtns removeAllObjects];
@@ -2137,8 +2455,8 @@ struct NDDisplayDevice {
         fb.tag = static_cast<NSInteger>(i);
         fb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
         fb.translatesAutoresizingMaskIntoConstraints = NO;
-        [fb.heightAnchor constraintEqualToConstant:26].active = YES;
-        [fb.widthAnchor constraintGreaterThanOrEqualToConstant:38].active = YES;
+        [fb.heightAnchor constraintEqualToConstant:24].active = YES;
+        [fb.widthAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
         [_filterBtns addObject:fb];
         [fViews addObject:fb];
     }
@@ -2154,7 +2472,7 @@ struct NDDisplayDevice {
         ((NDPaddedTextFieldCell*)_searchField.cell).leftPad = 28.0;
     }
     _searchField.delegate = self;
-    [page addSubview:_searchField];
+    [remotePane addSubview:_searchField];
 
     NSImageView* searchIcon = [[NSImageView alloc] init];
     if (@available(macOS 11.0, *)) {
@@ -2167,25 +2485,26 @@ struct NDDisplayDevice {
     searchIcon.translatesAutoresizingMaskIntoConstraints = NO;
     [_searchField addSubview:searchIcon];
 
-    _quickConnectToggleBtn = [NDPillButton buttonWithTitle:@"+ Quick Connect"
-                                                    symbol:nil
-                                                     style:NDButtonStylePrimaryCoral
-                                                    target:self
-                                                    action:@selector(toggleQuickConnectClicked:)];
-    _quickConnectToggleBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    [page addSubview:_quickConnectToggleBtn];
+    NDPillButton* topScanBtn = [NDPillButton buttonWithTitle:@"Scan"
+                                                      symbol:@"arrow.clockwise"
+                                                       style:NDButtonStyleSecondaryDark
+                                                      target:self
+                                                      action:@selector(scanClicked:)];
+    topScanBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [remotePane addSubview:topScanBtn];
 
-    // Collapsible Quick Connect Drawer
-    _quickConnectBox = [self makeCardBox];
-    _quickConnectBox.hidden = YES;
-    [page addSubview:_quickConnectBox];
+    // Always-visible 1-Line Instant Quick Connect Bar
+    _quickConnectBox = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+                                        radius:10.5
+                                   borderColor:kBorderHair(0.09)];
+    [remotePane addSubview:_quickConnectBox];
     NSView* qcv = _quickConnectBox.contentView;
 
     NSFont* mono12 = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
     _ipField = [self makeDarkTextFieldWithPlaceholder:@"Host IP or RD-XXXX-XXXX" font:mono12];
     _portField = [self makeDarkTextFieldWithPlaceholder:@"47989" font:mono12];
     _portField.stringValue = @"47989";
-    _pinField = [self makeDarkTextFieldWithPlaceholder:@"6-digit PIN"
+    _pinField = [self makeDarkTextFieldWithPlaceholder:@"PIN"
                                                   font:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold]];
 
     _connectBtn = [NDPillButton buttonWithTitle:@"Connect"
@@ -2203,87 +2522,39 @@ struct NDDisplayDevice {
                                        action:@selector(openStandaloneFiles:)];
     _filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NDPillButton* scanBtn = [NDPillButton buttonWithTitle:@"Scan"
-                                                   symbol:@"arrow.clockwise"
-                                                    style:NDButtonStyleSecondaryDark
-                                                   target:self
-                                                   action:@selector(scanClicked:)];
-    scanBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [qcv addSubview:_ipField];
+    [qcv addSubview:_portField];
+    [qcv addSubview:_pinField];
+    [qcv addSubview:_connectBtn];
+    [qcv addSubview:_filesBtn];
 
     _spinner = [[NSProgressIndicator alloc] init];
     _spinner.style = NSProgressIndicatorStyleSpinning;
     _spinner.controlSize = NSControlSizeSmall;
     _spinner.displayedWhenStopped = NO;
     _spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [remotePane addSubview:_spinner];
 
-    _statusLabel = [NSTextField labelWithString:@"Enter IP + 6-digit PIN once to pair, or click any card below."];
-    _statusLabel.font = [NSFont systemFontOfSize:11.5];
-    _statusLabel.textColor = kTextSec();
+    _statusLabel = [NSTextField labelWithString:@"Enter IP or Remote ID + 6-digit PIN once to pair, or click any card below."];
+    _statusLabel.font = [NSFont systemFontOfSize:11];
+    _statusLabel.textColor = kTextMuted();
     _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
-
-    [qcv addSubview:_ipField];
-    [qcv addSubview:_portField];
-    [qcv addSubview:_pinField];
-    [qcv addSubview:_connectBtn];
-    [qcv addSubview:_filesBtn];
-    [qcv addSubview:scanBtn];
-    [qcv addSubview:_spinner];
-    [qcv addSubview:_statusLabel];
-
-    [NSLayoutConstraint activateConstraints:@[
-        [_ipField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [_ipField.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:14],
-        [_ipField.heightAnchor constraintEqualToConstant:30],
-
-        [_portField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [_portField.leadingAnchor constraintEqualToAnchor:_ipField.trailingAnchor constant:8],
-        [_portField.widthAnchor constraintEqualToConstant:62],
-        [_portField.heightAnchor constraintEqualToConstant:30],
-
-        [_pinField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [_pinField.leadingAnchor constraintEqualToAnchor:_portField.trailingAnchor constant:8],
-        [_pinField.widthAnchor constraintEqualToConstant:92],
-        [_pinField.heightAnchor constraintEqualToConstant:30],
-
-        [_connectBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [_connectBtn.leadingAnchor constraintEqualToAnchor:_pinField.trailingAnchor constant:8],
-        [_connectBtn.widthAnchor constraintEqualToConstant:86],
-        [_connectBtn.heightAnchor constraintEqualToConstant:30],
-
-        [_filesBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [_filesBtn.leadingAnchor constraintEqualToAnchor:_connectBtn.trailingAnchor constant:6],
-        [_filesBtn.widthAnchor constraintEqualToConstant:72],
-        [_filesBtn.heightAnchor constraintEqualToConstant:30],
-
-        [scanBtn.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:13],
-        [scanBtn.leadingAnchor constraintEqualToAnchor:_filesBtn.trailingAnchor constant:6],
-        [scanBtn.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-14],
-        [scanBtn.widthAnchor constraintEqualToConstant:70],
-        [scanBtn.heightAnchor constraintEqualToConstant:30],
-
-        [_spinner.topAnchor constraintEqualToAnchor:_ipField.bottomAnchor constant:10],
-        [_spinner.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:14],
-
-        [_statusLabel.centerYAnchor constraintEqualToAnchor:_spinner.centerYAnchor],
-        [_statusLabel.leadingAnchor constraintEqualToAnchor:_spinner.trailingAnchor constant:8],
-        [_statusLabel.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-14],
-        [_statusLabel.bottomAnchor constraintEqualToAnchor:qcv.bottomAnchor constant:-11]
-    ]];
+    [remotePane addSubview:_statusLabel];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
     scroll.autohidesScrollers = YES;
     scroll.drawsBackground = NO;
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
-    [page addSubview:scroll];
+    [remotePane addSubview:scroll];
 
     _deviceCardsStack = [[NSStackView alloc] init];
     _deviceCardsStack.orientation = NSUserInterfaceLayoutOrientationVertical;
     _deviceCardsStack.alignment = NSLayoutAttributeWidth;
-    _deviceCardsStack.spacing = 14;
+    _deviceCardsStack.spacing = 12;
     _deviceCardsStack.translatesAutoresizingMaskIntoConstraints = NO;
 
     NDFlippedView* docView = [[NDFlippedView alloc] init];
@@ -2291,51 +2562,185 @@ struct NDDisplayDevice {
     [docView addSubview:_deviceCardsStack];
     scroll.documentView = docView;
 
-    _scrollTopToHeaderConstraint = [scroll.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:18];
-    _scrollTopToQcConstraint = [scroll.topAnchor constraintEqualToAnchor:_quickConnectBox.bottomAnchor constant:14];
-    _scrollTopToHeaderConstraint.active = YES;
-    _scrollTopToQcConstraint.active = NO;
-
-    NSLayoutConstraint* searchPullLeft = [_searchField.leadingAnchor constraintEqualToAnchor:filterTrack.trailingAnchor constant:10];
-    searchPullLeft.priority = NSLayoutPriorityDefaultLow;
-
     [NSLayoutConstraint activateConstraints:@[
-        [hdr.topAnchor constraintEqualToAnchor:page.topAnchor constant:24],
-        [hdr.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        // Split Panes
+        [hostPane.topAnchor constraintEqualToAnchor:page.topAnchor],
+        [hostPane.bottomAnchor constraintEqualToAnchor:page.bottomAnchor],
+        [hostPane.leadingAnchor constraintEqualToAnchor:page.leadingAnchor],
+        [hostPane.widthAnchor constraintEqualToConstant:430],
 
-        [filterTrack.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [filterTrack.leadingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:14],
-        [filterTrack.heightAnchor constraintEqualToConstant:32],
-        [filterStack.topAnchor constraintEqualToAnchor:ftv.topAnchor constant:3],
-        [filterStack.bottomAnchor constraintEqualToAnchor:ftv.bottomAnchor constant:-3],
-        [filterStack.leadingAnchor constraintEqualToAnchor:ftv.leadingAnchor constant:3],
-        [filterStack.trailingAnchor constraintEqualToAnchor:ftv.trailingAnchor constant:-3],
+        [splitBorder.topAnchor constraintEqualToAnchor:hostPane.topAnchor],
+        [splitBorder.bottomAnchor constraintEqualToAnchor:hostPane.bottomAnchor],
+        [splitBorder.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor],
+        [splitBorder.widthAnchor constraintEqualToConstant:1],
+
+        [remotePane.topAnchor constraintEqualToAnchor:page.topAnchor],
+        [remotePane.bottomAnchor constraintEqualToAnchor:page.bottomAnchor],
+        [remotePane.leadingAnchor constraintEqualToAnchor:hostPane.trailingAnchor],
+        [remotePane.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
+
+        // Left Pane Contents
+        [hlTitle.topAnchor constraintEqualToAnchor:hostPane.topAnchor constant:13],
+        [hlTitle.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+
+        [_hubHostPill.centerYAnchor constraintEqualToAnchor:hlTitle.centerYAnchor],
+        [_hubHostPill.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [_hubHostPill.heightAnchor constraintEqualToConstant:22],
+        [_hubHostPillLabel.leadingAnchor constraintEqualToAnchor:_hubHostPill.contentView.leadingAnchor constant:10],
+        [_hubHostPillLabel.trailingAnchor constraintEqualToAnchor:_hubHostPill.contentView.trailingAnchor constant:-10],
+        [_hubHostPillLabel.centerYAnchor constraintEqualToAnchor:_hubHostPill.contentView.centerYAnchor],
+
+        [_hubHostSwitch.centerYAnchor constraintEqualToAnchor:hlTitle.centerYAnchor],
+        [_hubHostSwitch.trailingAnchor constraintEqualToAnchor:_hubHostPill.leadingAnchor constant:-8],
+
+        [hlPreview.topAnchor constraintEqualToAnchor:hlTitle.bottomAnchor constant:10],
+        [hlPreview.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [hlPreview.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [hlPreview.heightAnchor constraintEqualToConstant:92],
+
+        [hlRidCard.topAnchor constraintEqualToAnchor:hlPreview.bottomAnchor constant:9],
+        [hlRidCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [hlRidCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+
+        [hlRidK.topAnchor constraintEqualToAnchor:rcv.topAnchor constant:8],
+        [hlRidK.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:12],
+        [hlRidV.topAnchor constraintEqualToAnchor:hlRidK.bottomAnchor constant:2],
+        [hlRidV.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:12],
+        [hlRidV.bottomAnchor constraintEqualToAnchor:rcv.bottomAnchor constant:-8],
+        [hlRidCopy.centerYAnchor constraintEqualToAnchor:rcv.centerYAnchor],
+        [hlRidCopy.trailingAnchor constraintEqualToAnchor:rcv.trailingAnchor constant:-10],
+        [hlRidCopy.widthAnchor constraintEqualToConstant:58],
+        [hlRidCopy.heightAnchor constraintEqualToConstant:26],
+
+        [hlPinCard.topAnchor constraintEqualToAnchor:hlRidCard.bottomAnchor constant:9],
+        [hlPinCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [hlPinCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+
+        [hlPinK.topAnchor constraintEqualToAnchor:hpv.topAnchor constant:10],
+        [hlPinK.leadingAnchor constraintEqualToAnchor:hpv.leadingAnchor constant:12],
+        [hlPinNew.centerYAnchor constraintEqualToAnchor:hlPinK.centerYAnchor],
+        [hlPinNew.trailingAnchor constraintEqualToAnchor:hpv.trailingAnchor constant:-12],
+        [hlPinNew.widthAnchor constraintEqualToConstant:72],
+        [hlPinNew.heightAnchor constraintEqualToConstant:24],
+        [hlPinCopy.centerYAnchor constraintEqualToAnchor:hlPinK.centerYAnchor],
+        [hlPinCopy.trailingAnchor constraintEqualToAnchor:hlPinNew.leadingAnchor constant:-6],
+        [hlPinCopy.widthAnchor constraintEqualToConstant:56],
+        [hlPinCopy.heightAnchor constraintEqualToConstant:24],
+
+        [hlKeycapStack.topAnchor constraintEqualToAnchor:hlPinK.bottomAnchor constant:10],
+        [hlKeycapStack.centerXAnchor constraintEqualToAnchor:hpv.centerXAnchor],
+        [hlKeycapStack.bottomAnchor constraintEqualToAnchor:hpv.bottomAnchor constant:-11],
+
+        [hlWaveCard.topAnchor constraintEqualToAnchor:hlPinCard.bottomAnchor constant:9],
+        [hlWaveCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [hlWaveCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+
+        [pipePill.topAnchor constraintEqualToAnchor:wcv.topAnchor constant:9],
+        [pipePill.leadingAnchor constraintEqualToAnchor:wcv.leadingAnchor constant:10],
+        [pipePill.trailingAnchor constraintEqualToAnchor:wcv.trailingAnchor constant:-10],
+        [pipePill.heightAnchor constraintEqualToConstant:26],
+        [pipePillLbl.leadingAnchor constraintEqualToAnchor:pipePill.contentView.leadingAnchor constant:10],
+        [pipePillLbl.trailingAnchor constraintEqualToAnchor:pipePill.contentView.trailingAnchor constant:-10],
+        [pipePillLbl.centerYAnchor constraintEqualToAnchor:pipePill.contentView.centerYAnchor],
+
+        [_hubSparkView.topAnchor constraintEqualToAnchor:pipePill.bottomAnchor constant:6],
+        [_hubSparkView.leadingAnchor constraintEqualToAnchor:wcv.leadingAnchor constant:10],
+        [_hubSparkView.trailingAnchor constraintEqualToAnchor:wcv.trailingAnchor constant:-10],
+        [_hubSparkView.heightAnchor constraintEqualToConstant:24],
+
+        [_hubTelemetryLabel.topAnchor constraintEqualToAnchor:_hubSparkView.bottomAnchor constant:6],
+        [_hubTelemetryLabel.leadingAnchor constraintEqualToAnchor:wcv.leadingAnchor constant:10],
+        [_hubTelemetryLabel.trailingAnchor constraintLessThanOrEqualToAnchor:hlStudioBtn.leadingAnchor constant:-8],
+        [_hubTelemetryLabel.bottomAnchor constraintEqualToAnchor:wcv.bottomAnchor constant:-9],
+
+        [hlStudioBtn.centerYAnchor constraintEqualToAnchor:_hubTelemetryLabel.centerYAnchor],
+        [hlStudioBtn.trailingAnchor constraintEqualToAnchor:wcv.trailingAnchor constant:-10],
+        [hlStudioBtn.widthAnchor constraintEqualToConstant:72],
+        [hlStudioBtn.heightAnchor constraintEqualToConstant:22],
+
+        [pRow1.topAnchor constraintEqualToAnchor:hlWaveCard.bottomAnchor constant:9],
+        [pRow1.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [pRow1.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+
+        [pRow2.topAnchor constraintEqualToAnchor:pRow1.bottomAnchor constant:7],
+        [pRow2.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [pRow2.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+
+        // Right Pane Contents
+        [hdr.topAnchor constraintEqualToAnchor:remotePane.topAnchor constant:15],
+        [hdr.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
+
+        [_hubPeersPill.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [_hubPeersPill.leadingAnchor constraintEqualToAnchor:hdr.trailingAnchor constant:10],
+        [_hubPeersPill.heightAnchor constraintEqualToConstant:22],
+        [_hubPeersPillLabel.leadingAnchor constraintEqualToAnchor:_hubPeersPill.contentView.leadingAnchor constant:10],
+        [_hubPeersPillLabel.trailingAnchor constraintEqualToAnchor:_hubPeersPill.contentView.trailingAnchor constant:-10],
+        [_hubPeersPillLabel.centerYAnchor constraintEqualToAnchor:_hubPeersPill.contentView.centerYAnchor],
+
+        [topScanBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [topScanBtn.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
+        [topScanBtn.widthAnchor constraintEqualToConstant:68],
+        [topScanBtn.heightAnchor constraintEqualToConstant:28],
 
         [_searchField.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [_searchField.leadingAnchor constraintGreaterThanOrEqualToAnchor:filterTrack.trailingAnchor constant:10],
-        searchPullLeft,
-        [_searchField.trailingAnchor constraintEqualToAnchor:_quickConnectToggleBtn.leadingAnchor constant:-10],
-        [_searchField.widthAnchor constraintGreaterThanOrEqualToConstant:96],
-        [_searchField.widthAnchor constraintLessThanOrEqualToConstant:260],
-        [_searchField.heightAnchor constraintEqualToConstant:32],
+        [_searchField.trailingAnchor constraintEqualToAnchor:topScanBtn.leadingAnchor constant:-8],
+        [_searchField.widthAnchor constraintEqualToConstant:145],
+        [_searchField.heightAnchor constraintEqualToConstant:28],
 
         [searchIcon.leadingAnchor constraintEqualToAnchor:_searchField.leadingAnchor constant:9],
         [searchIcon.centerYAnchor constraintEqualToAnchor:_searchField.centerYAnchor],
         [searchIcon.widthAnchor constraintEqualToConstant:13],
         [searchIcon.heightAnchor constraintEqualToConstant:13],
 
-        [_quickConnectToggleBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [_quickConnectToggleBtn.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
-        [_quickConnectToggleBtn.widthAnchor constraintEqualToConstant:128],
-        [_quickConnectToggleBtn.heightAnchor constraintEqualToConstant:32],
+        [filterTrack.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [filterTrack.trailingAnchor constraintEqualToAnchor:_searchField.leadingAnchor constant:-8],
+        [filterTrack.leadingAnchor constraintGreaterThanOrEqualToAnchor:_hubPeersPill.trailingAnchor constant:10],
+        [filterTrack.heightAnchor constraintEqualToConstant:30],
+        [filterStack.topAnchor constraintEqualToAnchor:ftv.topAnchor constant:3],
+        [filterStack.bottomAnchor constraintEqualToAnchor:ftv.bottomAnchor constant:-3],
+        [filterStack.leadingAnchor constraintEqualToAnchor:ftv.leadingAnchor constant:3],
+        [filterStack.trailingAnchor constraintEqualToAnchor:ftv.trailingAnchor constant:-3],
 
-        [_quickConnectBox.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:14],
-        [_quickConnectBox.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
-        [_quickConnectBox.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+        [_quickConnectBox.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:12],
+        [_quickConnectBox.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
+        [_quickConnectBox.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
 
-        [scroll.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
-        [scroll.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
-        [scroll.bottomAnchor constraintEqualToAnchor:page.bottomAnchor constant:-16],
+        [_ipField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:9],
+        [_ipField.bottomAnchor constraintEqualToAnchor:qcv.bottomAnchor constant:-9],
+        [_ipField.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:10],
+        [_ipField.heightAnchor constraintEqualToConstant:30],
+
+        [_portField.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
+        [_portField.leadingAnchor constraintEqualToAnchor:_ipField.trailingAnchor constant:7],
+        [_portField.widthAnchor constraintEqualToConstant:62],
+        [_portField.heightAnchor constraintEqualToConstant:30],
+
+        [_pinField.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
+        [_pinField.leadingAnchor constraintEqualToAnchor:_portField.trailingAnchor constant:7],
+        [_pinField.widthAnchor constraintEqualToConstant:88],
+        [_pinField.heightAnchor constraintEqualToConstant:30],
+
+        [_connectBtn.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
+        [_connectBtn.leadingAnchor constraintEqualToAnchor:_pinField.trailingAnchor constant:7],
+        [_connectBtn.widthAnchor constraintEqualToConstant:84],
+        [_connectBtn.heightAnchor constraintEqualToConstant:30],
+
+        [_filesBtn.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
+        [_filesBtn.leadingAnchor constraintEqualToAnchor:_connectBtn.trailingAnchor constant:6],
+        [_filesBtn.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-10],
+        [_filesBtn.widthAnchor constraintEqualToConstant:68],
+        [_filesBtn.heightAnchor constraintEqualToConstant:30],
+
+        [_spinner.topAnchor constraintEqualToAnchor:_quickConnectBox.bottomAnchor constant:8],
+        [_spinner.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
+        [_statusLabel.centerYAnchor constraintEqualToAnchor:_spinner.centerYAnchor],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:_spinner.trailingAnchor constant:6],
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
+
+        [scroll.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:10],
+        [scroll.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
+        [scroll.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
+        [scroll.bottomAnchor constraintEqualToAnchor:remotePane.bottomAnchor constant:-14],
 
         [docView.topAnchor constraintEqualToAnchor:scroll.contentView.topAnchor],
         [docView.leadingAnchor constraintEqualToAnchor:scroll.contentView.leadingAnchor],
@@ -2678,7 +3083,7 @@ struct NDDisplayDevice {
                 [preview.topAnchor constraintEqualToAnchor:cv.topAnchor constant:10],
                 [preview.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:10],
                 [preview.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-10],
-                [preview.heightAnchor constraintEqualToConstant:132],
+                [preview.heightAnchor constraintEqualToConstant:114],
 
                 [name.topAnchor constraintEqualToAnchor:preview.bottomAnchor constant:10],
                 [name.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
@@ -2982,6 +3387,55 @@ struct NDDisplayDevice {
     _hostToggleBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:_hostToggleBtn];
 
+    // 0. 4-Stage Visual Pipeline Flow Card
+    auto makePipeStage = ^NSBox*(NSString* kTxt, NSString* vTxt, NSColor* bg, NSColor* bdr, NSColor* vCol) {
+        NSBox* stg = [self makeCardBoxWithBg:bg radius:10.0 borderColor:bdr];
+        NSView* sv = stg.contentView;
+        NSTextField* kl = [self makeSectionKicker:kTxt];
+        NSTextField* vl = [NSTextField labelWithString:vTxt];
+        vl.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
+        vl.textColor = vCol;
+        vl.lineBreakMode = NSLineBreakByTruncatingTail;
+        vl.translatesAutoresizingMaskIntoConstraints = NO;
+        [sv addSubview:kl];
+        [sv addSubview:vl];
+        [NSLayoutConstraint activateConstraints:@[
+            [kl.topAnchor constraintEqualToAnchor:sv.topAnchor constant:8],
+            [kl.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:11],
+            [kl.trailingAnchor constraintLessThanOrEqualToAnchor:sv.trailingAnchor constant:-10],
+            [vl.topAnchor constraintEqualToAnchor:kl.bottomAnchor constant:3],
+            [vl.leadingAnchor constraintEqualToAnchor:sv.leadingAnchor constant:11],
+            [vl.trailingAnchor constraintLessThanOrEqualToAnchor:sv.trailingAnchor constant:-10],
+            [vl.bottomAnchor constraintEqualToAnchor:sv.bottomAnchor constant:-8]
+        ]];
+        return stg;
+    };
+    auto makePipeArrow = ^NSTextField*() {
+        NSTextField* a = [NSTextField labelWithString:@"->"];
+        a.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold];
+        a.textColor = kCyanText();
+        a.translatesAutoresizingMaskIntoConstraints = NO;
+        [a setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+        return a;
+    };
+    NSBox* pipeCard = [self makeCardBox];
+    [page addSubview:pipeCard];
+    NSStackView* pipeStack = [NSStackView stackViewWithViews:@[
+        makePipeStage(@"CAPTURE", @"ScreenCaptureKit", kBgSecondary(), kBorderHair(0.10), kTextBody()),
+        makePipeArrow(),
+        makePipeStage(@"MEMORY PATH", @"IOSurface Zero-Copy", kBgSecondary(), kBorderHair(0.10), kTextBody()),
+        makePipeArrow(),
+        makePipeStage(@"GPU ENCODER", @"VideoToolbox HW", ndColor(0xF2/255.0, 0x66/255.0, 0x52/255.0, 0.10), kCoralGlowBdr(), kTextPrimary()),
+        makePipeArrow(),
+        makePipeStage(@"TRANSPORT", @"Opus 48k · RS-FEC", kEmeraldBg(), kEmeraldBdr(), kEmerald())
+    ]];
+    pipeStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    pipeStack.alignment = NSLayoutAttributeCenterY;
+    pipeStack.distribution = NSStackViewDistributionFill;
+    pipeStack.spacing = 8;
+    pipeStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [pipeCard.contentView addSubview:pipeStack];
+
     // 1. Glowing ACCESS PIN Hero Card with 6 Individual Keycaps
     NSBox* pinHero = [self makeCardBoxWithBg:kBgPinHero() radius:14.0 borderColor:kCoralGlowBdr()];
     pinHero.wantsLayer = YES;
@@ -3205,8 +3659,17 @@ struct NDDisplayDevice {
         [_hostToggleBtn.widthAnchor constraintEqualToConstant:148],
         [_hostToggleBtn.heightAnchor constraintEqualToConstant:32],
 
+        // Pipeline Flow Card
+        [pipeCard.topAnchor constraintEqualToAnchor:_hostSubLabel.bottomAnchor constant:12],
+        [pipeCard.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
+        [pipeCard.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
+        [pipeStack.topAnchor constraintEqualToAnchor:pipeCard.contentView.topAnchor constant:10],
+        [pipeStack.bottomAnchor constraintEqualToAnchor:pipeCard.contentView.bottomAnchor constant:-10],
+        [pipeStack.leadingAnchor constraintEqualToAnchor:pipeCard.contentView.leadingAnchor constant:12],
+        [pipeStack.trailingAnchor constraintEqualToAnchor:pipeCard.contentView.trailingAnchor constant:-12],
+
         // Pin Hero Card
-        [pinHero.topAnchor constraintEqualToAnchor:_hostSubLabel.bottomAnchor constant:14],
+        [pinHero.topAnchor constraintEqualToAnchor:pipeCard.bottomAnchor constant:12],
         [pinHero.leadingAnchor constraintEqualToAnchor:page.leadingAnchor constant:24],
         [pinHero.trailingAnchor constraintEqualToAnchor:page.trailingAnchor constant:-24],
 
@@ -4273,6 +4736,7 @@ struct NDDisplayDevice {
     }
     _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
     _customResRow.hidden = !(_matchResCheck.state == NSControlStateValueOn && _resScalePopup.indexOfSelectedItem == 15);
+    [self syncHubPresetTiles];
 }
 
 - (void)saveStreamPrefs {
@@ -4432,6 +4896,7 @@ struct NDDisplayDevice {
         [_fecPopup selectItemAtIndex:fci];
     }
     [self saveStreamPrefs];
+    [self syncHubPresetTiles];
 }
 
 - (void)streamPrefChanged:(id)sender {
@@ -4439,12 +4904,14 @@ struct NDDisplayDevice {
     _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
     _customResRow.hidden = !(_matchResCheck.state == NSControlStateValueOn && _resScalePopup.indexOfSelectedItem == 15);
     [self saveStreamPrefs];
+    [self syncHubPresetTiles];
 }
 
 - (void)bitrateChanged:(id)sender {
     (void)sender;
     _bitrateLabel.stringValue = [NSString stringWithFormat:@"Default Bitrate: %d Mbps", _bitrateSlider.intValue];
     [self saveStreamPrefs];
+    [self syncHubPresetTiles];
 }
 
 - (novadesk::MacConnectOptions)currentOptionsWithIP:(NSString*)ip
@@ -4705,24 +5172,36 @@ struct NDDisplayDevice {
 // ============================================================================
 - (void)setPinKeycapsString:(NSString*)pin {
     _currentHostPin = [pin copy] ?: @"000000";
-    for (NSUInteger i = 0; i < _pinKeycaps.count; ++i) {
-        _pinKeycaps[i].stringValue = (i < _currentHostPin.length)
-            ? [_currentHostPin substringWithRange:NSMakeRange(i, 1)]
-            : @"0";
+    for (NSArray<NSTextField*>* arr in @[_pinKeycaps ?: @[], _hubPinKeycaps ?: @[]]) {
+        for (NSUInteger i = 0; i < arr.count; ++i) {
+            arr[i].stringValue = (i < _currentHostPin.length)
+                ? [_currentHostPin substringWithRange:NSMakeRange(i, 1)]
+                : @"0";
+        }
     }
 }
 
 - (void)setHostStatusPillOnline:(BOOL)online port:(uint16_t)port {
-    if (online) {
-        _hostStatusPill.fillColor = kEmeraldBg();
-        _hostStatusPill.borderColor = kEmeraldBdr();
-        _hostStatusPillLabel.textColor = kEmerald();
-        _hostStatusPillLabel.stringValue = [NSString stringWithFormat:@"● Online · %u", port];
-    } else {
-        _hostStatusPill.fillColor = kBgPillVer();
-        _hostStatusPill.borderColor = kBorderHair(0.10);
-        _hostStatusPillLabel.textColor = kTextSec();
-        _hostStatusPillLabel.stringValue = @"● Offline";
+    NSColor* fill = online ? kEmeraldBg() : kBgPillVer();
+    NSColor* bdr = online ? kEmeraldBdr() : kBorderHair(0.10);
+    NSColor* fg = online ? kEmerald() : kTextSec();
+    NSString* txt = online
+        ? [NSString stringWithFormat:@"● Host Live :%u", port]
+        : @"● Offline";
+    if (_hostStatusPill && _hostStatusPillLabel) {
+        _hostStatusPill.fillColor = fill;
+        _hostStatusPill.borderColor = bdr;
+        _hostStatusPillLabel.textColor = fg;
+        _hostStatusPillLabel.stringValue = txt;
+    }
+    if (_hubHostPill && _hubHostPillLabel) {
+        _hubHostPill.fillColor = fill;
+        _hubHostPill.borderColor = bdr;
+        _hubHostPillLabel.textColor = fg;
+        _hubHostPillLabel.stringValue = txt;
+    }
+    if (_hubHostSwitch) {
+        _hubHostSwitch.state = online ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }
 
@@ -4797,6 +5276,15 @@ struct NDDisplayDevice {
         _hostMetricFps.stringValue = [NSString stringWithFormat:@"%u FPS", st.current_fps];
         _hostMetricEnc.stringValue = [NSString stringWithFormat:@"%.1f ms", st.encode_us / 1000.0];
         _hostMetricBw.stringValue = [NSString stringWithFormat:@"%.1f Mbps", st.bitrate_kbps / 1000.0];
+        if (_hubTelemetryLabel) {
+            _hubTelemetryLabel.stringValue = [NSString stringWithFormat:@"%u FPS · %.1f ms · %.1f Mbps",
+                                              st.current_fps, st.encode_us / 1000.0, st.bitrate_kbps / 1000.0];
+        }
+        if (_hubSparkView && _hubEncHistory) {
+            [_hubEncHistory addObject:@(std::max(0.2, st.encode_us / 1000.0))];
+            if (_hubEncHistory.count > 24) [_hubEncHistory removeObjectAtIndex:0];
+            _hubSparkView.samples = [_hubEncHistory copy];
+        }
     } else {
         NSString* permHint = @"Waiting for incoming connection...";
         if (!CGPreflightScreenCaptureAccess()) {
@@ -4809,6 +5297,10 @@ struct NDDisplayDevice {
         _hostMetricFps.stringValue = @"—";
         _hostMetricEnc.stringValue = @"—";
         _hostMetricBw.stringValue = @"—";
+        if (_hubTelemetryLabel) {
+            _hubTelemetryLabel.stringValue = [NSString stringWithFormat:@"Host Live · Waiting (Port %u)",
+                                              _activeHostPort ? _activeHostPort : novadesk::kControlPort];
+        }
     }
 }
 
@@ -4823,7 +5315,7 @@ struct NDDisplayDevice {
         _hostToggleBtn.pillStyle = NDButtonStylePrimaryCoral;
         _hostToggleBtn.title = @"Start Mac Host";
         [_hostToggleBtn setSymbol:@"play.fill"];
-        _sidebarQuitBtn.title = @"Quit RaguDesk";
+        _sidebarQuitBtn.toolTip = @"Quit RaguDesk";
         [self setHostStatusPillOnline:NO port:0];
         _hostDisconnectBtn.enabled = NO;
         _hostStatusLabel.stringValue = @"Host Offline.";
@@ -4831,6 +5323,9 @@ struct NDDisplayDevice {
         _hostMetricFps.stringValue = @"—";
         _hostMetricEnc.stringValue = @"—";
         _hostMetricBw.stringValue = @"—";
+        if (_hubTelemetryLabel) {
+            _hubTelemetryLabel.stringValue = @"Standby · VideoToolbox Ready";
+        }
         [self refreshTelemetryStrip];
         return;
     }
@@ -4892,7 +5387,7 @@ struct NDDisplayDevice {
         _hostToggleBtn.pillStyle = NDButtonStyleDangerSubtle;
         _hostToggleBtn.title = @"Stop Mac Host";
         [_hostToggleBtn setSymbol:@"stop.fill"];
-        _sidebarQuitBtn.title = @"Stop Host & Exit";
+        _sidebarQuitBtn.toolTip = @"Stop Host & Exit";
         [self setHostStatusPillOnline:YES port:opts.tcp_port];
         [self updateHostStatusTimer];
         [self refreshTelemetryStrip];

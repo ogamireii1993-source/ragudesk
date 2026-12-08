@@ -327,7 +327,7 @@ int main(int argc, char** argv) {
 
     auto ips = novadesk::get_local_lan_ips();
     std::cout << "\n=============================================\n"
-              << "  RaguDesk v1.2 Host Ready (Zero-WebView Native)\n"
+              << "  RaguDesk v2.0 Host Ready (Zero-WebView Native)\n"
               << "=============================================\n"
               << "  Hostname : " << novadesk::get_local_hostname() << "\n"
               << "  Backend  : " << backend.label << "\n"

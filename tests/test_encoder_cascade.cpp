@@ -8,13 +8,17 @@ extern "C" {
 #include <libavutil/opt.h>
 }
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
+#include <fcntl.h>
 #include <iostream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace novadesk;
@@ -430,6 +434,229 @@ int main(int argc, char** argv) {
             assert(lo_10f_bytes * 2 < hi_10f_bytes);
             std::cout << "[PASS] Live ABR set_bitrate on " << enc.name()
                       << ": 25Mbps_10f=" << hi_10f_bytes << "B -> 3Mbps_10f=" << lo_10f_bytes << "B\n";
+        }
+    }
+
+    // 10. Verify RGB/BGR color channel fidelity (CPU BGRA + Vulkan DMA-BUF zero-copy)
+    {
+        auto decode_center_bt709 = [](const EncodedPacket& pkt, int& out_r, int& out_g, int& out_b) {
+            FFmpegVideoDecoder dec;
+            assert(dec.init(pkt.codec, DecoderBackendPref::AUTO));
+            DecodedFrame df;
+            assert(dec.decode(pkt.data.data(), pkt.data.size(), df));
+            assert(df.width >= 64 && df.height >= 64 && !df.y.empty() && !df.u.empty());
+            const uint32_t cx = df.width / 2;
+            const uint32_t cy = df.height / 2;
+            const int Y = df.y[static_cast<size_t>(cy) * df.y_stride + cx];
+            int U = 128;
+            int V = 128;
+            if (df.is_nv12) {
+                const size_t uv_idx = static_cast<size_t>(cy / 2) * df.u_stride + static_cast<size_t>(cx / 2) * 2;
+                U = df.u[uv_idx + 0];
+                V = df.u[uv_idx + 1];
+            } else {
+                const size_t uv_idx = static_cast<size_t>(cy / 2) * df.u_stride + (cx / 2);
+                U = df.u[uv_idx];
+                V = df.v[static_cast<size_t>(cy / 2) * df.v_stride + (cx / 2)];
+            }
+            const float yf = (Y / 255.0f - 16.0f / 255.0f) * (255.0f / 219.0f);
+            const float uf = (U / 255.0f - 128.0f / 255.0f) * (255.0f / 224.0f);
+            const float vf = (V / 255.0f - 128.0f / 255.0f) * (255.0f / 224.0f);
+            out_r = std::clamp<int>(static_cast<int>(std::lround((yf + 1.5748f * vf) * 255.0f)), 0, 255);
+            out_g = std::clamp<int>(static_cast<int>(std::lround((yf - 0.1873f * uf - 0.4681f * vf) * 255.0f)), 0, 255);
+            out_b = std::clamp<int>(static_cast<int>(std::lround((yf + 1.8556f * uf) * 255.0f)), 0, 255);
+        };
+
+        constexpr uint32_t kCW = 256;
+        constexpr uint32_t kCH = 256;
+
+        // 10a. CPU BGRA round-trip: Coral (242, 102, 82) and Pure Blue (0, 0, 255)
+        {
+            VideoEncodeConfig ccfg{};
+            ccfg.width = kCW;
+            ccfg.height = kCH;
+            ccfg.fps = 60;
+            ccfg.bitrate_kbps = 10000;
+            ccfg.codec = VideoCodec::H264;
+            ccfg.prefer_hw = true;
+            FFmpegVideoEncoder enc;
+            assert(enc.init(ccfg));
+
+            auto run_cpu_color = [&](uint8_t b, uint8_t g, uint8_t r, const char* label) {
+                std::vector<uint8_t> bgra(static_cast<size_t>(kCW) * kCH * 4);
+                for (size_t i = 0; i < static_cast<size_t>(kCW) * kCH; ++i) {
+                    bgra[i * 4 + 0] = b;
+                    bgra[i * 4 + 1] = g;
+                    bgra[i * 4 + 2] = r;
+                    bgra[i * 4 + 3] = 255;
+                }
+                CapturedFrame cf{};
+                cf.width = kCW;
+                cf.height = kCH;
+                cf.stride = kCW * 4;
+                cf.capture_ts_us = steady_now_us();
+                cf.bgra_data = bgra.data();
+                EncodedPacket pkt{};
+                enc.force_keyframe();
+                assert(enc.encode(cf, pkt) && !pkt.data.empty());
+                int dr = 0, dg = 0, db = 0;
+                decode_center_bt709(pkt, dr, dg, db);
+                assert(std::abs(dr - static_cast<int>(r)) <= 12);
+                assert(std::abs(dg - static_cast<int>(g)) <= 12);
+                assert(std::abs(db - static_cast<int>(b)) <= 12);
+                (void)label;
+            };
+            run_cpu_color(82, 102, 242, "Coral");
+            run_cpu_color(255, 0, 0, "Blue");
+        }
+
+        // 10b. Real Vulkan & VAAPI DMA-BUF zero-copy round-trip on XR24, AR24, and XB24
+        if (vk.vulkan_available && vk.hw_device_index >= 0 && vk.has_encode_h264) {
+            int drm_fd = ::open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+            void* gbm_lib = (drm_fd >= 0) ? ::dlopen("libgbm.so.1", RTLD_LAZY | RTLD_LOCAL) : nullptr;
+            if (gbm_lib) {
+                struct gbm_device;
+                struct gbm_bo;
+                using fn_create_dev = gbm_device* (*)(int);
+                using fn_destroy_dev = void (*)(gbm_device*);
+                using fn_create_bo_mods = gbm_bo* (*)(gbm_device*, uint32_t, uint32_t, uint32_t, const uint64_t*, unsigned int);
+                using fn_bo_map = void* (*)(gbm_bo*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t*, void**);
+                using fn_bo_unmap = void (*)(gbm_bo*, void*);
+                using fn_bo_get_fd = int (*)(gbm_bo*);
+                using fn_bo_destroy = void (*)(gbm_bo*);
+
+                auto p_create_dev = reinterpret_cast<fn_create_dev>(::dlsym(gbm_lib, "gbm_create_device"));
+                auto p_destroy_dev = reinterpret_cast<fn_destroy_dev>(::dlsym(gbm_lib, "gbm_device_destroy"));
+                auto p_create_bo_mods = reinterpret_cast<fn_create_bo_mods>(::dlsym(gbm_lib, "gbm_bo_create_with_modifiers"));
+                auto p_bo_map = reinterpret_cast<fn_bo_map>(::dlsym(gbm_lib, "gbm_bo_map"));
+                auto p_bo_unmap = reinterpret_cast<fn_bo_unmap>(::dlsym(gbm_lib, "gbm_bo_unmap"));
+                auto p_bo_get_fd = reinterpret_cast<fn_bo_get_fd>(::dlsym(gbm_lib, "gbm_bo_get_fd"));
+                auto p_bo_destroy = reinterpret_cast<fn_bo_destroy>(::dlsym(gbm_lib, "gbm_bo_destroy"));
+
+                gbm_device* gbm = (p_create_dev && p_destroy_dev && p_create_bo_mods &&
+                                   p_bo_map && p_bo_unmap && p_bo_get_fd && p_bo_destroy)
+                                      ? p_create_dev(drm_fd)
+                                      : nullptr;
+                if (gbm) {
+                    constexpr uint32_t kXr24 = 0x34325258u; // DRM_FORMAT_XRGB8888: [B,G,R,X]
+                    constexpr uint32_t kAr24 = 0x34325241u; // DRM_FORMAT_ARGB8888: [B,G,R,A]
+                    constexpr uint32_t kXb24 = 0x34324258u; // DRM_FORMAT_XBGR8888: [R,G,B,X]
+                    constexpr uint32_t kGbmTransferWrite = (1u << 1);
+                    constexpr uint64_t kLinearMod = 0ULL;
+
+                    struct DmabufCase {
+                        uint32_t fourcc;
+                        uint8_t b0, b1, b2, b3;
+                        const char* tag;
+                    };
+                    const DmabufCase cases[] = {
+                        {kXr24, 82, 102, 242, 255, "XR24"},
+                        {kAr24, 82, 102, 242, 255, "AR24"},
+                        {kXb24, 242, 102, 82, 255, "XB24"},
+                    };
+
+                    auto extract_rgb = [](const DecodedFrame& df, int& out_r, int& out_g, int& out_b) {
+                        assert(df.width >= 64 && df.height >= 64 && !df.y.empty() && !df.u.empty());
+                        const uint32_t cx = df.width / 2;
+                        const uint32_t cy = df.height / 2;
+                        const int Y = df.y[static_cast<size_t>(cy) * df.y_stride + cx];
+                        int U = 128;
+                        int V = 128;
+                        if (df.is_nv12) {
+                            const size_t uv_idx = static_cast<size_t>(cy / 2) * df.u_stride + static_cast<size_t>(cx / 2) * 2;
+                            U = df.u[uv_idx + 0];
+                            V = df.u[uv_idx + 1];
+                        } else {
+                            const size_t uv_idx = static_cast<size_t>(cy / 2) * df.u_stride + (cx / 2);
+                            U = df.u[uv_idx];
+                            V = df.v[static_cast<size_t>(cy / 2) * df.v_stride + (cx / 2)];
+                        }
+                        const float yf = (Y / 255.0f - 16.0f / 255.0f) * (255.0f / 219.0f);
+                        const float uf = (U / 255.0f - 128.0f / 255.0f) * (255.0f / 224.0f);
+                        const float vf = (V / 255.0f - 128.0f / 255.0f) * (255.0f / 224.0f);
+                        out_r = std::clamp<int>(static_cast<int>(std::lround((yf + 1.5748f * vf) * 255.0f)), 0, 255);
+                        out_g = std::clamp<int>(static_cast<int>(std::lround((yf - 0.1873f * uf - 0.4681f * vf) * 255.0f)), 0, 255);
+                        out_b = std::clamp<int>(static_cast<int>(std::lround((yf + 1.8556f * uf) * 255.0f)), 0, 255);
+                    };
+
+                    int coral_r = 0, coral_g = 0, coral_b = 0;
+                    for (EncoderBackendPref bpref : {EncoderBackendPref::VULKAN, EncoderBackendPref::VAAPI}) {
+                        for (const auto& c : cases) {
+                            gbm_bo* bo = p_create_bo_mods(gbm, kCW, kCH, c.fourcc, &kLinearMod, 1);
+                            assert(bo != nullptr);
+                            uint32_t stride = 0;
+                            void* map_data = nullptr;
+                            auto* base = static_cast<uint8_t*>(
+                                p_bo_map(bo, 0, 0, kCW, kCH, kGbmTransferWrite, &stride, &map_data));
+                            assert(base != nullptr);
+                            for (uint32_t y = 0; y < kCH; ++y) {
+                                uint8_t* row = base + static_cast<size_t>(y) * stride;
+                                for (uint32_t x = 0; x < kCW; ++x) {
+                                    row[x * 4 + 0] = c.b0;
+                                    row[x * 4 + 1] = c.b1;
+                                    row[x * 4 + 2] = c.b2;
+                                    row[x * 4 + 3] = c.b3;
+                                }
+                            }
+                            p_bo_unmap(bo, map_data);
+                            int fd = p_bo_get_fd(bo);
+                            assert(fd >= 0);
+
+                            VideoEncodeConfig vcfg{};
+                            vcfg.width = kCW;
+                            vcfg.height = kCH;
+                            vcfg.fps = 60;
+                            vcfg.bitrate_kbps = 10000;
+                            vcfg.codec = VideoCodec::H264;
+                            vcfg.backend_pref = bpref;
+                            FFmpegVideoEncoder enc;
+                            assert(enc.init(vcfg));
+
+                            FFmpegVideoDecoder dec;
+                            assert(dec.init(VideoCodec::H264, DecoderBackendPref::AUTO));
+
+                            // Encode & decode 3 frames per case so both priming (f=0) and
+                            // steady-state single-push DMA-BUF frames (f=1,2) are verified.
+                            for (int f = 0; f < 3; ++f) {
+                                CapturedFrame cf{};
+                                cf.width = kCW;
+                                cf.height = kCH;
+                                cf.capture_ts_us = steady_now_us();
+                                cf.dmabuf_fd = fd;
+                                cf.drm_format = c.fourcc;
+                                cf.drm_modifier = kLinearMod;
+                                cf.dmabuf_offset = 0;
+                                cf.dmabuf_stride = stride;
+                                cf.dmabuf_size = static_cast<uint32_t>(static_cast<size_t>(stride) * kCH);
+
+                                EncodedPacket pkt{};
+                                if (f == 0) enc.force_keyframe();
+                                assert(enc.encode(cf, pkt) && !pkt.data.empty());
+                                assert(enc.is_zero_copy());
+
+                                DecodedFrame df;
+                                assert(dec.decode(pkt.data.data(), pkt.data.size(), df));
+                                int dr = 0, dg = 0, db = 0;
+                                extract_rgb(df, dr, dg, db);
+                                assert(std::abs(dr - 242) <= 12);
+                                assert(std::abs(dg - 102) <= 12);
+                                assert(std::abs(db - 82) <= 12);
+                                coral_r = dr;
+                                coral_g = dg;
+                                coral_b = db;
+                            }
+
+                            ::close(fd);
+                            p_bo_destroy(bo);
+                        }
+                    }
+                    std::cout << "[PASS] Color fidelity (CPU BGRA + Vulkan & VAAPI DMA-BUF XR24/AR24/XB24 zero-copy): "
+                              << "Coral -> RGB(" << coral_r << "," << coral_g << "," << coral_b << ")\n";
+                    p_destroy_dev(gbm);
+                }
+            }
+            if (gbm_lib) ::dlclose(gbm_lib);
+            if (drm_fd >= 0) ::close(drm_fd);
         }
     }
 

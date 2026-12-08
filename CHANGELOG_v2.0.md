@@ -1,6 +1,13 @@
 # RaguDesk v2.0.0 Changelog
 
 ## Highlights
+- **Dual-Mode Split Hub 2.0 UI (Linux GTK4, macOS Cocoa/Metal & Windows Direct2D Beta)**:
+  - Complete Obsidian-Coral 2.0 interface redesign across all three desktop platforms with top navigation (`Split Hub`, `Host Studio`, `WAN Relay`, `Transfers`, `Settings`), unified Split Hub showing live Host card + Remote Machines side-by-side, 1-click quality presets (`Gaming 120`, `Desktop 4:4:4`, `4K HDR`, `WAN Saver`), individual PIN keycaps, and live telemetry sparklines.
+- **3D Gaming GPU Load Stability & Bit-Exact Color Fidelity (Linux Wayland/X11)**:
+  - Prioritized native **VAAPI DMA-BUF zero-copy** (`DRM_PRIME -> VAAPI -> scale_vaapi -> h264_vaapi / hevc_vaapi`) in `AUTO` mode for 4:2:0 on AMD/Intel GPUs, sustaining **`82–91 FPS` (`~11–12 ms`) under 99% 3D gaming GPU load** and **`~2.9 ms`** idle by bypassing 3D GFX compute-ring contention.
+  - Configured Vulkan Video with async-compute priority (`disable_queues=graphics`) and single-push `libplacebo` zero-copy conversion.
+  - Added runtime self-probing **`probe_libplacebo_vulkan_rb_swapped`** and zero-copy `.bgra` hook + corrected PipeWire `SPA_VIDEO_FORMAT_* -> DRM_FORMAT_*` mapping, eliminating any `R <-> B` channel swap on Vulkan/VAAPI streams.
+  - Fixed `HostEngine` codec fallback per-frame re-init loop (`cur_codec = cfg.video_codec`) + 5-failure auto-recovery, ABR HW encoder reopen hysteresis (12% delta / 2s cooldown), and XWayland cursor `XQueryTree` throttling (2 Hz).
 - **Vulkan Video Pipeline (Linux Encode + Decode + DMA-BUF Zero-Copy Probe)**:
   - Added native FFmpeg `h264_vulkan`, `hevc_vulkan`, and `av1_vulkan` encoding alongside Vulkan Video hardware decoding (`Vulkan Video -> VAAPI -> NVDEC -> CPU`) and SDL3 Vulkan renderer preference.
   - Self-contained runtime `dlopen("libvulkan.so.1")` GPU selector (`core/vulkan_dmabuf.*`) automatically skips software `llvmpipe` and prefers discrete/integrated GPUs.

@@ -293,11 +293,11 @@ jobs:
           fi
 
           cat > /tmp/release_notes.md <<'NOTES'
-          ## RaguDesk v2.0.0 — Vulkan Video Zero-Copy, Opus, FEC, WAN P2P/Relay & Windows Stabilization
+          ## RaguDesk v2.0.0 — Dual-Mode Split Hub 2.0, VAAPI/Vulkan Zero-Copy, Opus, FEC & WAN Relay
 
           > [!WARNING]
           > **Windows x64 is Beta & Still Has Known Bugs / La versión de Windows x64 está en Beta y todavía tiene errores:**
-          > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) includes v2.0 fixes (`WinMfEncoder` AV1/10-bit/rate-control, Virtual Display Driver detection, `--probe`, WAN relay + Opus + FEC, and `test_win_smoke`), alongside DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`), **but physical Windows hardware verification is still ongoing**.
+          > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) includes the Dual-Mode Split Hub 2.0 UI and v2.0 engine fixes (`WinMfEncoder` AV1/10-bit/rate-control, Virtual Display Driver detection, `--probe`, WAN relay + Opus + FEC, and `test_win_smoke`), alongside DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`), **but physical Windows hardware verification is still ongoing**.
 
           ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
@@ -309,12 +309,14 @@ jobs:
           - **Windows (`x64` — Beta / Con errores)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / Media Foundation installer with bundled `usbip-win2` & `ViGEmBus`)
 
           ### Highlights / Novedades destacadas (v2.0.0)
-          - **Vulkan Video Pipeline (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`) + PipeWire DMA-BUF Zero-Copy**: Automatic `Vulkan -> VAAPI` (AMD/Intel) & `NVENC -> Vulkan -> VAAPI` (NVIDIA) cascade, zero-dependency `libvulkan.so.1` discovery, SDL3 Vulkan rendering, and `7–9ms` full Wayland DMA-BUF loopback latency validated on AMD RX 6700 XT.
-          - **AV1, YUV 4:4:4 & 10-bit HDR10 (Metal EDR)**: VideoToolbox AV1 M3+ decode, `P010` BT.2020 ST.2084 -> `RGBA16Float` Metal EDR rendering, `4:4:4` crisp desktop mode, and one-click presets (`Desktop 4:4:4`, `Gaming ULL`, `Cinema 4K HDR`, `WAN Saver`).
+          - **Dual-Mode Split Hub 2.0 UI (Linux GTK4, macOS Cocoa/Metal, Windows Direct2D Beta)**: Complete Coral-Obsidian redesign featuring unified **Split Hub** (live Host + Remote Machines), **Host Studio**, **WAN Relay**, **Transfers**, **Settings**, 1-click quality presets (`Gaming 120`, `Desktop 4:4:4`, `4K HDR`, `WAN Saver`), and live latency sparklines.
+          - **VAAPI DMA-BUF Zero-Copy (`AUTO` 4:2:0) + Vulkan Async Compute & Color Fidelity**: Native `DRM_PRIME -> VAAPI -> scale_vaapi` zero-copy eliminates 3D GFX contention during heavy gaming (**`82–91 FPS` at 99% GPU load**, `~2.9 ms` idle), paired with Vulkan Video async-compute (`disable_queues=graphics`), runtime self-probing `R <-> B` color fidelity protection, ABR 12%/2s hysteresis, and XWayland cursor throttling.
+          - **Vulkan Video Pipeline (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`)**: Zero-dependency `libvulkan.so.1` GPU discovery (skipping `llvmpipe`), SDL3 Vulkan rendering, and full Wayland PipeWire DMA-BUF zero-copy cascade.
+          - **AV1, YUV 4:4:4 & 10-bit HDR10 (Metal EDR)**: VideoToolbox AV1 M3+ decode, `P010` BT.2020 ST.2084 -> `RGBA16Float` Metal EDR rendering, and `4:4:4` crisp desktop mode.
           - **Opus 48 kHz + PLC + Bidirectional Mic (`Ctrl+Alt+V`) + Auto-Mute Host Speakers**: Low-delay Opus stereo audio with packet-loss concealment, virtual host microphone, and automatic physical speaker muting on Linux/Windows.
           - **GF(2^8) Reed-Solomon FEC + Hybrid ABR + Pro Telemetry (`Ctrl+Alt+O`)**: Burst loss recovery (`UDP_VIDEO_FEC`), live `2–150 Mbps` congestion control, sparkline overlay, live RBAC guest co-op permissions, individual trusted-client revocation, and interactive `--probe` UI.
           - **Zero-Knowledge WAN Relay (`ragudesk-relay`) + Embedded STUN & P2P UDP Hole-Punching**: Self-hostable (`docker-compose.relay.yml` / systemd) with RFC 5389 STUN reflector, NAT type classification, direct P2P traversal, and blind E2EE TCP/UDP fallback on CGNAT.
-          - **Windows x64 Stabilization (Beta)**: Fixed `WinMfEncoder` bitrate/rate-control/AV1 OBU/10-bit `P010`, Virtual Display Driver discovery, `--probe`, WAN relay + Opus + FEC parity, and CTest `test_win_smoke`.
+          - **Windows x64 Stabilization (Beta)**: Dual-Mode Split Hub Direct2D UI, `WinMfEncoder` bitrate/rate-control/AV1 OBU/10-bit `P010` fixes, Virtual Display Driver discovery, `--probe`, WAN relay + Opus + FEC parity, and CTest `test_win_smoke`.
 
           > **macOS Gatekeeper note**: First launch on ad-hoc builds may require running `xattr -cr /Applications/RaguDesk.app`.
           > **Support RaguDesk**: [https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)

@@ -72,7 +72,12 @@ int main() {
     convert_wayland_row_to_bgra(src, dst, 2, SPA_VIDEO_FORMAT_RGBA);
     assert(dst[0] == 30 && dst[1] == 20 && dst[2] == 10 && dst[3] == 0);
     assert(dst[4] == 150 && dst[5] == 200 && dst[6] == 250 && dst[7] == 128);
-    std::cout << "[PASS] Wayland PipeWire BGRx/BGRA/RGBx/RGBA -> BGRA conversion\n";
+    assert(spa_format_to_drm_fourcc(SPA_VIDEO_FORMAT_BGRx) == 0x34325258u);
+    assert(spa_format_to_drm_fourcc(SPA_VIDEO_FORMAT_BGRA) == 0x34325241u);
+    assert(spa_format_to_drm_fourcc(SPA_VIDEO_FORMAT_RGBx) == 0x34324258u);
+    assert(spa_format_to_drm_fourcc(SPA_VIDEO_FORMAT_RGBA) == 0x34324241u);
+    assert(spa_format_to_drm_fourcc(SPA_VIDEO_FORMAT_UNKNOWN) == 0u);
+    std::cout << "[PASS] Wayland PipeWire BGRx/BGRA/RGBx/RGBA -> BGRA & DRM FourCC mapping\n";
 
     // 4. Evdev mouse buttons & wheel sign/accumulation
     assert(ragudesk_button_to_evdev(1) == BTN_LEFT);

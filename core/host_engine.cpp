@@ -783,6 +783,7 @@ void HostEngine::video_loop() {
     uint32_t paced_fps = 0;
     uint32_t fps_counter = 0;
     uint64_t bytes_window = 0;
+    uint32_t consecutive_enc_fails = 0;
 
     while (session_active_ && running_) {
         StreamConfig cfg;
@@ -968,7 +969,7 @@ void HostEngine::video_loop() {
                     cur_h = cf.height;
                     cur_fps = target_fps;
                     cur_kbps = cfg.bitrate_kbps;
-                    cur_codec = encoder_->codec();
+                    cur_codec = cfg.video_codec;
                     cur_chroma = cfg.chroma;
                     cur_depth = cfg.color_depth;
                     cur_backend = eff_backend;
@@ -1005,6 +1006,7 @@ void HostEngine::video_loop() {
                 }
 
                 if (ok && !epkt.data.empty()) {
+                    consecutive_enc_fails = 0;
                     uint8_t vflags = video_flags_from_codec(epkt.codec);
                     if (epkt.is_keyframe) vflags |= kVideoFlagKeyframe;
                     if (epkt.color_depth == ColorDepth::BIT10_HDR) vflags |= kVideoFlagHdr10;
@@ -1064,6 +1066,13 @@ void HostEngine::video_loop() {
                     const bool abr_changed = abr_.on_tx_stats(tot_pkts, tot_retr, steady_now_us());
                     if (cfg.abr_enabled && abr_changed && encoder_) {
                         encoder_->set_bitrate(abr_.target_kbps());
+                    }
+                } else if (!ok) {
+                    if (++consecutive_enc_fails >= 5) {
+                        log("Encoder failed 5 consecutive frames — reinitializing");
+                        encoder_ready = false;
+                        consecutive_enc_fails = 0;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(50));
                     }
                 }
             }

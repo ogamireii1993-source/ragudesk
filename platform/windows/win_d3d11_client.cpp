@@ -2354,7 +2354,7 @@ struct WinD3D11ClientSession::Impl {
             RECT adj{0, 0, init_w, init_h};
             AdjustWindowRectEx(&adj, WS_OVERLAPPEDWINDOW, FALSE, 0);
 
-            std::string title_u8 = "RaguDesk 1.3 \u2014 " + hs.peer_name + " (" + opts.host + ")";
+            std::string title_u8 = "RaguDesk 2.0 \u2014 " + hs.peer_name + " (" + opts.host + ")";
             std::wstring title_w = utf8_to_wide(title_u8);
             hwnd = CreateWindowExW(
                 0, kClassName, title_w.c_str(),

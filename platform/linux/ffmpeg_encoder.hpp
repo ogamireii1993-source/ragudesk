@@ -60,6 +60,7 @@ private:
     bool init_sw_buffers_and_sws(uint32_t width, uint32_t height, AVPixelFormat pix_fmt);
     bool reopen_hw_codec_for_bitrate_locked(uint32_t kbps);
     bool try_upload_dmabuf_to_vulkan(const CapturedFrame& frame, AVFrame*& out_hw_frame);
+    bool try_upload_dmabuf_to_vaapi(const CapturedFrame& frame, AVFrame*& out_hw_frame);
     void cleanup();
     void cache_extradata();
     bool has_param_nal(const uint8_t* data, size_t len) const;
@@ -80,7 +81,15 @@ private:
     AVFilterContext* vk_filt_sink_ = nullptr;
     AVPixelFormat vk_import_sw_fmt_ = AV_PIX_FMT_NONE;
     int64_t vk_filt_qpts_ = 0;
+    bool vk_filt_primed_ = false;
     bool vk_dmabuf_disabled_ = false;
+    AVBufferRef* va_import_frames_ctx_ = nullptr;
+    AVFilterGraph* va_filt_graph_ = nullptr;
+    AVFilterContext* va_filt_src_ = nullptr;
+    AVFilterContext* va_filt_sink_ = nullptr;
+    AVPixelFormat va_import_sw_fmt_ = AV_PIX_FMT_NONE;
+    bool va_dmabuf_disabled_ = false;
+    uint64_t last_hw_reopen_us_ = 0;
     VideoEncodeConfig active_cfg_{};
     std::string active_tune_ = "ull";
     bool active_vk_ir_ = false;
@@ -90,6 +99,7 @@ private:
     uint32_t fps_ = 60;
     bool use_hw_transfer_ = false;
     bool use_vulkan_ = false;
+    bool use_vaapi_ = false;
     bool zero_copy_active_ = false;
     AVPixelFormat sw_pix_fmt_ = AV_PIX_FMT_YUV420P;
     VideoCodec codec_ = VideoCodec::H264;

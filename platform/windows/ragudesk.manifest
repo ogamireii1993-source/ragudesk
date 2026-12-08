@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
-    version="1.3.0.0"
+    version="2.0.0.0"
     processorArchitecture="*"
     name="com.ragudesk.RaguDesk"
     type="win32" />
-  <description>RaguDesk 1.3 Native Remote Desktop</description>
+  <description>RaguDesk 2.0 Native Remote Desktop</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity

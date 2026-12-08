@@ -22,10 +22,11 @@ struct spa_pod;
 
 namespace novadesk {
 
-// Pixel-row conversion helper exposed for unit testing.
-// Supports SPA_VIDEO_FORMAT_BGRx (7), RGBx (8), RGBA (11), BGRA (12).
+// Pixel-row conversion and DRM FourCC mapping helpers exposed for unit testing.
+// Supports SPA_VIDEO_FORMAT_RGBx (7), BGRx (8), RGBA (11), BGRA (12).
 void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
                                  uint32_t width, uint32_t spa_video_format);
+uint32_t spa_format_to_drm_fourcc(uint32_t spa_video_format);
 
 struct WaylandOutputInfo {
     std::string name;
@@ -90,6 +91,8 @@ private:
     bool xwayland_checked_ = false;
     bool xwayland_xfixes_ok_ = false;
     bool last_game_cursor_hidden_ = false;
+    uint64_t last_xtree_check_us_ = 0;
+    bool cached_large_xwayland_win_ = false;
 
     pw_thread_loop* pw_loop_ = nullptr;
     pw_context* pw_ctx_ = nullptr;

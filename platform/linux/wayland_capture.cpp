@@ -53,16 +53,6 @@ constexpr uint32_t drm_fourcc(char a, char b, char c, char d) {
            (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
 }
 
-uint32_t spa_format_to_drm_fourcc(uint32_t spa_fmt) {
-    switch (spa_fmt) {
-        case 7:  return drm_fourcc('X', 'R', '2', '4'); // BGRx -> XRGB8888
-        case 12: return drm_fourcc('A', 'R', '2', '4'); // BGRA -> ARGB8888
-        case 8:  return drm_fourcc('X', 'B', '2', '4'); // RGBx -> XBGR8888
-        case 11: return drm_fourcc('A', 'B', '2', '4'); // RGBA -> ABGR8888
-        default: return 0;
-    }
-}
-
 bool find_executable_in_path(const char* name) {
     if (!name || !*name) return false;
     const char* path_env = std::getenv("PATH");
@@ -617,6 +607,16 @@ void convert_wayland_row_to_bgra(const uint8_t* src, uint8_t* dst,
         return;
     }
     std::memcpy(dst, src, static_cast<size_t>(width) * 4);
+}
+
+uint32_t spa_format_to_drm_fourcc(uint32_t spa_fmt) {
+    switch (spa_fmt) {
+        case SPA_VIDEO_FORMAT_BGRx: return drm_fourcc('X', 'R', '2', '4'); // [B,G,R,x] -> DRM_FORMAT_XRGB8888
+        case SPA_VIDEO_FORMAT_BGRA: return drm_fourcc('A', 'R', '2', '4'); // [B,G,R,A] -> DRM_FORMAT_ARGB8888
+        case SPA_VIDEO_FORMAT_RGBx: return drm_fourcc('X', 'B', '2', '4'); // [R,G,B,x] -> DRM_FORMAT_XBGR8888
+        case SPA_VIDEO_FORMAT_RGBA: return drm_fourcc('A', 'B', '2', '4'); // [R,G,B,A] -> DRM_FORMAT_ABGR8888
+        default: return 0;
+    }
 }
 
 // ============================================================================
@@ -1398,25 +1398,32 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
     XGetInputFocus(xd, &focus_win, &revert_to);
     bool xwayland_focused = (focus_win != None && focus_win != PointerRoot);
 
-    // Wine/Proton WM_TAKE_FOCUS games (e.g. Overwatch) often leave XGetInputFocus == PointerRoot (0x1),
-    // so also check if any large top-level XWayland window is currently mapped and viewable.
+    // Wine/Proton WM_TAKE_FOCUS games (e.g. Overwatch, Aion) often leave XGetInputFocus == PointerRoot (0x1),
+    // so check whether a large top-level XWayland window is mapped, throttled to 2 Hz (500ms).
     bool has_large_xwayland_win = false;
     if (!xwayland_focused) {
-        Window r_ret = None, p_ret = None;
-        Window* children = nullptr;
-        unsigned int nchildren = 0;
-        if (XQueryTree(xd, DefaultRootWindow(xd), &r_ret, &p_ret, &children, &nchildren) && children) {
-            for (unsigned int i = 0; i < nchildren; ++i) {
-                XWindowAttributes wa{};
-                if (XGetWindowAttributes(xd, children[i], &wa) &&
-                    wa.map_state == IsViewable &&
-                    wa.width >= 640 && wa.height >= 480) {
-                    has_large_xwayland_win = true;
-                    break;
+        const uint64_t t_now = now_us();
+        if (last_xtree_check_us_ == 0 || (t_now - last_xtree_check_us_) >= 500000ULL) {
+            last_xtree_check_us_ = t_now;
+            bool found_large = false;
+            Window r_ret = None, p_ret = None;
+            Window* children = nullptr;
+            unsigned int nchildren = 0;
+            if (XQueryTree(xd, DefaultRootWindow(xd), &r_ret, &p_ret, &children, &nchildren) && children) {
+                for (unsigned int i = 0; i < nchildren; ++i) {
+                    XWindowAttributes wa{};
+                    if (XGetWindowAttributes(xd, children[i], &wa) &&
+                        wa.map_state == IsViewable &&
+                        wa.width >= 640 && wa.height >= 480) {
+                        found_large = true;
+                        break;
+                    }
                 }
+                XFree(children);
             }
-            XFree(children);
+            cached_large_xwayland_win_ = found_large;
         }
+        has_large_xwayland_win = cached_large_xwayland_win_;
     }
 
     XFixesCursorImage* ci = XFixesGetCursorImage(xd);
