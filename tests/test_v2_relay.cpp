@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../core/host_engine.hpp"
 #include "../core/protocol.hpp"
 #include "../core/relay.hpp"

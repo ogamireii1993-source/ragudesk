@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../core/audio_codec.hpp"
 #include "../core/host_engine.hpp"
 #include "../core/protocol.hpp"

@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "../core/congestion.hpp"
 #include "../core/fec.hpp"
 #include "../core/net_socket.hpp"
