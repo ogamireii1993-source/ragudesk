@@ -55,34 +55,38 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 
 ---
 
-## RaguOS Coral-Obsidian 2.0 — Dual-Mode Split Hub Interface
+## Ink-Blue / Mint / Lavender Native Interface (v2.0.0)
 
 <div align="center">
-<img src="docs/images/macos-ui.png" alt="RaguDesk v2.0.0 macOS Dual-Mode Split Hub (Cocoa & Metal)" width="92%" />
+<img src="docs/images/linux-host-ui.png" alt="RaguDesk v2.0.0 Linux GTK4 Overview Workspace" width="92%" />
 <br/>
-<sub><b>RaguDesk 2.0 Dual-Mode Split Hub on macOS (Cocoa + Metal + VideoToolbox):</b> Unified Split Hub pairing a live Host card (preview thumbnail, Remote ID, PIN keycaps, one-click presets like <code>Gaming 120</code>, <code>Desktop 4:4:4</code>, <code>4K HDR</code>, <code>WAN Saver</code>) with the Remote Machines grid, Wake-on-LAN, Quick Connect, and dedicated <i>Host Studio</i>, <i>WAN Relay</i>, <i>Transfers</i>, and <i>Settings</i> workspaces.</sub>
+<sub><b>RaguDesk Overview Workspace (Ink-Blue · Mint · Lavender across Linux GTK4, macOS Cocoa &amp; Windows Direct2D Beta):</b> First-screen access combining <i>This computer</i> (one-click host toggle, Remote ID, PIN keycaps, Host Profiles &amp; live pipeline bar), <i>Quick connect</i>, and <i>Remote devices</i> with live latency sparklines.</sub>
 <br/><br/>
-<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v2.0.0 Live Metal Stream HUD & Control Center" width="92%" />
+<img src="docs/images/linux-host-studio.png" alt="RaguDesk v2.0.0 Linux Host Studio (PipeWire DMA-BUF &amp; Vulkan/VAAPI)" width="92%" />
+<br/>
+<sub><b>Host Studio (Wayland PipeWire DMA-BUF + VAAPI/Vulkan):</b> End-to-end pipeline cards (<i>Capture</i> → <i>Memory Path</i> → <i>GPU Encoder</i> → <i>Transport</i>), hardware capability chips (<code>VK H.264</code>, <code>VK HEVC</code>, <code>DMA-BUF</code>, <code>Opus 48k</code>), stream presets, and live capture/video controls.</sub>
+<br/><br/>
+<img src="docs/images/linux-settings-ui.png" alt="RaguDesk v2.0.0 Settings &amp; Live RBAC Permissions" width="92%" />
+<br/>
+<sub><b>Settings &amp; Live RBAC Controls:</b> Unattended <code>systemd --user</code> service toggle, TCP/UDP port configuration, hardware identity, per-session <i>Live RBAC</i> permissions (<i>Full Access</i> / <i>Guest Gamepad</i>), paired device revocation, and interactive <code>--probe</code> diagnostics.</sub>
+<br/><br/>
+<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v2.0.0 Live Metal Stream HUD &amp; Control Center" width="92%" />
 <br/>
 <sub><b>Live Session HUD &amp; Control Center (macOS Metal ← Linux Wayland <code>h264_vaapi</code>):</b> Floating telemetry pill (<code>60 FPS · 2.1 ms · 1636×1024 · h264_vaapi</code>), live <code>3.6 ms</code> encode telemetry, bitrate/FPS/codec switches (<code>H.264 HW</code> / <code>HEVC HW</code> / <code>AV1 HW</code>), <code>HDMI-A-1 (1636×1024)</code> virtual display picker, Game Mode, Cmd↔Ctrl swap, and Privacy blackout.</sub>
-<br/><br/>
-<img src="docs/images/linux-host-ui.png" alt="RaguDesk v2.0.0 Linux GTK4 Dual-Mode Split Hub" width="92%" />
-<br/>
-<sub><b>RaguDesk 2.0 Dual-Mode Split Hub on Linux (GTK4 — Wayland PipeWire DMA-BUF + VAAPI/Vulkan):</b> Real-time <code>PipeWire -&gt; DMA-BUF -&gt; GPU -&gt; Opus 48k</code> host pipeline streaming at <code>60 FPS · 3.8 ms · 60.0 Mbps</code> with individual PIN keycaps, hardware encoder badge, Quick Presets, and live X25519 + ChaCha20 + RS-FEC status bar.</sub>
 <br/><br/>
 <img src="docs/images/game-mode-overwatch.jpg" alt="RaguDesk Game Mode streaming Overwatch at 60 FPS and 2.9 ms from Linux Wayland to macOS" width="92%" />
 <br/>
 <sub><b>Game Mode in Action (<code>60 FPS · 2.9 ms · 1636×1024</code> — Overwatch via Steam Proton on Linux Wayland/PipeWire + VAAPI DMA-BUF → macOS Metal):</b> Pre-warmed kernel USB keyboard &amp; mouse passthrough with automatic <code>WM_TAKE_FOCUS</code> handling and raw relative aim lock.</sub>
 </div>
 
-### What's New in v2.0.0
+### What's New in v2.0.0 & Post-v2.0.0 Refinements
 
-- **Dual-Mode Split Hub 2.0 UI (Linux GTK4, macOS Cocoa/Metal & Windows Direct2D Beta)**: Complete native redesign replacing the legacy 3-pane layout with a unified **Split Hub** (live Host card + Remote Machines side-by-side), dedicated **Host Studio**, **WAN Relay**, **Transfers**, and **Settings** tabs, 1-click quality presets (`Gaming 120`, `Desktop 4:4:4`, `4K HDR`, `WAN Saver`), and live latency sparklines.
-- **VAAPI DMA-BUF Zero-Copy (`AUTO` 4:2:0) + Vulkan Video Async Compute & Color Fidelity**: Native `DRM_PRIME -> VAAPI -> scale_vaapi` zero-copy prioritized in `AUTO` for 4:2:0 on AMD/Intel GPUs (sustaining **`82–91 FPS` under 99% 3D gaming load**, `~2.9 ms` idle, bypassing 3D GFX ring contention), async-compute **Vulkan Video** (`disable_queues=graphics` + single-push `libplacebo`), runtime self-probing `R ↔ B` channel-swap protection for bit-exact colors, and codec fallback re-init + ABR hysteresis fixes. See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md).
-- **Opus 48 kHz + PLC + Bidirectional Mic + Mute Host Speakers**: Ultra-low-latency stereo Opus audio with packet-loss concealment, virtual host microphone passthrough (`Ctrl+Alt+V`), and automatic host speaker muting.
-- **GF(2^8) Reed-Solomon FEC + Hybrid ABR**: Erasure recovery (`UDP_VIDEO_FEC`) + EWMA queuing/loss bitrate control (`2–150 Mbps`) with 12%/2s HW encoder hysteresis + `Ctrl+Alt+O` live telemetry HUD with sparkline.
-- **AV1, YUV 4:4:4 & 10-bit HDR (Metal EDR)**: Mac M3+ AV1 decoding, `4:4:4` crisp desktop mode, and P010 HDR10 -> `RGBA16Float` Metal Extended Dynamic Range rendering, plus live RBAC client permissions (`Guest Gamepad-Only` / `Full Access`).
-- **Zero-Knowledge WAN Relay (`ragudesk-relay`) + Embedded STUN & P2P Hole-Punching**: Self-hostable rendezvous + embedded RFC 5389 STUN reflector + simultaneous P2P UDP hole-punching with blind encrypted TCP/UDP fallback on CGNAT (`docker-compose.relay.yml`, `Dockerfile.relay`, `packaging/linux/ragudesk-relay.service`, [docs/RELAY_SELFHOST.md](docs/RELAY_SELFHOST.md)) + `Ctrl+Alt+1..4` monitor switching.
+- **Ink-Blue / Mint / Lavender UI & Dual-Display Brand Identity (Linux GTK4, macOS Cocoa/Metal & Windows Direct2D Beta)**: Complete native redesign surfacing *This computer*, *Quick connect*, *Remote devices*, *Host Studio*, *WAN Relay*, *Transfers*, and *Settings*, paired with a unified dual-screen SVG/icon system (`assets/ragudesk-icon.svg`) and shared theme tokens (`gtk_theme.hpp`, `mac_theme.hpp`, `win_style.hpp`).
+- **PipeWire 6-Buffer DMA-BUF Zero-Copy & Instant First Frame**: Negotiates a 6-surface DMA-BUF pool from frame 1 (keeping CPU fallback readback off the PipeWire callback thread, preventing initial capture stalls on reconnect), paired with Linux `200 µs` host video pacing for low CPU overhead.
+- **VAAPI DMA-BUF Zero-Copy (`AUTO` 4:2:0) + Vulkan Video Async Compute & Color Fidelity**: Native `DRM_PRIME -> VAAPI -> scale_vaapi` zero-copy prioritized in `AUTO` for 4:2:0 on AMD/Intel GPUs (bypassing 3D GFX contention during heavy gaming), async-compute **Vulkan Video** (`disable_queues=graphics` + single-push `libplacebo`), runtime self-probing `R ↔ B` channel-swap protection for bit-exact colors, and codec fallback re-init + ABR hysteresis fixes. See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md).
+- **Multi-Block Reed-Solomon FEC, Ordered `DecodeQueue` & Clean Session Handover**: Multi-block `GF(2^8)` FEC protection for large keyframes (>64 fragments), bounded burst NACK recovery, 6–8 frame ordered decode queues (`core/decode_queue.hpp`), sparse-traffic ABR smoothing, authenticated display handover (rejected connection attempts never drop active streams), and ordered `MouseMotionOrder` (`core/mouse_input.hpp`) with focus-loss button release across Linux, macOS, and Windows.
+- **macOS & Windows Video Pipeline Hardening**: Direct zero-copy `CVPixelBuffer` capture + per-frame Metal HDR10/SDR range tagging and non-blocking disconnect teardown on macOS; unified BT.709/P010 pixel converter (`win_video_pixels.hpp`) and safe D3D11 plane uploads on Windows (Beta).
+- **Opus 48 kHz + PLC + Bidirectional Mic + Zero-Knowledge WAN Relay (`ragudesk-relay`)**: Low-delay stereo Opus audio, virtual host microphone passthrough (`Ctrl+Alt+V`), automatic host speaker muting, AV1 / YUV 4:4:4 / 10-bit Metal EDR, live RBAC guest permissions, and self-hostable `ragudesk-relay` with RFC 5389 STUN & P2P UDP hole-punching (`docker-compose.relay.yml`, [docs/RELAY_SELFHOST.md](docs/RELAY_SELFHOST.md)).
 
 ### Key Features
 
@@ -97,7 +101,7 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 - **Floating Favicon HUD (`Ctrl+Alt+H`) Across macOS, Linux & Windows + Parsec-Style Immersive Mode (`Ctrl+Alt+I`, Windows)**:
   - **Floating Favicon HUD (macOS, Linux SDL3 & Windows)**: Drag the telemetry pill anywhere on screen, click the favicon or `—` (`Ctrl+Alt+H`) to collapse it into a compact **42×42 floating favicon bubble** (ideal while gaming), and toggle fullscreen with `F11` / `Ctrl+Alt+F` / `Ctrl+Alt+Enter`.
   - **Immersive Mode on Windows (`Ctrl+Alt+I` or HUD button / Settings)**: Low-level `WH_KEYBOARD_LL` capture forwards `Alt+Tab`, `Alt+Shift+Tab`, `Win` / `Win+*` (`Win+Tab`, `Win+D`, `Win+E`, `Win+R`, `Win+1..9`), `Alt+F4`, `Alt+Esc`, `Ctrl+Esc`, `Alt+Space`, and `PrintScreen` directly to the remote desktop while keeping RaguDesk escape shortcuts (`Ctrl+Alt+*`, `F11`) and `Ctrl+Shift+Esc` local.
-- **Dual-Mode Split Hub 2.0**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, **Wake-on-LAN (`Wake PC`)**, **Host Studio**, **WAN Relay & USB/IP**, **Transfers**, and **Settings** workspaces, Quick Connect bar, 1-click persistent pairing with individual client revocation, and `systemd --user` unattended host autostart.
+- **Ink-Blue / Mint / Lavender Unified Workspace**: Remote ID (`RD-XXXX-XXXX`), live device thumbnail previews, **Wake-on-LAN (`Wake PC`)**, **Host Studio**, **WAN Relay & USB/IP**, **Transfers**, and **Settings** workspaces, Quick Connect bar, 1-click persistent pairing with individual client revocation, and `systemd --user` unattended host autostart.
 - **Native Wayland & X11 Auto-Detection (`--backend auto|x11|wayland`)**:
   - **PipeWire + `xdg-desktop-portal`** (`RemoteDesktop + ScreenCast`) with persistent `restore_token` on GNOME & KDE Plasma, plus automatic `/dev/uinput` + `wl-clipboard` fallback on Hyprland, Sway, and `labwc`/wlroots.
   - Dedicated X11 **Virtual Monitor (VKMS Solo / Extend)** with pure C++20 exact even-pixel **VESA CVT-RBv2** modelines (`1636×1024`, `1470×956`, `1512×982`, `2880×1800`, `3840×2160`, custom `W × H`) and automatic `picom` GLX resync.
@@ -115,7 +119,9 @@ ragudesk/
 │   ├── crypto.*               # X25519, ChaCha20-Poly1305, SHA-256, HMAC-SHA256
 │   ├── session.*              # Handshake, encrypted TCP channel, file transfers + SHA-256
 │   ├── video_transport.*      # UDP MTU<=1280 packetization, <3ms NACK & instant PLI
-│   ├── fec.*                  # GF(2^8) Reed-Solomon forward error correction
+│   ├── fec.*                  # Multi-block GF(2^8) Reed-Solomon forward error correction
+│   ├── decode_queue.hpp       # Ordered frame reference dependency queue (macOS & Windows)
+│   ├── mouse_input.hpp        # Ordered relative/absolute mouse state & focus-loss button release
 │   ├── congestion.*           # Hybrid EWMA delay + loss ABR controller (2–150 Mbps)
 │   ├── stun.* / relay.*       # RFC 5389 STUN probe, P2P hole-punching & zero-knowledge relay
 │   ├── audio_codec.*          # Stereo & 4-channel 48kHz IMA-ADPCM + Opus codecs
@@ -130,9 +136,9 @@ ragudesk/
 │   └── posts/                 # Release announcements & changelogs (EN / ES)
 ├── relay/                     # Standalone ragudesk-relay server binary & Docker/systemd configs
 ├── platform/
-│   ├── linux/                 # X11 MIT-SHM, Wayland PipeWire/Portal + uinput, UHID/4ch sink, GTK4, SDL3
-│   ├── macos/                 # Metal NV12 shader, VideoToolbox, AudioToolbox, IOHID DualSense, Cocoa UI
-│   └── windows/               # Win32 + Direct2D UI, DXGI, D3D11 NV12, MF HW, WASAPI 4ch, Raw HID/ViGEm
+│   ├── linux/                 # PipeWire 6-buf DMA-BUF, VAAPI/Vulkan, GTK4 (gtk_theme.hpp), SDL3 Vulkan
+│   ├── macos/                 # Direct CVPixelBuffer SCK, Metal EDR, VideoToolbox, Cocoa (mac_controls/theme)
+│   └── windows/               # Win32 + Direct2D (win_style.hpp), DXGI, D3D11 NV12, MF HW, win_video_pixels.hpp
 ├── scripts/
 │   ├── build_macos.sh         # Builds universal RaguDesk.app (--universal --dmg --install)
 │   ├── build_windows.ps1      # CMake MSVC build, CTest & Inno Setup x64 installer
@@ -141,7 +147,7 @@ ragudesk/
 │   ├── setup_virtual_display.sh
 │   ├── setup_wayland_uinput.sh
 │   └── install_linux_service.sh
-└── tests/                     # Crypto RFC, transport/CVT, DualSense/USB-IP & Wayland test suites
+└── tests/                     # Crypto, transport, decode queue, PipeWire frames, motion & pixel suites
 ```
 
 ---
@@ -212,7 +218,7 @@ sudo bash scripts/install_linux_deps.sh
 make -j"$(nproc)" tests all
 ./build/ragudesk
 ```
-- `./build/ragudesk` — Dual-Mode Split Hub 2.0 Host & Connect GUI (GTK4; install to `~/.local` via `make install`).
+- `./build/ragudesk` — Ink-Blue Native Overview, Host Studio, WAN Relay, Transfers & Settings GUI (GTK4; install to `~/.local` via `make install`).
 - `./build/ragudesk-host` — Headless CLI Host (`--probe`, `--pin`, `--fps`, `--bitrate`, `--codec`, `--res WxH`).
 - `./build/ragudesk-client <host_ip>` — Native Linux Viewer (SDL3 + FFmpeg, built automatically when `sdl3` is installed).
 - `./build/test_encoder_cascade --bench` — Headless 1080p60 NVENC / VAAPI / CPU encoder stress benchmark.
@@ -269,8 +275,9 @@ pwsh -File scripts/windows/smoke_test_windows.ps1
 
 See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md) for full v2.0.0 benchmarks and architecture notes.
 
-### Highlights in v2.0.0 & v1.3.0
-- **Dual-Mode Split Hub 2.0 + VAAPI DMA-BUF Gaming & Color Fidelity**: Unified Coral-Obsidian 2.0 UI across Linux/macOS/Windows, VAAPI DMA-BUF zero-copy (`82–91 FPS` at 99% GPU load), Vulkan Video async compute (`disable_queues=graphics`), runtime self-probing `R <-> B` color fix, ABR 12%/2s hysteresis, and XWayland cursor throttling.
+### Highlights in v2.0.0 & Post-v2.0.0 Refinements
+- **Ink-Blue / Mint / Lavender UI + Multi-Block FEC, PipeWire 6-Buf DMA-BUF & Video Hardening**: Unified native workspace & dual-display brand identity across Linux/macOS/Windows, 6-surface DMA-BUF PipeWire capture from frame 1, Linux 200 µs pacing, ordered `DecodeQueue` & `MouseMotionOrder`, multi-block RS-FEC (>64 frags), macOS `CVPixelBuffer` zero-copy + Metal HDR/SDR tagging, Windows `win_video_pixels.hpp`, and 4 new test suites (`test_decode_queue`, `test_pipewire_frames`, `test_video_motion`, `test_win_pixels`).
+- **VAAPI DMA-BUF Gaming & Color Fidelity**: VAAPI DMA-BUF zero-copy prioritized in `AUTO` 4:2:0 to avoid 3D GFX contention during gaming, Vulkan Video async compute (`disable_queues=graphics`), runtime self-probing `R <-> B` color fix, ABR 12%/2s hysteresis, and XWayland cursor throttling.
 - **Vulkan Video Hardware Pipeline + PipeWire DMA-BUF**: Native `h264_vulkan` / `hevc_vulkan` / `av1_vulkan` encoding/decoding, zero-dependency GPU probe (`--probe`), Reed-Solomon `GF(2^8)` FEC, Hybrid ABR, Opus 48 kHz + PLC + Mic Passthrough (`Ctrl+Alt+V`), AV1 / 4:4:4 / 10-bit HDR10 Metal EDR, Stream Presets, live RBAC guest co-op permissions, interactive `--probe` UI, and Zero-Knowledge WAN Relay (`ragudesk-relay`) with embedded STUN + P2P UDP hole-punching (`docker-compose.relay.yml` / `ragudesk-relay.service`).
 - **Windows x64 Stabilization (Beta)**: Fixed `WinMfEncoder` bitrate/rate-control/AV1 OBU scanning/10-bit `P010` fallback, Virtual Display Driver detection, `--probe`, WAN relay + Opus + FEC parity, and automated `test_win_smoke` (`CTest`).
 - **Native Windows x64 Port (Beta)**: Pure Win32 + Direct2D Coral-Obsidian launcher, DXGI Desktop Duplication capture, D3D11 NV12 viewer shader, Media Foundation hardware encoding/decoding (`NVENC`/`AMF`/`QSV`), WASAPI audio, native Direct2D PIN/text fields (fixing unusable GDI edit inputs), high-FPS `timeBeginPeriod(1)` pacing, non-blocking input-first event loop, and standalone Inno Setup x64 installer with bundled **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`), and static-CRT `ViGEmClient.dll`.
@@ -301,9 +308,9 @@ If **RaguDesk** helps your workflow across macOS, Linux, or Windows, consider bu
 
 ## Roadmap
 
-- [x] Portable E2EE C++20 engine (X25519 + ChaCha20-Poly1305) & NACK/PLI UDP transport
-- [x] Dual-Mode Split Hub 2.0 UI across Linux (GTK4), macOS (Cocoa + Metal EDR) & Windows (Direct2D Beta)
-- [x] Native VAAPI DMA-BUF Zero-Copy (`82–91 FPS` under 3D gaming GPU load) + Vulkan Video Async Compute & bit-exact colors
+- [x] Portable E2EE C++20 engine (X25519 + ChaCha20-Poly1305), ordered `DecodeQueue` & multi-block FEC UDP transport
+- [x] Ink-Blue / Mint / Lavender Workspace UI across Linux (GTK4), macOS (Cocoa + Metal EDR) & Windows (Direct2D Beta)
+- [x] Native VAAPI DMA-BUF Zero-Copy + Vulkan Video Async Compute & 6-buffer PipeWire DMA-BUF instant start
 - [x] Opus 48 kHz + PLC + Bidir Mic, GF(2^8) Reed-Solomon FEC, Hybrid ABR & Zero-Knowledge WAN Relay (`ragudesk-relay`)
 - [x] Dedicated Linux VKMS virtual monitor with exact CVT-RBv2 timings & `picom` sync
 - [x] Native Linux Wayland host support (PipeWire DMA-BUF + `xdg-desktop-portal` + `/dev/uinput` + `wl-clipboard`)

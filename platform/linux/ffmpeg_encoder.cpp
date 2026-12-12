@@ -85,13 +85,21 @@ private:
     int prev_level_;
 };
 
+// Describe the pixel layout actually selected by the backend, including SDR
+// fallbacks. The RGB converter, bitstream VUI and transport must agree.
+VideoEncodeConfig output_config(VideoEncodeConfig cfg, AVPixelFormat format) {
+    cfg.color_depth = format == AV_PIX_FMT_P010LE ? ColorDepth::BIT10_HDR : ColorDepth::BIT8_SDR;
+    cfg.chroma = format == AV_PIX_FMT_YUV444P ? ChromaFormat::YUV444 : ChromaFormat::YUV420;
+    return cfg;
+}
+
 void configure_common_rc(AVCodecContext* ctx, const VideoEncodeConfig& cfg) {
     ctx->width = static_cast<int>(cfg.width);
     ctx->height = static_cast<int>(cfg.height);
     ctx->time_base = AVRational{1, static_cast<int>(cfg.fps)};
     ctx->framerate = AVRational{static_cast<int>(cfg.fps), 1};
     ctx->sample_aspect_ratio = AVRational{1, 1};
-    ctx->gop_size = static_cast<int>(cfg.fps * 4);
+    ctx->gop_size = static_cast<int>(cfg.fps * 2);
     ctx->max_b_frames = 0;
     ctx->bit_rate = static_cast<int64_t>(cfg.bitrate_kbps) * 1000;
     if (cfg.color_depth == ColorDepth::BIT10_HDR) {
@@ -477,7 +485,7 @@ bool FFmpegVideoEncoder::init_sw_buffers_and_sws(uint32_t width, uint32_t height
     if (!sws_) return false;
     const int* coeffs = sws_getCoefficients(
         color_depth_ == ColorDepth::BIT10_HDR ? SWS_CS_BT2020 : SWS_CS_ITU709);
-    sws_setColorspaceDetails(sws_, coeffs, 1, coeffs, 0, 0, 1 << 16, 1 << 16);
+    if (sws_setColorspaceDetails(sws_, coeffs, 1, coeffs, 0, 0, 1 << 16, 1 << 16) < 0) return false;
     sw_pix_fmt_ = pix_fmt;
     return true;
 }
@@ -712,9 +720,7 @@ bool FFmpegVideoEncoder::init_vulkan(const VideoEncodeConfig& cfg, bool require_
 
             ctx_ = avcodec_alloc_context3(enc);
             if (!ctx_) continue;
-            VideoEncodeConfig eff_cfg = cfg;
-            eff_cfg.color_depth = (sw_fmt == AV_PIX_FMT_P010LE) ? ColorDepth::BIT10_HDR : ColorDepth::BIT8_SDR;
-            eff_cfg.chroma = (sw_fmt == AV_PIX_FMT_YUV444P) ? ChromaFormat::YUV444 : ChromaFormat::YUV420;
+            const auto eff_cfg = output_config(cfg, sw_fmt);
             configure_common_rc(ctx_, eff_cfg);
             ctx_->pix_fmt = AV_PIX_FMT_VULKAN;
             ctx_->hw_frames_ctx = av_buffer_ref(hw_frames_ctx_);
@@ -779,7 +785,7 @@ bool FFmpegVideoEncoder::init_nvenc(const VideoEncodeConfig& cfg, bool require_e
         ctx_ = avcodec_alloc_context3(enc);
         if (!ctx_) return false;
 
-        configure_common_rc(ctx_, cfg);
+        configure_common_rc(ctx_, output_config(cfg, fmt));
         ctx_->pix_fmt = fmt;
         ctx_->rc_max_rate = static_cast<int64_t>(cfg.bitrate_kbps) * (cfg.rc_mode == RateControlMode::CBR ? 1050 : 1250);
         ctx_->rc_buffer_size = std::max(64000, static_cast<int>(cfg.bitrate_kbps * 1000 / 4));
@@ -869,9 +875,7 @@ bool FFmpegVideoEncoder::init_vaapi(const VideoEncodeConfig& cfg) {
             ctx_ = avcodec_alloc_context3(enc);
             if (!ctx_) continue;
 
-            VideoEncodeConfig eff_cfg = cfg;
-            eff_cfg.color_depth = (sw_fmt == AV_PIX_FMT_P010LE) ? ColorDepth::BIT10_HDR : ColorDepth::BIT8_SDR;
-            eff_cfg.chroma = ChromaFormat::YUV420;
+            const auto eff_cfg = output_config(cfg, sw_fmt);
             configure_common_rc(ctx_, eff_cfg);
             ctx_->pix_fmt = AV_PIX_FMT_VAAPI;
             apply_vaapi_codec_opts(ctx_, eff_cfg, sw_fmt);
@@ -919,17 +923,21 @@ bool FFmpegVideoEncoder::init_libx264(const VideoEncodeConfig& cfg) {
     ctx_ = avcodec_alloc_context3(enc);
     if (!ctx_) return false;
 
-    configure_common_rc(ctx_, cfg);
-    AVPixelFormat pix_fmt = (cfg.chroma == ChromaFormat::YUV444) ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+    AVPixelFormat pix_fmt = cfg.chroma == ChromaFormat::YUV444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+    color_depth_ = ColorDepth::BIT8_SDR;
+    configure_common_rc(ctx_, output_config(cfg, pix_fmt));
     ctx_->pix_fmt = pix_fmt;
     ctx_->rc_max_rate = static_cast<int64_t>(cfg.bitrate_kbps) * 1100;
     ctx_->rc_buffer_size = static_cast<int>(cfg.bitrate_kbps * 1000 / 10);
     ctx_->thread_count = 4;
     ctx_->thread_type = FF_THREAD_SLICE;
 
-    av_opt_set(ctx_->priv_data, "preset", "ultrafast", 0);
+    // Retain in-loop deblocking and spatial AQ at normal frame rates.
+    // Keep a tighter CPU budget for high-refresh gaming.
+    av_opt_set(ctx_->priv_data, "preset", cfg.fps > 60 ? "ultrafast" : "superfast", 0);
     av_opt_set(ctx_->priv_data, "tune", "zerolatency", 0);
-    av_opt_set(ctx_->priv_data, "repeat-headers", "1", 0);
+    av_opt_set_int(ctx_->priv_data, "forced-idr", 1, 0);
+    av_opt_set(ctx_->priv_data, "x264-params", "repeat-headers=1:deblock=0,0:aq-mode=1:aq-strength=0.8", 0);
     if (cfg.intra_refresh) {
         av_opt_set(ctx_->priv_data, "intra-refresh", "1", 0);
     }
@@ -949,7 +957,6 @@ bool FFmpegVideoEncoder::init_libx264(const VideoEncodeConfig& cfg) {
     use_vulkan_ = false;
     codec_ = VideoCodec::H264;
     chroma_ = (pix_fmt == AV_PIX_FMT_YUV444P) ? ChromaFormat::YUV444 : ChromaFormat::YUV420;
-    color_depth_ = ColorDepth::BIT8_SDR;
     intra_refresh_ = cfg.intra_refresh;
     encoder_name_ = "libx264";
     cache_extradata();
@@ -963,7 +970,8 @@ bool FFmpegVideoEncoder::init_sw_openh264(const VideoEncodeConfig& cfg) {
     ctx_ = avcodec_alloc_context3(enc);
     if (!ctx_) return false;
 
-    configure_common_rc(ctx_, cfg);
+    color_depth_ = ColorDepth::BIT8_SDR;
+    configure_common_rc(ctx_, output_config(cfg, AV_PIX_FMT_YUV420P));
     ctx_->pix_fmt = AV_PIX_FMT_YUV420P;
     ctx_->rc_max_rate = static_cast<int64_t>(cfg.bitrate_kbps) * 1100;
     ctx_->rc_buffer_size = static_cast<int>(cfg.bitrate_kbps * 1000 / 10);
@@ -978,7 +986,6 @@ bool FFmpegVideoEncoder::init_sw_openh264(const VideoEncodeConfig& cfg) {
     use_vulkan_ = false;
     codec_ = VideoCodec::H264;
     chroma_ = ChromaFormat::YUV420;
-    color_depth_ = ColorDepth::BIT8_SDR;
     encoder_name_ = "libopenh264";
     cache_extradata();
     return true;
@@ -1437,6 +1444,7 @@ bool FFmpegVideoEncoder::try_upload_dmabuf_to_vaapi(const CapturedFrame& frame, 
 }
 
 void FFmpegVideoEncoder::cache_extradata() {
+    cached_param_sets_.clear();
     if (ctx_ && ctx_->extradata && ctx_->extradata_size > 0) {
         if (ctx_->extradata_size >= 4 &&
             ctx_->extradata[0] == 0 && ctx_->extradata[1] == 0 &&
@@ -1446,30 +1454,40 @@ void FFmpegVideoEncoder::cache_extradata() {
     }
 }
 
-bool FFmpegVideoEncoder::has_param_nal(const uint8_t* data, size_t len) const {
-    if (codec_ == VideoCodec::AV1) {
-        // AV1 sequence headers live inline in OBU streams rather than Annex-B NAL start codes
-        return len > 0;
-    }
-    for (size_t i = 0; i + 4 < len; ++i) {
-        if (data[i] == 0 && data[i + 1] == 0) {
-            size_t sc_len = 0;
-            if (data[i + 2] == 1) sc_len = 3;
-            else if (data[i + 2] == 0 && i + 5 < len && data[i + 3] == 1) sc_len = 4;
-            if (sc_len > 0) {
-                uint8_t hdr = data[i + sc_len];
-                if (codec_ == VideoCodec::H264) {
-                    uint8_t ntype = hdr & 0x1F;
-                    if (ntype == 7 || ntype == 8) return true;
-                } else {
-                    uint8_t ntype = (hdr >> 1) & 0x3F;
-                    if (ntype == 32 || ntype == 33 || ntype == 34) return true;
-                }
+namespace {
+struct AccessUnit {
+    bool independent = false;
+    bool has_parameters = false;
+};
+
+// An intra-refresh recovery point may carry AV_PKT_FLAG_KEY while its first
+// picture still references the previous GOP. Inspect only candidate keys.
+// The last three bytes of either Annex B start code are 00 00 01.
+AccessUnit inspect_key_packet(VideoCodec codec, const AVPacket& packet) {
+    if (codec == VideoCodec::AV1) return {true, true}; // OBUs carry their own sequence headers.
+    AccessUnit unit;
+    for (int i = 2; i + 1 < packet.size; ++i) {
+        const auto* p = packet.data + i;
+        if (p[0] != 1 || p[-1] || p[-2]) continue;
+        if (codec == VideoCodec::H264) {
+            const int type = p[1] & 31;
+            if (type == 7 || type == 8) unit.has_parameters = true;
+            if (type >= 1 && type <= 5) {
+                unit.independent = type == 5;
+                break;
+            }
+        } else {
+            const int type = (p[1] >> 1) & 63;
+            if (type >= 32 && type <= 34) unit.has_parameters = true;
+            if (type < 32) {
+                unit.independent = type >= 16 && type <= 21; // BLA, IDR or CRA
+                break;
             }
         }
     }
-    return false;
+    return unit;
 }
+} // namespace
 
 void FFmpegVideoEncoder::force_keyframe() {
     force_idr_ = true;
@@ -1479,9 +1497,9 @@ bool FFmpegVideoEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_p
     std::lock_guard<std::mutex> lk(mu_);
     if (!ctx_ || !sws_ || !sw_frame_ || !pkt_) return false;
 
-    const bool is_idr = force_idr_.exchange(false);
+    out_pkt.data.clear();
     const int64_t cur_pts = pts_++;
-    auto apply_meta = [&](AVFrame* f) {
+    auto apply_meta = [&](AVFrame* f, bool is_idr) {
         f->pts = cur_pts;
         if (is_idr) {
             f->pict_type = AV_PICTURE_TYPE_I;
@@ -1502,13 +1520,15 @@ bool FFmpegVideoEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_p
 
     AVFrame* submit_frame = nullptr;
     auto prepare_cpu_frame = [&]() -> bool {
-        if (!frame.bgra_data) return false;
+        if (!frame.bgra_data || frame.width < width_ || frame.height < height_ ||
+            frame.stride < width_ * 4u) return false;
         if (av_frame_make_writable(sw_frame_) < 0) return false;
 
         const uint8_t* src_slices[4] = {frame.bgra_data, nullptr, nullptr, nullptr};
         int src_strides[4] = {static_cast<int>(frame.stride), 0, 0, 0};
-        sws_scale(sws_, src_slices, src_strides, 0, static_cast<int>(height_),
-                  sw_frame_->data, sw_frame_->linesize);
+        const int rows = sws_scale(sws_, src_slices, src_strides, 0, static_cast<int>(height_),
+                                   sw_frame_->data, sw_frame_->linesize);
+        if (rows != static_cast<int>(height_)) return false;
 
         submit_frame = sw_frame_;
         if (use_hw_transfer_) {
@@ -1528,8 +1548,9 @@ bool FFmpegVideoEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_p
         if (!prepare_cpu_frame()) return false;
     }
 
-    apply_meta(submit_frame);
-
+    // An unusable capture must not consume a pending recovery request.
+    const bool is_idr = force_idr_.exchange(false);
+    apply_meta(submit_frame, is_idr);
     int send_rc = avcodec_send_frame(ctx_, submit_frame);
     if (send_rc < 0 && zero_copy_active_) {
         char errbuf[128]{};
@@ -1540,26 +1561,32 @@ bool FFmpegVideoEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_p
         if (use_vulkan_) vk_dmabuf_disabled_ = true;
         else if (use_vaapi_) va_dmabuf_disabled_ = true;
         zero_copy_active_ = false;
-        if (!prepare_cpu_frame()) return false;
-        apply_meta(submit_frame);
-        send_rc = avcodec_send_frame(ctx_, submit_frame);
+        if (prepare_cpu_frame()) {
+            apply_meta(submit_frame, is_idr);
+            send_rc = avcodec_send_frame(ctx_, submit_frame);
+        }
     }
-    if (send_rc < 0) return false;
+    if (send_rc < 0) {
+        if (is_idr) force_idr_ = true;
+        return false;
+    }
 
     av_packet_unref(pkt_);
     int rc = avcodec_receive_packet(ctx_, pkt_);
-    if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF || rc < 0) return false;
+    if (rc < 0 || (pkt_->flags & AV_PKT_FLAG_CORRUPT)) {
+        if (rc != AVERROR(EAGAIN)) force_idr_ = true;
+        return false;
+    }
 
-    bool is_key = (pkt_->flags & AV_PKT_FLAG_KEY) != 0;
-    out_pkt.is_keyframe = is_key;
+    const auto unit = (pkt_->flags & AV_PKT_FLAG_KEY) ? inspect_key_packet(codec_, *pkt_) : AccessUnit{};
+    out_pkt.is_keyframe = unit.independent;
     out_pkt.codec = codec_;
     out_pkt.capture_ts_us = frame.capture_ts_us;
     out_pkt.chroma = chroma_;
     out_pkt.color_depth = color_depth_;
     out_pkt.intra_refresh = intra_refresh_;
 
-    if (is_key && !cached_param_sets_.empty() &&
-        !has_param_nal(pkt_->data, static_cast<size_t>(pkt_->size))) {
+    if (unit.independent && !unit.has_parameters && !cached_param_sets_.empty()) {
         out_pkt.data.reserve(cached_param_sets_.size() + static_cast<size_t>(pkt_->size));
         out_pkt.data.insert(out_pkt.data.end(), cached_param_sets_.begin(), cached_param_sets_.end());
         out_pkt.data.insert(out_pkt.data.end(), pkt_->data, pkt_->data + pkt_->size);

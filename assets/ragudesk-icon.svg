@@ -1,40 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="1024" height="1024">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#171B24"/>
-      <stop offset="100%" stop-color="#0B0D11"/>
+    <linearGradient id="ink" x2="0.4" y2="1">
+      <stop stop-color="#1c2e4a"/><stop offset="1" stop-color="#090e19"/>
     </linearGradient>
-    <linearGradient id="crimson" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#F87171"/>
-      <stop offset="45%" stop-color="#EF4444"/>
-      <stop offset="100%" stop-color="#DC2626"/>
+    <linearGradient id="light" x2=".9" y2="1">
+      <stop stop-color="#98fff1"/><stop offset="1" stop-color="#32d5ba"/>
     </linearGradient>
-    <linearGradient id="screen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#13161D"/>
-      <stop offset="100%" stop-color="#0E1117"/>
+    <linearGradient id="iris" x2="1" y2=".5">
+      <stop stop-color="#7c78ed"/><stop offset="1" stop-color="#c4bcff"/>
     </linearGradient>
   </defs>
-
-  <!-- Outer macOS-ready squircle -->
-  <rect x="64" y="64" width="896" height="896" rx="200" fill="url(#bg)"/>
-  <rect x="65" y="65" width="894" height="894" rx="199" fill="none" stroke="rgba(255,255,255,0.14)" stroke-width="4"/>
-
-  <!-- Inner remote display frame -->
-  <rect x="176" y="210" width="672" height="492" rx="44" fill="url(#screen)" stroke="rgba(255,255,255,0.14)" stroke-width="5"/>
-
-  <!-- Crimson precision accent bar across top of virtual screen -->
-  <rect x="176" y="210" width="672" height="14" rx="7" fill="url(#crimson)"/>
-
-  <!-- Stand base / hardware bar -->
-  <rect x="436" y="702" width="152" height="44" fill="#1B202A"/>
-  <rect x="312" y="746" width="400" height="28" rx="14" fill="#1B202A" stroke="rgba(255,255,255,0.12)" stroke-width="3"/>
-
-  <!-- Live emerald indicator in screen top-right -->
-  <circle cx="792" cy="272" r="14" fill="#22C55E"/>
-
-  <!-- Crisp crimson RD monogram plate inside display -->
-  <rect x="272" y="316" width="480" height="280" rx="34" fill="url(#crimson)"/>
-  <text x="512" y="514" text-anchor="middle"
-        font-family="JetBrains Mono, Inter, DejaVu Sans, sans-serif"
-        font-size="184" font-weight="800" letter-spacing="10" fill="#FFFFFF">RD</text>
+  <rect x="4" y="4" width="88" height="88" rx="21" fill="url(#ink)" stroke="#334866" stroke-width=".7"/>
+  <g stroke-linejoin="round" stroke-width="6.5" stroke-linecap="round">
+    <rect x="35" y="23" width="42" height="33" rx="6.5" fill="none" stroke="url(#iris)"/>
+    <rect x="19" y="40" width="42" height="33" rx="6.5" fill="#112337" stroke="url(#light)"/>
+    <path d="M33 63l14-13m-10 0h10v10" fill="none" stroke="#72f2dd" stroke-width="4"/>
+  </g>
 </svg>

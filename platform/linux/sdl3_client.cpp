@@ -2,6 +2,7 @@
 
 #include "../../core/audio_codec.hpp"
 #include "../../core/gamepad_protocol.hpp"
+#include "../../core/mouse_input.hpp"
 #include "../../core/net_socket.hpp"
 #include "../../core/session.hpp"
 #include "../../core/trust_store.hpp"
@@ -16,6 +17,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -23,6 +25,7 @@ extern "C" {
 #include <cstring>
 #include <deque>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -73,105 +76,217 @@ void set_client_status(SharedClientState& st, const std::string& msg) {
     st.last_status_ts = std::chrono::steady_clock::now();
 }
 
+AVPixelFormat decoded_format(const DecodedFrame& frame) {
+    if (frame.is_nv12) {
+        return frame.color_depth == ColorDepth::BIT10_HDR ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+    }
+    return frame.chroma == ChromaFormat::YUV444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
+}
+
+// Each consumer owns its own scaler. The full-resolution texture and the
+// occasional device thumbnail run on separate threads.
+class RgbConverter {
+public:
+    bool convert(const DecodedFrame& frame, AVPixelFormat output, int width, int height) {
+        const AVPixelFormat source = decoded_format(frame);
+        if (!ctx_ || source != source_ || src_w_ != frame.width || src_h_ != frame.height ||
+            output != output_ || dst_w_ != width || dst_h_ != height) {
+            ctx_.reset(sws_getContext(frame.width, frame.height, source, width, height, output,
+                                      SWS_BILINEAR, nullptr, nullptr, nullptr));
+            const int* matrix = sws_getCoefficients(source == AV_PIX_FMT_P010LE ? SWS_CS_BT2020 : SWS_CS_ITU709);
+            if (!ctx_ || sws_setColorspaceDetails(ctx_.get(), matrix, 0, matrix, 1, 0, 1 << 16, 1 << 16) < 0) {
+                ctx_.reset();
+                return false;
+            }
+            source_ = source;
+            output_ = output;
+            src_w_ = frame.width;
+            src_h_ = frame.height;
+            dst_w_ = width;
+            dst_h_ = height;
+            pixels_.resize(static_cast<size_t>(width) * height * 4u);
+        }
+        const uint8_t* planes[4] = {frame.y.data(), frame.u.data(),
+                                    frame.is_nv12 ? nullptr : frame.v.data(), nullptr};
+        const int pitch[4] = {static_cast<int>(frame.y_stride), static_cast<int>(frame.u_stride),
+                              static_cast<int>(frame.v_stride), 0};
+        uint8_t* dst[4] = {pixels_.data(), nullptr, nullptr, nullptr};
+        const int dst_pitch[4] = {width * 4, 0, 0, 0};
+        return sws_scale(ctx_.get(), planes, pitch, 0, frame.height, dst, dst_pitch) == height;
+    }
+
+    const uint8_t* data() const { return pixels_.data(); }
+
+private:
+    std::unique_ptr<SwsContext, decltype(&sws_freeContext)> ctx_{nullptr, sws_freeContext};
+    AVPixelFormat source_ = AV_PIX_FMT_NONE, output_ = AV_PIX_FMT_NONE;
+    uint32_t src_w_ = 0, src_h_ = 0;
+    int dst_w_ = 0, dst_h_ = 0;
+    std::vector<uint8_t> pixels_;
+};
+
+SDL_Texture* make_stream_texture(SDL_Renderer* renderer, SDL_PixelFormat format, int w, int h) {
+    if (format == SDL_PIXELFORMAT_RGBA32) {
+        return SDL_CreateTexture(renderer, format, SDL_TEXTUREACCESS_STREAMING, w, h);
+    }
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    if (!props) return nullptr;
+    const auto space = format == SDL_PIXELFORMAT_P010 ? SDL_COLORSPACE_BT2020_LIMITED
+                                                    : SDL_COLORSPACE_BT709_LIMITED;
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, format);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER, SDL_TEXTUREACCESS_STREAMING);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h);
+    SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER, space);
+    auto* texture = SDL_CreateTextureWithProperties(renderer, props);
+    SDL_DestroyProperties(props);
+    return texture;
+}
+
+class VideoTexture {
+public:
+    SDL_Texture* get() const { return texture_.get(); }
+    void reset() { texture_.reset(); }
+
+    bool update(SDL_Renderer* renderer, const DecodedFrame& frame) {
+        const AVPixelFormat source = decoded_format(frame);
+        if (source != source_ || width_ != frame.width || height_ != frame.height) {
+            source_ = source;
+            width_ = frame.width;
+            height_ = frame.height;
+            switch (source) {
+                case AV_PIX_FMT_NV12:   format_ = SDL_PIXELFORMAT_NV12; break;
+                case AV_PIX_FMT_P010LE: format_ = SDL_PIXELFORMAT_P010; break;
+                case AV_PIX_FMT_YUV420P: format_ = SDL_PIXELFORMAT_IYUV; break;
+                default: format_ = SDL_PIXELFORMAT_RGBA32; break;
+            }
+        }
+        if (try_update(renderer, frame)) return true;
+        if (format_ == SDL_PIXELFORMAT_RGBA32) return false;
+        // Some renderers create a native YUV texture but fail the upload.
+        // Remember the working route until the stream changes format/size.
+        format_ = SDL_PIXELFORMAT_RGBA32;
+        return try_update(renderer, frame);
+    }
+
+private:
+    using Texture = std::unique_ptr<SDL_Texture, decltype(&SDL_DestroyTexture)>;
+    Texture texture_{nullptr, SDL_DestroyTexture};
+    AVPixelFormat source_ = AV_PIX_FMT_NONE;
+    SDL_PixelFormat format_ = SDL_PIXELFORMAT_UNKNOWN;
+    uint32_t width_ = 0, height_ = 0;
+    RgbConverter rgb_;
+    std::vector<uint8_t> packed_;
+
+    bool try_update(SDL_Renderer* renderer, const DecodedFrame& frame) {
+        if (texture_ && texture_->format == format_ && texture_->w == static_cast<int>(width_) &&
+            texture_->h == static_cast<int>(height_)) {
+            return upload(texture_.get(), frame);
+        }
+        Texture next{make_stream_texture(renderer, format_, width_, height_), SDL_DestroyTexture};
+        if (!next || !upload(next.get(), frame)) return false;
+        SDL_SetTextureBlendMode(next.get(), SDL_BLENDMODE_NONE);
+        texture_ = std::move(next);
+        return true;
+    }
+
+    bool upload(SDL_Texture* texture, const DecodedFrame& frame) {
+        switch (format_) {
+            case SDL_PIXELFORMAT_NV12:
+                return SDL_UpdateNVTexture(texture, nullptr, frame.y.data(), frame.y_stride,
+                                           frame.u.data(), frame.u_stride);
+            case SDL_PIXELFORMAT_IYUV:
+                return SDL_UpdateYUVTexture(texture, nullptr, frame.y.data(), frame.y_stride,
+                                            frame.u.data(), frame.u_stride, frame.v.data(), frame.v_stride);
+            case SDL_PIXELFORMAT_P010: {
+                // SDL_UpdateNVTexture accepts NV12/NV21 only. P010 needs one
+                // packed upload with a byte pitch, even for padded decoders.
+                const size_t pitch = 2u * width_;
+                const size_t y_bytes = pitch * height_;
+                packed_.resize(y_bytes + y_bytes / 2);
+                auto pack = [pitch](uint8_t* out, const uint8_t* in, size_t stride, size_t rows) {
+                    if (stride == pitch) {
+                        std::memcpy(out, in, pitch * rows);
+                    } else {
+                        for (size_t i = 0; i < rows; ++i) std::memcpy(out + i * pitch, in + i * stride, pitch);
+                    }
+                };
+                pack(packed_.data(), frame.y.data(), frame.y_stride, height_);
+                pack(packed_.data() + y_bytes, frame.u.data(), frame.u_stride, height_ / 2);
+                return SDL_UpdateTexture(texture, nullptr, packed_.data(), static_cast<int>(pitch));
+            }
+            case SDL_PIXELFORMAT_RGBA32:
+                return rgb_.convert(frame, AV_PIX_FMT_RGBA, width_, height_) &&
+                       SDL_UpdateTexture(texture, nullptr, rgb_.data(), 4 * width_);
+            default: return false;
+        }
+    }
+};
+
 constexpr SDL_FColor rgba_f(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 255) {
     return SDL_FColor{r / 255.0f, g / 255.0f, b / 255.0f, a / 255.0f};
 }
 
-void draw_filled_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius, SDL_FColor col) {
-    if (!ren || rect.w <= 0.0f || rect.h <= 0.0f) return;
-    float rad = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
-    if (rad < 0.5f) {
-        SDL_SetRenderDrawColorFloat(ren, col.r, col.g, col.b, col.a);
-        SDL_RenderFillRect(ren, &rect);
-        return;
+// Draw either a solid rounded rectangle (stroke == 0) or its outline.
+// Reuse the unit arcs and fixed-size mesh buffers for the per-frame HUD.
+void draw_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius,
+                       float stroke, SDL_FColor color) {
+    if (!ren || rect.w <= 0 || rect.h <= 0) return;
+    constexpr int segments = 6;
+    constexpr int points = 4 * (segments + 1);
+    static const auto arc = [] {
+        std::array<SDL_FPoint, points> values{};
+        constexpr float half_pi = 1.57079632679f;
+        for (int i = 0; i < points; ++i) {
+            const int corner = i / (segments + 1);
+            const float part = static_cast<float>(i % (segments + 1)) / segments;
+            const float angle = -(corner + part) * half_pi;
+            values[i] = {std::cos(angle), std::sin(angle)};
+        }
+        return values;
+    }();
+
+    const float r = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
+    const float inner = std::max(0.0f, r - stroke);
+    const float left = rect.x + r, right = rect.x + rect.w - r;
+    const float top = rect.y + r, bottom = rect.y + rect.h - r;
+    const SDL_FPoint centers[4] = {{right, top}, {left, top}, {left, bottom}, {right, bottom}};
+    std::array<SDL_Vertex, 2 * points> vertices{};
+    std::array<int, 6 * points> indices;
+    int count = 0;
+    auto triangle = [&](int a, int b, int c) {
+        indices[count++] = a;
+        indices[count++] = b;
+        indices[count++] = c;
+    };
+    if (stroke == 0) {
+        vertices[points] = {{rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f}, color, {}};
     }
-
-    constexpr int kArcSegs = 6;
-    constexpr float kHalfPi = 1.57079632679f;
-    const float cx[4] = {rect.x + rect.w - rad, rect.x + rad, rect.x + rad, rect.x + rect.w - rad};
-    const float cy[4] = {rect.y + rad, rect.y + rad, rect.y + rect.h - rad, rect.y + rect.h - rad};
-    const float a0[4] = {-kHalfPi, -2.0f * kHalfPi, -3.0f * kHalfPi, 0.0f};
-
-    std::vector<SDL_Vertex> verts;
-    std::vector<int> indices;
-    verts.reserve(1 + 4 * (kArcSegs + 1));
-
-    SDL_Vertex center{};
-    center.position = {rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f};
-    center.color = col;
-    verts.push_back(center);
-
-    for (int c = 0; c < 4; ++c) {
-        for (int s = 0; s <= kArcSegs; ++s) {
-            float ang = a0[c] - (static_cast<float>(s) / static_cast<float>(kArcSegs)) * kHalfPi;
-            SDL_Vertex v{};
-            v.position = {cx[c] + std::cos(ang) * rad, cy[c] + std::sin(ang) * rad};
-            v.color = col;
-            verts.push_back(v);
+    for (int i = 0; i < points; ++i) {
+        const auto center = centers[i / (segments + 1)];
+        auto vertex = [&](float rad) -> SDL_Vertex {
+            return {{center.x + arc[i].x * rad, center.y + arc[i].y * rad}, color, {}};
+        };
+        vertices[i] = vertex(r);
+        const int next = (i + 1) % points;
+        if (stroke > 0) {
+            vertices[i + points] = vertex(inner);
+            triangle(i, i + points, next);
+            triangle(next, i + points, next + points);
+        } else {
+            triangle(points, i, next);
         }
     }
+    SDL_RenderGeometry(ren, nullptr, vertices.data(), stroke > 0 ? 2 * points : points + 1,
+                       indices.data(), count);
+}
 
-    int ring = static_cast<int>(verts.size()) - 1;
-    indices.reserve(ring * 3);
-    for (int i = 1; i <= ring; ++i) {
-        int next = (i == ring) ? 1 : (i + 1);
-        indices.push_back(0);
-        indices.push_back(i);
-        indices.push_back(next);
-    }
-    SDL_RenderGeometry(ren, nullptr, verts.data(), static_cast<int>(verts.size()),
-                       indices.data(), static_cast<int>(indices.size()));
+void draw_filled_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius, SDL_FColor col) {
+    draw_rounded_rect(ren, rect, radius, 0.0f, col);
 }
 
 void draw_stroked_rounded_rect(SDL_Renderer* ren, const SDL_FRect& rect, float radius, float thickness, SDL_FColor col) {
-    if (!ren || rect.w <= 0.0f || rect.h <= 0.0f || thickness <= 0.0f) return;
-    float outer_r = std::clamp(radius, 0.0f, std::min(rect.w, rect.h) * 0.5f);
-    float t = std::min(thickness, std::min(rect.w, rect.h) * 0.5f);
-    float inner_r = std::max(0.0f, outer_r - t);
-
-    constexpr int kArcSegs = 6;
-    constexpr float kHalfPi = 1.57079632679f;
-    const float ox[4] = {rect.x + rect.w - outer_r, rect.x + outer_r, rect.x + outer_r, rect.x + rect.w - outer_r};
-    const float oy[4] = {rect.y + outer_r, rect.y + outer_r, rect.y + rect.h - outer_r, rect.y + rect.h - outer_r};
-    const float a0[4] = {-kHalfPi, -2.0f * kHalfPi, -3.0f * kHalfPi, 0.0f};
-
-    std::vector<SDL_Vertex> verts;
-    std::vector<int> indices;
-    verts.reserve(8 * (kArcSegs + 1));
-
-    for (int c = 0; c < 4; ++c) {
-        for (int s = 0; s <= kArcSegs; ++s) {
-            float ang = a0[c] - (static_cast<float>(s) / static_cast<float>(kArcSegs)) * kHalfPi;
-            float cs = std::cos(ang);
-            float sn = std::sin(ang);
-            SDL_Vertex vo{};
-            vo.position = {ox[c] + cs * outer_r, oy[c] + sn * outer_r};
-            vo.color = col;
-            SDL_Vertex vi{};
-            vi.position = {ox[c] + cs * inner_r, oy[c] + sn * inner_r};
-            vi.color = col;
-            verts.push_back(vo);
-            verts.push_back(vi);
-        }
-    }
-
-    int pts = static_cast<int>(verts.size()) / 2;
-    indices.reserve(pts * 6);
-    for (int i = 0; i < pts; ++i) {
-        int ni = (i + 1) % pts;
-        int o0 = i * 2;
-        int i0 = i * 2 + 1;
-        int o1 = ni * 2;
-        int i1 = ni * 2 + 1;
-        indices.push_back(o0);
-        indices.push_back(i0);
-        indices.push_back(o1);
-        indices.push_back(o1);
-        indices.push_back(i0);
-        indices.push_back(i1);
-    }
-    SDL_RenderGeometry(ren, nullptr, verts.data(), static_cast<int>(verts.size()),
-                       indices.data(), static_cast<int>(indices.size()));
+    draw_rounded_rect(ren, rect, radius, thickness, col);
 }
 
 void draw_filled_circle(SDL_Renderer* ren, float cx, float cy, float radius, SDL_FColor col) {
@@ -240,75 +355,36 @@ SDL_Texture* create_ragudesk_favicon_texture(SDL_Renderer* ren) {
         for (int x = 0; x < kSz; ++x) {
             float fx = x + 0.5f;
 
-            // Outer Obsidian squircle (#171B24 -> #0B0D11)
-            float d_outer = sd_round_box(fx, fy, 48.0f, 48.0f, 44.0f, 44.0f, 20.0f);
-            float a_outer = std::clamp(0.7f - d_outer, 0.0f, 1.0f);
-            if (a_outer > 0.0f) {
-                float t = std::clamp(fy / static_cast<float>(kSz), 0.0f, 1.0f);
-                blend(x, y,
-                      (23.0f * (1.0f - t) + 11.0f * t) / 255.0f,
-                      (27.0f * (1.0f - t) + 13.0f * t) / 255.0f,
-                      (36.0f * (1.0f - t) + 17.0f * t) / 255.0f,
-                      a_outer);
-                float stroke = std::clamp(1.0f - std::fabs(d_outer + 0.6f), 0.0f, 1.0f) * 0.16f;
-                blend(x, y, 1.0f, 1.0f, 1.0f, stroke);
-            }
-
-            // Stand neck & base
-            float d_neck = sd_round_box(fx, fy, 48.0f, 70.0f, 7.5f, 4.0f, 1.0f);
-            float d_base = sd_round_box(fx, fy, 48.0f, 75.5f, 19.0f, 2.2f, 1.5f);
-            float a_stand = std::clamp(0.7f - std::min(d_neck, d_base), 0.0f, 1.0f);
-            if (a_stand > 0.0f) {
-                blend(x, y, 27.0f / 255.0f, 32.0f / 255.0f, 42.0f / 255.0f, a_stand);
-            }
-
-            // Inner display frame
-            float d_scr = sd_round_box(fx, fy, 48.0f, 43.0f, 32.5f, 24.0f, 5.0f);
-            float a_scr = std::clamp(0.7f - d_scr, 0.0f, 1.0f);
-            if (a_scr > 0.0f) {
-                blend(x, y, 19.0f / 255.0f, 22.0f / 255.0f, 29.0f / 255.0f, a_scr);
-                float stroke = std::clamp(1.0f - std::fabs(d_scr + 0.5f), 0.0f, 1.0f) * 0.14f;
-                blend(x, y, 1.0f, 1.0f, 1.0f, stroke);
-            }
-
-            // Coral monogram plate (#F87171 -> #DC2626)
-            float d_plate = sd_round_box(fx, fy, 48.0f, 44.0f, 23.0f, 14.0f, 4.5f);
-            float a_plate = std::clamp(0.7f - d_plate, 0.0f, 1.0f);
-            if (a_plate > 0.0f) {
-                float tg = std::clamp((fx + fy - 42.0f) / 60.0f, 0.0f, 1.0f);
-                blend(x, y,
-                      (248.0f * (1.0f - tg) + 220.0f * tg) / 255.0f,
-                      (113.0f * (1.0f - tg) + 38.0f * tg) / 255.0f,
-                      (113.0f * (1.0f - tg) + 38.0f * tg) / 255.0f,
-                      a_plate);
-            }
-
-            // White crisp "RD" monogram inside plate (R: x=31..44, D: x=50..64, y=36..52)
-            float dr1 = sd_segment(fx, fy, 33.5f, 36.5f, 33.5f, 51.5f);
-            float dr2 = sd_segment(fx, fy, 33.5f, 36.5f, 40.5f, 36.5f);
-            float dr3 = sd_segment(fx, fy, 40.5f, 36.5f, 42.5f, 38.5f);
-            float dr4 = sd_segment(fx, fy, 42.5f, 38.5f, 42.5f, 41.8f);
-            float dr5 = sd_segment(fx, fy, 42.5f, 41.8f, 40.5f, 43.8f);
-            float dr6 = sd_segment(fx, fy, 33.5f, 43.8f, 40.5f, 43.8f);
-            float dr7 = sd_segment(fx, fy, 38.5f, 43.8f, 43.0f, 51.5f);
-            float dd1 = sd_segment(fx, fy, 50.5f, 36.5f, 50.5f, 51.5f);
-            float dd2 = sd_segment(fx, fy, 50.5f, 36.5f, 57.5f, 36.5f);
-            float dd3 = sd_segment(fx, fy, 57.5f, 36.5f, 61.5f, 40.5f);
-            float dd4 = sd_segment(fx, fy, 61.5f, 40.5f, 61.5f, 47.5f);
-            float dd5 = sd_segment(fx, fy, 61.5f, 47.5f, 57.5f, 51.5f);
-            float dd6 = sd_segment(fx, fy, 57.5f, 51.5f, 50.5f, 51.5f);
-            float d_txt = std::min({dr1, dr2, dr3, dr4, dr5, dr6, dr7,
-                                    dd1, dd2, dd3, dd4, dd5, dd6}) - 1.45f;
-            float a_txt = std::clamp(0.75f - d_txt, 0.0f, 1.0f);
-            if (a_txt > 0.0f) {
-                blend(x, y, 1.0f, 1.0f, 1.0f, a_txt);
-            }
+            // Match the app's overlapping displays and arrow in the 96-unit
+            // icon viewBox without requiring an SVG loader in the client.
+            auto paint = [&](float distance, SDL_FColor a, SDL_FColor b, float t) {
+                const float f = std::clamp(t, 0.0f, 1.0f);
+                blend(x, y, a.r + f * (b.r - a.r), a.g + f * (b.g - a.g),
+                      a.b + f * (b.b - a.b), 0.5f - distance);
+            };
+            const float base = sd_round_box(fx, fy, 48, 48, 44, 44, 21);
+            const float back = sd_round_box(fx, fy, 56, 39.5f, 21, 16.5f, 6.5f);
+            const float front = sd_round_box(fx, fy, 40, 56.5f, 21, 16.5f, 6.5f);
+            paint(base, rgba_f(28,46,74), rgba_f(9,14,25), (fy + 0.4f * fx) / 116);
+            paint(std::fabs(base) - 0.35f, rgba_f(51,72,102), rgba_f(51,72,102), 0);
+            paint(std::fabs(back) - 3.25f, rgba_f(124,120,237), rgba_f(196,188,255),
+                  (fx - 35 + 0.5f * (fy - 23)) / 55);
+            paint(front, rgba_f(17,35,55), rgba_f(17,35,55), 0);
+            paint(std::fabs(front) - 3.25f, rgba_f(152,255,241), rgba_f(50,213,186),
+                  (fx + fy - 59) / 75);
+            const float arrow = std::min({sd_segment(fx, fy, 33, 63, 47, 50),
+                                          sd_segment(fx, fy, 37, 50, 47, 50),
+                                          sd_segment(fx, fy, 47, 50, 47, 60)});
+            paint(arrow - 2, rgba_f(114,242,221), rgba_f(114,242,221), 0);
         }
     }
 
     SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, kSz, kSz);
     if (tex) {
-        SDL_UpdateTexture(tex, nullptr, rgba.data(), kSz * 4);
+        if (!SDL_UpdateTexture(tex, nullptr, rgba.data(), kSz * 4)) {
+            SDL_DestroyTexture(tex);
+            return nullptr;
+        }
         SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
         SDL_SetTextureScaleMode(tex, SDL_SCALEMODE_LINEAR);
     }
@@ -494,96 +570,60 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         bool saved_first_thumb = false;
         uint32_t fps_cnt = 0;
         VideoCodec active_codec = opts.stream.video_codec;
+        bool decoder_ready = true;
+
+        RgbConverter thumbnail;
+        auto save_thumbnail = [&](const DecodedFrame& frame) {
+            if (opts.headless || frame.color_depth != ColorDepth::BIT8_SDR) return;
+            const auto now = std::chrono::steady_clock::now();
+            if (saved_first_thumb ? now - last_thumb < std::chrono::seconds(15)
+                                  : now - connect_ts < std::chrono::milliseconds(1500)) return;
+            constexpr int w = 320, h = 180;
+            if (!thumbnail.convert(frame, AV_PIX_FMT_BGRA, w, h)) return;
+            saved_first_thumb = true;
+            last_thumb = now;
+            if (!hs.host_id.empty()) {
+                save_device_thumbnail_bmp(hs.host_id, thumbnail.data(), w, h, w * 4, w, h);
+            }
+            if (!opts.host.empty() && opts.host != hs.host_id) {
+                save_device_thumbnail_bmp(opts.host, thumbnail.data(), w, h, w * 4, w, h);
+            }
+        };
 
         auto handle_completed_frames = [&]() {
-            for (auto& rf : completed) {
-                bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
-                if (reassembler.waiting_for_idr() && !is_key) {
-                    continue;
-                }
-                VideoCodec fcodec = video_codec_from_flags(rf.video_flags);
-                if (fcodec != active_codec) {
-                    decoder.init(fcodec, opts.decoder_pref);
-                    active_codec = fcodec;
+            for (const auto& rf : completed) {
+                if (reassembler.waiting_for_idr() && !(rf.video_flags & kVideoFlagKeyframe)) continue;
+                const VideoCodec codec = video_codec_from_flags(rf.video_flags);
+                if (!decoder_ready || codec != active_codec) {
+                    decoder_ready = decoder.init(codec, opts.decoder_pref);
+                    if (!decoder_ready) {
+                        reassembler.on_decode_error();
+                        continue;
+                    }
+                    active_codec = codec;
                     std::lock_guard<std::mutex> lk(state.stats_mu);
                     state.decoder_name = decoder.name();
                 }
-                DecodedFrame df;
-                uint64_t dec0 = steady_now_us();
-                bool ok_dec = decoder.decode(rf.data.data(), rf.data.size(), df);
-                uint64_t dec1 = steady_now_us();
-                if (ok_dec) {
-                    auto t_now = std::chrono::steady_clock::now();
-                    bool want_thumb = (!saved_first_thumb && t_now - connect_ts >= std::chrono::milliseconds(1500)) ||
-                                      (saved_first_thumb && t_now - last_thumb >= std::chrono::seconds(15));
-                    if (want_thumb && !opts.headless && !df.y.empty() && !df.u.empty() &&
-                        df.width > 0 && df.height > 0 && df.y_stride >= df.width &&
-                        df.color_depth == ColorDepth::BIT8_SDR) {
-                        saved_first_thumb = true;
-                        last_thumb = t_now;
-                        constexpr uint32_t kTW = 320;
-                        constexpr uint32_t kTH = 180;
-                        std::vector<uint8_t> bgra(static_cast<size_t>(kTW) * kTH * 4u);
-                        bool c444 = (df.chroma == ChromaFormat::YUV444 && !df.is_nv12);
-                        uint32_t uv_h = c444 ? df.height : std::max<uint32_t>(1, df.height / 2);
-                        for (uint32_t dy = 0; dy < kTH; ++dy) {
-                            uint32_t sy = (dy * df.height) / kTH;
-                            if (sy >= df.height) sy = df.height - 1;
-                            uint32_t uvy = std::min<uint32_t>(c444 ? sy : (sy / 2), uv_h - 1);
-                            const size_t y_off = static_cast<size_t>(sy) * df.y_stride;
-                            if (y_off + df.width > df.y.size()) break;
-                            uint8_t* dst_row = bgra.data() + static_cast<size_t>(dy) * kTW * 4u;
-                            for (uint32_t dx = 0; dx < kTW; ++dx) {
-                                uint32_t sx = (dx * df.width) / kTW;
-                                if (sx >= df.width) sx = df.width - 1;
-                                int c = static_cast<int>(df.y[y_off + sx]) - 16;
-                                int d = 0, e = 0;
-                                if (df.is_nv12) {
-                                    size_t uv_off = static_cast<size_t>(uvy) * df.u_stride + (sx & ~1u);
-                                    if (uv_off + 1 < df.u.size()) {
-                                        d = static_cast<int>(df.u[uv_off]) - 128;
-                                        e = static_cast<int>(df.u[uv_off + 1]) - 128;
-                                    }
-                                } else {
-                                    uint32_t uvx = c444 ? sx : (sx / 2);
-                                    size_t u_off = static_cast<size_t>(uvy) * df.u_stride + uvx;
-                                    size_t v_off = static_cast<size_t>(uvy) * df.v_stride + uvx;
-                                    if (u_off < df.u.size() && v_off < df.v.size()) {
-                                        d = static_cast<int>(df.u[u_off]) - 128;
-                                        e = static_cast<int>(df.v[v_off]) - 128;
-                                    }
-                                }
-                                int r = (298 * c + 459 * e + 128) >> 8;
-                                int g = (298 * c - 55 * d - 136 * e + 128) >> 8;
-                                int b = (298 * c + 541 * d + 128) >> 8;
-                                dst_row[dx * 4 + 0] = static_cast<uint8_t>(std::clamp(b, 0, 255));
-                                dst_row[dx * 4 + 1] = static_cast<uint8_t>(std::clamp(g, 0, 255));
-                                dst_row[dx * 4 + 2] = static_cast<uint8_t>(std::clamp(r, 0, 255));
-                                dst_row[dx * 4 + 3] = 255;
-                            }
-                        }
-                        if (!hs.host_id.empty()) {
-                            save_device_thumbnail_bmp(hs.host_id, bgra.data(), kTW, kTH, kTW * 4u);
-                        }
-                        if (!opts.host.empty() && opts.host != hs.host_id) {
-                            save_device_thumbnail_bmp(opts.host, bgra.data(), kTW, kTH, kTW * 4u);
-                        }
-                    }
-                    {
-                        std::lock_guard<std::mutex> slk(state.stats_mu);
-                        state.decode_us = static_cast<uint32_t>(dec1 - dec0);
-                        state.fec_recovered = reassembler.fec_recovered();
-                    }
-                    std::lock_guard<std::mutex> lk(state.frame_mu);
-                    state.latest_frame = std::move(df);
-                    state.has_new_frame = true;
-                    state.latest_capture_ts_us = rf.capture_ts_us;
-                    ++state.decoded_frames;
-                    ++fps_cnt;
-                } else {
-                    std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
-                    send_udp(pli);
+                DecodedFrame frame;
+                const uint64_t start = steady_now_us();
+                const auto result = decoder.decode_packet(rf.data.data(), rf.data.size(), frame);
+                if (result == FFmpegVideoDecoder::DecodeResult::NeedInput) continue;
+                if (result == FFmpegVideoDecoder::DecodeResult::Error) {
+                    reassembler.on_decode_error();
+                    continue;
                 }
+                {
+                    std::lock_guard<std::mutex> lk(state.stats_mu);
+                    state.decode_us = static_cast<uint32_t>(steady_now_us() - start);
+                    state.fec_recovered = reassembler.fec_recovered();
+                }
+                save_thumbnail(frame);
+                std::lock_guard<std::mutex> lk(state.frame_mu);
+                state.latest_frame = std::move(frame);
+                state.has_new_frame = true;
+                state.latest_capture_ts_us = rf.capture_ts_us;
+                ++state.decoded_frames;
+                ++fps_cnt;
             }
         };
 
@@ -1074,6 +1114,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         tcp_ch.close();
         udp_thread.join();
         tcp_thread.join();
+        mic_thread.join();
         return 1;
     }
     {
@@ -1090,14 +1131,8 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     }
     gamepad_client.start();
 
-    SDL_Texture* tex = nullptr;
-    uint32_t tex_w = 0, tex_h = 0;
-    SDL_PixelFormat tex_fmt = SDL_PIXELFORMAT_UNKNOWN;
-    std::vector<uint8_t> rgba_444_scratch;
-    SwsContext* yuv444_sws = nullptr;
-    uint32_t yuv444_sws_w = 0, yuv444_sws_h = 0;
-    SwsContext* p010_sws = nullptr;
-    uint32_t p010_sws_w = 0, p010_sws_h = 0;
+    VideoTexture video;
+    bool upload_failed = false;
     bool stats_overlay_visible = false;
     uint32_t last_render_us = 0;
     std::deque<float> lat_hist_ms;
@@ -1131,18 +1166,16 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     };
 
     static constexpr float kHudMargin = 10.0f;
-    static constexpr float kHudPillH = 38.0f;
+    static constexpr float kHudPillH = 44.0f;
     static constexpr float kHudBubbleSize = 42.0f;
 
     HudMode hud_mode = HudMode::Expanded;
     float hud_anchor_nx = 0.5f;
     float hud_anchor_ny = 0.0f;
     SDL_FRect hud_rect{0, 0, 0, 0};
-    SDL_FRect hud_favicon_rect{0, 0, 0, 0};
     SDL_FRect hud_telem_rect{0, 0, 0, 0};
     float hud_grip_x = 0.0f;
     SDL_FPoint hud_dot_pt{0, 0};
-    bool hud_favicon_on_right = false;
     std::vector<HudBtn> hud_buttons;
     bool hud_pointer_down = false;
     bool hud_dragging = false;
@@ -1153,7 +1186,10 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     int hud_down_btn = kHudBtnNone;
     bool hovered_hud_area = false;
     int hovered_hud_btn = kHudBtnNone;
-    uint32_t held_remote_buttons = 0;
+    MouseButtons mouse_buttons;
+    auto send_button = [&](TcpMsgType type, const std::vector<uint8_t>& payload) {
+        tcp_ch.send_msg(type, payload);
+    };
 
     bool relative_mouse = false;
     bool is_fullscreen = opts.fullscreen;
@@ -1174,7 +1210,6 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             float bx = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
             float by = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
             hud_rect = SDL_FRect{bx, by, kHudBubbleSize, kHudBubbleSize};
-            hud_favicon_rect = hud_rect;
             hud_telem_rect = SDL_FRect{0, 0, 0, 0};
             hud_grip_x = 0.0f;
             hud_dot_pt = SDL_FPoint{bx + kHudBubbleSize - 6.5f, by + kHudBubbleSize - 6.5f};
@@ -1188,84 +1223,67 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
         float exit_w = compact ? 46.0f : 94.0f;
         float disp_w = has_multi_disp ? (compact ? 46.0f : 70.0f) : 0.0f;
         float aud_w = compact ? 52.0f : 56.0f;
-        float mic_w = compact ? 48.0f : 62.0f;
-        float game_w = compact ? 46.0f : 110.0f;
+        float mic_w = compact ? 48.0f : 64.0f;
+        float game_w = compact ? 46.0f : 92.0f;
         float full_w = compact ? 46.0f : (is_fullscreen ? 110.0f : 96.0f);
         float btns_w = min_w + exit_w + disp_w + aud_w + mic_w + game_w + full_w +
                        (has_multi_disp ? 30.0f : 25.0f);
 
-        float ideal_pill_w = (compact ? 210.0f : 310.0f) + btns_w;
+        float ideal_pill_w = (compact ? 220.0f : 330.0f) + btns_w;
         float max_avail = std::max(300.0f, cw - 2.0f * kHudMargin);
         float px_min = std::min(560.0f, max_avail);
         float pill_w = std::clamp(ideal_pill_w, px_min, max_avail);
 
         float avail_x = std::max(0.0f, cw - 2.0f * kHudMargin - pill_w);
-        float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - kHudPillH);
+        const bool stacked = pill_w < btns_w + 132.0f;
+        const float pill_h = stacked ? kHudPillH + 36.0f : kHudPillH;
+        float avail_y = std::max(0.0f, ch - 2.0f * kHudMargin - pill_h);
         float px = kHudMargin + std::clamp(hud_anchor_nx, 0.0f, 1.0f) * avail_x;
         float py = kHudMargin + std::clamp(hud_anchor_ny, 0.0f, 1.0f) * avail_y;
-        hud_rect = SDL_FRect{px, py, pill_w, kHudPillH};
-        hud_favicon_on_right = (hud_anchor_nx > 0.65f);
+        hud_rect = SDL_FRect{px, py, pill_w, pill_h};
+        const bool icon_right = !stacked && hud_anchor_nx > 0.65f;
 
         std::string full_lbl = compact ? "Full" : (is_fullscreen ? "Window [F11]" : "Full [F11]");
-        std::string game_lbl = compact ? "Game" : "Game [C+A+G]";
+        std::string game_lbl = compact ? "Game" : "Game mode";
         std::string aud_lbl = audio_muted.load() ? "Muted" : "Audio";
         std::string mic_lbl = ptt_mode.load()
                                   ? (ptt_held.load() ? "PTT*" : "PTT")
-                                  : (mic_enabled.load() ? "Mic ON" : "Mic");
+                                  : (mic_enabled.load() && !compact ? "Mic on" : "Mic");
         bool mic_hi = ptt_mode.load() ? ptt_held.load() : mic_enabled.load();
         std::string disp_lbl = compact ? "Disp" : "Display";
         std::string exit_lbl = compact ? "Exit" : "Disconnect";
 
-        if (!hud_favicon_on_right) {
-            hud_favicon_rect = SDL_FRect{px + 5.0f, py + 4.0f, 30.0f, 30.0f};
-            hud_buttons.push_back({hud_favicon_rect, "", kHudBtnFavicon, false, false});
-            hud_grip_x = px + 42.0f;
-            hud_dot_pt = SDL_FPoint{px + 57.0f, py + kHudPillH * 0.5f};
-
-            float rx = px + pill_w - 6.0f;
-            auto push_btn = [&](float bw, const std::string& lbl, int id, bool active, bool danger) {
-                float bx0 = rx - bw;
-                hud_buttons.push_back({SDL_FRect{bx0, py + 7.0f, bw, kHudPillH - 14.0f}, lbl, id, active, danger});
-                rx = bx0 - 5.0f;
-            };
-            push_btn(min_w, "", kHudBtnMinimize, false, false);
-            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
-            if (has_multi_disp) {
-                push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
-            }
-            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
-            push_btn(mic_w, mic_lbl, kHudBtnMic, mic_hi, false);
-            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
-            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
-
-            float tx0 = px + 66.0f;
-            hud_telem_rect = SDL_FRect{tx0, py, std::max(0.0f, rx - 6.0f - tx0), kHudPillH};
+        const float icon_x = icon_right ? px + pill_w - 40.0f : px + 6.0f;
+        hud_buttons.push_back({{icon_x, py + 5.0f, 34.0f, 34.0f}, "", kHudBtnFavicon});
+        const float button_y = py + pill_h - kHudPillH + 7.0f;
+        const int action_count = has_multi_disp ? 6 : 5;
+        const float stacked_width = (pill_w - 14.0f - 5.0f * (action_count - 1)) / action_count;
+        const float button_h = kHudPillH - 14.0f;
+        float rx = px + pill_w - (icon_right ? 46.0f : 7.0f);
+        auto append = [&](float width, const std::string& label, int id, bool active, bool danger = false) {
+            if (stacked) width = stacked_width;
+            rx -= width;
+            hud_buttons.push_back({{rx, button_y, width, button_h}, label, id, active, danger});
+            rx -= 5.0f;
+        };
+        if (icon_right || stacked) {
+            const float min_x = stacked ? px + pill_w - 7.0f - min_w : px + 7.0f;
+            hud_buttons.push_back({{min_x, py + 7.0f, min_w, button_h}, "", kHudBtnMinimize});
         } else {
-            hud_favicon_rect = SDL_FRect{px + pill_w - 35.0f, py + 4.0f, 30.0f, 30.0f};
-            hud_buttons.push_back({hud_favicon_rect, "", kHudBtnFavicon, false, false});
-            hud_buttons.push_back({SDL_FRect{px + 6.0f, py + 7.0f, min_w, kHudPillH - 14.0f},
-                                   "", kHudBtnMinimize, false, false});
-            hud_grip_x = px + 12.0f + min_w;
-            hud_dot_pt = SDL_FPoint{hud_grip_x + 15.0f, py + kHudPillH * 0.5f};
-
-            float rx = px + pill_w - 41.0f;
-            auto push_btn = [&](float bw, const std::string& lbl, int id, bool active, bool danger) {
-                float bx0 = rx - bw;
-                hud_buttons.push_back({SDL_FRect{bx0, py + 7.0f, bw, kHudPillH - 14.0f}, lbl, id, active, danger});
-                rx = bx0 - 5.0f;
-            };
-            push_btn(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
-            if (has_multi_disp) {
-                push_btn(disp_w, disp_lbl, kHudBtnDisplay, false, false);
-            }
-            push_btn(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load(), false);
-            push_btn(mic_w, mic_lbl, kHudBtnMic, mic_hi, false);
-            push_btn(game_w, game_lbl, kHudBtnGameMode, relative_mouse, false);
-            push_btn(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen, false);
-
-            float tx0 = hud_dot_pt.x + 9.0f;
-            hud_telem_rect = SDL_FRect{tx0, py, std::max(0.0f, rx - 6.0f - tx0), kHudPillH};
+            append(min_w, "", kHudBtnMinimize, false);
         }
+        append(exit_w, exit_lbl, kHudBtnDisconnect, false, true);
+        if (has_multi_disp) append(disp_w, disp_lbl, kHudBtnDisplay, false);
+        append(aud_w, aud_lbl, kHudBtnAudio, audio_muted.load());
+        append(mic_w, mic_lbl, kHudBtnMic, mic_hi);
+        append(game_w, game_lbl, kHudBtnGameMode, relative_mouse);
+        append(full_w, full_lbl, kHudBtnFullscreen, is_fullscreen);
+
+        hud_grip_x = px + (icon_right ? 14.0f + min_w : 47.0f);
+        hud_dot_pt = {hud_grip_x + 16.0f, py + kHudPillH * 0.5f};
+        const float text_x = hud_dot_pt.x + 10.0f;
+        const float text_end = stacked ? px + pill_w - min_w - 14.0f : rx - 6.0f;
+        hud_telem_rect = {text_x, py, std::max(0.0f, text_end - text_x), kHudPillH};
     };
 
     auto point_in_rect = [](float x, float y, const SDL_FRect& r) {
@@ -1363,7 +1381,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             case SDL_BUTTON_RIGHT: return 3;
             case SDL_BUTTON_X1: return 4;
             case SDL_BUTTON_X2: return 5;
-            default: return 1;
+            default: return 0;
         }
     };
 
@@ -1384,7 +1402,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     hud_pointer_down = false;
                     hud_dragging = false;
                     hud_down_btn = kHudBtnNone;
-                    held_remote_buttons = 0;
+                    mouse_buttons.release_all(send_button);
                     if (ptt_held.exchange(false)) {
                         std::lock_guard<std::mutex> slk(state.stats_mu);
                         state.mic_active = false;
@@ -1524,7 +1542,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         break;
                     }
 
-                    hovered_hud_area = (!relative_mouse && held_remote_buttons == 0 &&
+                    hovered_hud_area = (!relative_mouse && mouse_buttons.empty() &&
                                         point_in_rect(ev.motion.x, ev.motion.y, hud_rect));
                     hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(ev.motion.x, ev.motion.y) : kHudBtnNone;
                     sync_hud_cursor();
@@ -1532,28 +1550,21 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         break;
                     }
 
-                    ByteWriter mw;
-                    mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
-                    mw.write_u32(mouse_seq++);
+                    float x = 0.0f, y = 0.0f;
                     if (relative_mouse) {
-                        mw.write_u8(kMouseFlagRelative);
-                        mw.write_f32(ev.motion.xrel * mouse_sens);
-                        mw.write_f32(ev.motion.yrel * mouse_sens);
+                        x = ev.motion.xrel * mouse_sens;
+                        y = ev.motion.yrel * mouse_sens;
                     } else {
-                        float nx = 0.0f, ny = 0.0f;
-                        map_window_to_norm(ev.motion.x, ev.motion.y, nx, ny);
-                        mw.write_u8(0);
-                        mw.write_f32(nx);
-                        mw.write_f32(ny);
+                        map_window_to_norm(ev.motion.x, ev.motion.y, x, y);
                     }
-                    send_udp(mw.data());
+                    send_udp(mouse_motion_packet(mouse_seq++, x, y, relative_mouse));
                     break;
                 }
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 case SDL_EVENT_MOUSE_BUTTON_UP: {
                     bool is_down = (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
                     if (is_down && ev.button.button == SDL_BUTTON_LEFT &&
-                        !relative_mouse && held_remote_buttons == 0 &&
+                        !relative_mouse && mouse_buttons.empty() &&
                         point_in_rect(ev.button.x, ev.button.y, hud_rect)) {
                         hud_pointer_down = true;
                         hud_dragging = false;
@@ -1635,25 +1646,16 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         sync_hud_cursor();
                         break;
                     }
-                    if (!relative_mouse && held_remote_buttons == 0 &&
+                    if (!relative_mouse && mouse_buttons.empty() &&
                         point_in_rect(ev.button.x, ev.button.y, hud_rect)) {
                         break;
                     }
-
-                    uint32_t bit = (ev.button.button < 16) ? (1u << ev.button.button) : 0u;
-                    if (is_down) held_remote_buttons |= bit;
-                    else held_remote_buttons &= ~bit;
 
                     float nx = -1.0f, ny = -1.0f;
                     if (!relative_mouse) {
                         map_window_to_norm(ev.button.x, ev.button.y, nx, ny);
                     }
-                    ByteWriter bw;
-                    bw.write_u8(map_sdl_button(ev.button.button));
-                    bw.write_u8(is_down ? 1 : 0);
-                    bw.write_f32(nx);
-                    bw.write_f32(ny);
-                    tcp_ch.send_msg(TcpMsgType::INPUT_MOUSE_BUTTON, bw.data());
+                    mouse_buttons.update(map_sdl_button(ev.button.button), is_down, nx, ny, send_button);
                     break;
                 }
                 case SDL_EVENT_MOUSE_WHEEL: {
@@ -1766,123 +1768,23 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             }
         }
 
-        if (got_frame && df.width > 0 && df.height > 0) {
-            SDL_PixelFormat want_fmt = SDL_PIXELFORMAT_IYUV;
-            if (df.is_nv12) {
-                want_fmt = (df.color_depth == ColorDepth::BIT10_HDR)
-                               ? SDL_PIXELFORMAT_P010
-                               : SDL_PIXELFORMAT_NV12;
-            } else if (df.chroma == ChromaFormat::YUV444) {
-                want_fmt = SDL_PIXELFORMAT_RGBA32;
+        if (got_frame) {
+            const bool uploaded = video.update(ren, df);
+            if (!uploaded && !upload_failed) {
+                set_client_status(state, "Video upload failed. Keeping the last valid picture.");
+                std::cerr << "[Video] Texture upload failed: " << SDL_GetError() << "\n";
             }
-
-            if (!tex || tex_w != df.width || tex_h != df.height || tex_fmt != want_fmt) {
-                if (tex) SDL_DestroyTexture(tex);
-                auto make_stream_tex = [&](SDL_PixelFormat pfmt) -> SDL_Texture* {
-                    SDL_PropertiesID tprops = SDL_CreateProperties();
-                    if (!tprops) {
-                        return SDL_CreateTexture(ren, pfmt, SDL_TEXTUREACCESS_STREAMING,
-                                                 static_cast<int>(df.width), static_cast<int>(df.height));
-                    }
-                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER, static_cast<Sint64>(pfmt));
-                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
-                                          static_cast<Sint64>(SDL_TEXTUREACCESS_STREAMING));
-                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, static_cast<Sint64>(df.width));
-                    SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, static_cast<Sint64>(df.height));
-                    if (pfmt == SDL_PIXELFORMAT_P010) {
-                        SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                                              static_cast<Sint64>(SDL_COLORSPACE_HDR10));
-                    } else if (pfmt == SDL_PIXELFORMAT_NV12 || pfmt == SDL_PIXELFORMAT_IYUV) {
-                        SDL_SetNumberProperty(tprops, SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                                              static_cast<Sint64>(SDL_COLORSPACE_BT709_LIMITED));
-                    }
-                    SDL_Texture* t = SDL_CreateTextureWithProperties(ren, tprops);
-                    SDL_DestroyProperties(tprops);
-                    if (!t) {
-                        t = SDL_CreateTexture(ren, pfmt, SDL_TEXTUREACCESS_STREAMING,
-                                              static_cast<int>(df.width), static_cast<int>(df.height));
-                    }
-                    return t;
-                };
-                tex = make_stream_tex(want_fmt);
-                if (!tex && want_fmt == SDL_PIXELFORMAT_P010) {
-                    want_fmt = SDL_PIXELFORMAT_RGBA32;
-                    tex = make_stream_tex(want_fmt);
-                }
-                tex_w = df.width;
-                tex_h = df.height;
-                tex_fmt = want_fmt;
-            }
-            if (tex) {
-                if (tex_fmt == SDL_PIXELFORMAT_NV12 || tex_fmt == SDL_PIXELFORMAT_P010) {
-                    SDL_UpdateNVTexture(tex, nullptr,
-                                        df.y.data(), static_cast<int>(df.y_stride),
-                                        df.u.data(), static_cast<int>(df.u_stride));
-                } else if (tex_fmt == SDL_PIXELFORMAT_IYUV) {
-                    SDL_UpdateYUVTexture(tex, nullptr,
-                                         df.y.data(), static_cast<int>(df.y_stride),
-                                         df.u.data(), static_cast<int>(df.u_stride),
-                                         df.v.data(), static_cast<int>(df.v_stride));
-                } else if (tex_fmt == SDL_PIXELFORMAT_RGBA32 && df.chroma == ChromaFormat::YUV444) {
-                    if (!yuv444_sws || yuv444_sws_w != df.width || yuv444_sws_h != df.height) {
-                        if (yuv444_sws) sws_freeContext(yuv444_sws);
-                        yuv444_sws = sws_getContext(
-                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_YUV444P,
-                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_RGBA,
-                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-                        if (yuv444_sws) {
-                            const int* coeffs = sws_getCoefficients(SWS_CS_ITU709);
-                            sws_setColorspaceDetails(yuv444_sws, coeffs, 0, coeffs, 1, 0, 1 << 16, 1 << 16);
-                        }
-                        yuv444_sws_w = df.width;
-                        yuv444_sws_h = df.height;
-                    }
-                    rgba_444_scratch.resize(static_cast<size_t>(df.width) * df.height * 4u);
-                    if (yuv444_sws) {
-                        const uint8_t* src_slices[4] = {df.y.data(), df.u.data(), df.v.data(), nullptr};
-                        int src_strides[4] = {static_cast<int>(df.y_stride),
-                                              static_cast<int>(df.u_stride),
-                                              static_cast<int>(df.v_stride), 0};
-                        uint8_t* dst_slices[4] = {rgba_444_scratch.data(), nullptr, nullptr, nullptr};
-                        int dst_strides[4] = {static_cast<int>(df.width * 4u), 0, 0, 0};
-                        sws_scale(yuv444_sws, src_slices, src_strides, 0,
-                                  static_cast<int>(df.height), dst_slices, dst_strides);
-                    }
-                    SDL_UpdateTexture(tex, nullptr, rgba_444_scratch.data(), static_cast<int>(df.width * 4u));
-                } else if (tex_fmt == SDL_PIXELFORMAT_RGBA32 &&
-                           df.color_depth == ColorDepth::BIT10_HDR && df.is_nv12) {
-                    if (!p010_sws || p010_sws_w != df.width || p010_sws_h != df.height) {
-                        if (p010_sws) sws_freeContext(p010_sws);
-                        p010_sws = sws_getContext(
-                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_P010LE,
-                            static_cast<int>(df.width), static_cast<int>(df.height), AV_PIX_FMT_RGBA,
-                            SWS_FAST_BILINEAR, nullptr, nullptr, nullptr);
-                        if (p010_sws) {
-                            const int* coeffs = sws_getCoefficients(SWS_CS_BT2020);
-                            sws_setColorspaceDetails(p010_sws, coeffs, 0, coeffs, 1, 0, 1 << 16, 1 << 16);
-                        }
-                        p010_sws_w = df.width;
-                        p010_sws_h = df.height;
-                    }
-                    rgba_444_scratch.resize(static_cast<size_t>(df.width) * df.height * 4u);
-                    if (p010_sws) {
-                        const uint8_t* src_slices[4] = {df.y.data(), df.u.data(), nullptr, nullptr};
-                        int src_strides[4] = {static_cast<int>(df.y_stride),
-                                              static_cast<int>(df.u_stride), 0, 0};
-                        uint8_t* dst_slices[4] = {rgba_444_scratch.data(), nullptr, nullptr, nullptr};
-                        int dst_strides[4] = {static_cast<int>(df.width * 4u), 0, 0, 0};
-                        sws_scale(p010_sws, src_slices, src_strides, 0,
-                                  static_cast<int>(df.height), dst_slices, dst_strides);
-                    }
-                    SDL_UpdateTexture(tex, nullptr, rgba_444_scratch.data(), static_cast<int>(df.width * 4u));
-                }
-            }
+            upload_failed = !uploaded;
+            got_frame = uploaded;
         }
+        SDL_Texture* tex = video.get();
+        const uint32_t tex_w = tex ? tex->w : 0;
+        const uint32_t tex_h = tex ? tex->h : 0;
 
         // Render
         int out_w = 1, out_h = 1;
         SDL_GetRenderOutputSize(ren, &out_w, &out_h);
-        SDL_SetRenderDrawColor(ren, 10, 12, 18, 255);
+        SDL_SetRenderDrawColor(ren, 9, 14, 25, 255);
         SDL_RenderClear(ren);
 
         if (tex && tex_w > 0 && tex_h > 0) {
@@ -1902,7 +1804,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             SDL_RenderTexture(ren, tex, nullptr, &video_dst);
         }
 
-        // Render Coral-Obsidian Movable/Collapsible HUD Pill or Floating Favicon Bubble
+        // Session controls and floating status icon
         {
             SDL_GetWindowSize(win, &win_w, &win_h);
             float cw = static_cast<float>(std::max(1, win_w));
@@ -1925,17 +1827,17 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
             bool toast_active = !st_txt.empty() &&
                 (std::chrono::steady_clock::now() - st_ts < std::chrono::milliseconds(3500));
 
-            constexpr SDL_FColor kColBg         = rgba_f(17, 23, 34, 235);
-            constexpr SDL_FColor kColBgDark     = rgba_f(10, 12, 18, 255);
-            constexpr SDL_FColor kColBorder     = rgba_f(255, 255, 255, 36);
-            constexpr SDL_FColor kColCoral      = rgba_f(233, 83, 79, 255);
-            constexpr SDL_FColor kColCoralGlow  = rgba_f(244, 162, 132, 210);
-            constexpr SDL_FColor kColEmerald    = rgba_f(52, 211, 153, 255);
-            constexpr SDL_FColor kColBtn        = rgba_f(28, 36, 52, 230);
-            constexpr SDL_FColor kColBtnHover   = rgba_f(42, 54, 76, 245);
-            constexpr SDL_FColor kColDanger     = rgba_f(153, 27, 27, 230);
-            constexpr SDL_FColor kColText       = rgba_f(248, 250, 252, 255);
-            constexpr SDL_FColor kColMuted      = rgba_f(135, 149, 170, 255);
+            constexpr auto kColBg       = rgba_f(19, 31, 50, 246);
+            constexpr auto kColBgDark   = rgba_f(9, 14, 25);
+            constexpr auto kColBorder   = rgba_f(65, 86, 117, 215);
+            constexpr auto kColMint     = rgba_f(81, 228, 204);
+            constexpr auto kColIris     = rgba_f(164, 154, 255);
+            constexpr auto kColBtn      = rgba_f(34, 50, 74);
+            constexpr auto kColBtnHover = rgba_f(52, 70, 99);
+            constexpr auto kColDanger   = rgba_f(85, 38, 55);
+            constexpr auto kColCoral    = rgba_f(255, 138, 128);
+            constexpr auto kColText     = rgba_f(241, 247, 255);
+            constexpr auto kColMuted    = rgba_f(155, 173, 202);
 
             SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND);
 
@@ -1943,7 +1845,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 bool hi = hovered_hud_area || hud_dragging;
                 draw_filled_rounded_rect(ren, hud_rect, 11.0f, kColBg);
                 draw_stroked_rounded_rect(ren, hud_rect, 11.0f, hi ? 1.75f : 1.1f,
-                                          hi ? kColCoralGlow : kColBorder);
+                                          hi ? kColIris : kColBorder);
 
                 SDL_FRect icon_dst{hud_rect.x + 3.0f, hud_rect.y + 3.0f,
                                    hud_rect.w - 6.0f, hud_rect.h - 6.0f};
@@ -1951,17 +1853,18 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     SDL_SetTextureAlphaMod(favicon_tex, hi ? 255 : 225);
                     SDL_RenderTexture(ren, favicon_tex, nullptr, &icon_dst);
                 } else {
-                    draw_filled_rounded_rect(ren, icon_dst, 8.0f, kColCoral);
+                    draw_filled_rounded_rect(ren, icon_dst, 8.0f, kColMint);
                 }
 
                 draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 5.2f, kColBgDark);
                 draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 3.6f,
-                                   relative_mouse ? kColCoral : kColEmerald);
+                                   relative_mouse ? kColIris : kColMint);
 
                 if (hovered_hud_area && !hud_dragging && !toast_active && !relative_mouse) {
                     char tip_buf[128];
                     std::snprintf(tip_buf, sizeof(tip_buf),
-                                  "%u FPS | %.1fms | Click: Menu | Drag: Move",
+                                  cw < 430.0f ? "%u FPS  %.1f ms"
+                                              : "%u FPS  %.1f ms  /  Click to open, drag to move",
                                   cfps, static_cast<double>(rtt) / 1000.0);
                     float tip_w = static_cast<float>(std::strlen(tip_buf)) * 8.0f + 24.0f;
                     float tip_x = std::clamp(
@@ -1977,14 +1880,14 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     SDL_RenderDebugText(ren, tr.x + 12.0f, tr.y + 7.0f, tip_buf);
                 }
             } else {
-                draw_filled_rounded_rect(ren, hud_rect, kHudPillH * 0.5f, kColBg);
-                draw_stroked_rounded_rect(ren, hud_rect, kHudPillH * 0.5f,
+                draw_filled_rounded_rect(ren, hud_rect, 14.0f, kColBg);
+                draw_stroked_rounded_rect(ren, hud_rect, 14.0f,
                                           hud_dragging ? 1.5f : 1.0f,
-                                          hud_dragging ? kColCoralGlow : kColBorder);
+                                          hud_dragging ? kColIris : kColBorder);
 
                 // 6-dot vertical drag grip
                 for (int row = 0; row < 3; ++row) {
-                    float gy = hud_rect.y + 13.0f + static_cast<float>(row) * 6.0f;
+                    float gy = hud_rect.y + kHudPillH * 0.5f + static_cast<float>(row - 1) * 6.0f;
                     for (int col = 0; col < 2; ++col) {
                         float gx = hud_grip_x + static_cast<float>(col) * 4.5f;
                         draw_filled_circle(ren, gx, gy, 1.2f, kColMuted);
@@ -1993,16 +1896,20 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
 
                 // Live status dot
                 draw_filled_circle(ren, hud_dot_pt.x, hud_dot_pt.y, 3.5f,
-                                   relative_mouse ? kColCoral : kColEmerald);
+                                   relative_mouse ? kColIris : kColMint);
 
                 if (hud_telem_rect.w >= 40.0f) {
                     uint32_t sw = tex_w;
                     uint32_t sh = tex_h;
                     char telem_buf[96];
-                    if (hud_telem_rect.w >= 210.0f && sw > 0 && sh > 0) {
+                    if (hud_telem_rect.w >= 232.0f && sw > 0 && sh > 0) {
                         std::snprintf(telem_buf, sizeof(telem_buf),
                                       "%u FPS | %.1fms | %ux%u",
                                       cfps, static_cast<double>(rtt) / 1000.0, sw, sh);
+                    } else if (hud_telem_rect.w < 104.0f) {
+                        std::snprintf(telem_buf, sizeof(telem_buf), "%u FPS", cfps);
+                    } else if (hud_telem_rect.w < 136.0f) {
+                        std::snprintf(telem_buf, sizeof(telem_buf), "%uFPS %.1fms", cfps, rtt / 1000.0);
                     } else {
                         std::snprintf(telem_buf, sizeof(telem_buf),
                                       "%u FPS | %.1fms",
@@ -2030,33 +1937,33 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                             SDL_SetTextureAlphaMod(favicon_tex, 255);
                             SDL_RenderTexture(ren, favicon_tex, nullptr, &ir);
                         } else {
-                            draw_filled_rounded_rect(ren, ir, 7.0f, kColCoral);
+                            draw_filled_rounded_rect(ren, ir, 7.0f, kColMint);
                         }
                         if (hovered_hud_btn == kHudBtnFavicon) {
-                            draw_stroked_rounded_rect(ren, b.rect, 8.0f, 1.4f, kColCoralGlow);
+                            draw_stroked_rounded_rect(ren, b.rect, 8.0f, 1.4f, kColIris);
                         }
                         continue;
                     }
 
                     SDL_FColor fill = kColBtn;
-                    if (b.active) fill = kColCoral;
+                    if (b.active) fill = kColMint;
                     else if (b.danger) fill = (hovered_hud_btn == b.id) ? kColCoral : kColDanger;
                     else if (hovered_hud_btn == b.id) fill = kColBtnHover;
 
-                    draw_filled_rounded_rect(ren, b.rect, 11.0f, fill);
-                    draw_stroked_rounded_rect(ren, b.rect, 11.0f, 0.75f, kColBorder);
+                    draw_filled_rounded_rect(ren, b.rect, 8.0f, fill);
+                    const bool dark_label = b.active || (b.danger && hovered_hud_btn == b.id);
+                    const auto ink = dark_label ? kColBgDark : (b.danger ? kColCoral : kColText);
+                    SDL_SetRenderDrawColorFloat(ren, ink.r, ink.g, ink.b, ink.a);
 
                     if (b.id == kHudBtnMinimize) {
                         SDL_FRect dash{b.rect.x + (b.rect.w - 10.0f) * 0.5f,
                                        b.rect.y + (b.rect.h - 2.0f) * 0.5f,
                                        10.0f, 2.0f};
-                        SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
                         SDL_RenderFillRect(ren, &dash);
                     } else if (!b.label.empty()) {
                         float lw = static_cast<float>(b.label.size()) * 8.0f;
                         float lx = b.rect.x + (b.rect.w - lw) * 0.5f;
                         float ly = b.rect.y + (b.rect.h - 8.0f) * 0.5f;
-                        SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, kColText.a);
                         SDL_RenderDebugText(ren, lx, ly, b.label.c_str());
                     }
                 }
@@ -2078,7 +1985,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 std::string shown = (st_txt.size() > max_chars && max_chars >= 4)
                     ? (st_txt.substr(0, max_chars - 3) + "...")
                     : st_txt.substr(0, std::min(st_txt.size(), max_chars));
-                SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, kColEmerald.a);
+                SDL_SetRenderDrawColorFloat(ren, kColMint.r, kColMint.g, kColMint.b, kColMint.a);
                 SDL_RenderDebugText(ren, tx + (tw - static_cast<float>(shown.size()) * 8.0f) * 0.5f,
                                     ty + 7.0f, shown.c_str());
             }
@@ -2107,36 +2014,49 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                     s_mic = state.mic_active;
                     s_netpath = net_path_label;
                 }
-                SDL_FRect ov{14.0f, std::max(14.0f, ch - 160.0f), 544.0f, 146.0f};
-                draw_filled_rounded_rect(ren, ov, 12.0f, rgba_f(11, 14, 21, 224));
-                draw_stroked_rounded_rect(ren, ov, 12.0f, 1.1f, kColCoral);
+                const float panel_w = std::clamp(cw - 28.0f, 100.0f, 600.0f);
+                const bool narrow = panel_w < 544.0f;
+                const float panel_h = narrow ? 164.0f : 146.0f;
+                SDL_FRect ov{14.0f, std::max(14.0f, ch - panel_h - 14.0f), panel_w, panel_h};
+                draw_filled_rounded_rect(ren, ov, 12.0f, rgba_f(9, 14, 25, 242));
+                draw_stroked_rounded_rect(ren, ov, 12.0f, 1.1f, kColBorder);
 
+                float line_y = ov.y + 10.0f;
+                const size_t limit = static_cast<size_t>((ov.w - 24.0f) / 8.0f);
+                auto line = [&](SDL_FColor color, const char* format, auto... values) {
+                    char text[160];
+                    std::snprintf(text, sizeof(text), format, values...);
+                    if (std::strlen(text) > limit) std::memcpy(text + limit - 3, "...", 4);
+                    SDL_SetRenderDrawColorFloat(ren, color.r, color.g, color.b, color.a);
+                    SDL_RenderDebugText(ren, ov.x + 12.0f, line_y, text);
+                    line_y += 18.0f;
+                };
                 const char* mic_tag = ptt_mode.load()
                                           ? (ptt_held.load() ? "PTT*" : "PTT")
                                           : (s_mic ? "ON" : "OFF");
-                char l1[160], l2[160], l3[160], l4[160];
-                std::snprintf(l1, sizeof(l1), "RAGUDESK v2.0 TELEMETRY (Ctrl+Alt+O)  %u FPS %ux%u [%s | %s]",
-                              s_fps, tex_w, tex_h, opts.smooth_pacing ? "Smooth" : "MinLat", s_netpath.c_str());
-                std::snprintf(l2, sizeof(l2), "Pipeline: %s -> %s -> SDL(%s)%s",
-                              s_ename.c_str(), s_dname.c_str(), s_rname.c_str(),
-                              s_zc ? " [DMA-BUF 0-Copy]" : "");
-                std::snprintf(l3, sizeof(l3), "Lat(ms): Cap %.1f | Enc %.1f | RTT %.1f (J %.1f) | Dec %.1f | Ren %.1f",
-                              s_cap / 1000.0, s_enc / 1000.0, s_rtt / 1000.0,
-                              s_jit / 1000.0, s_dec / 1000.0, last_render_us / 1000.0);
-                std::snprintf(l4, sizeof(l4), "Net: Loss %.1f%% | FEC %llu | ABR %.1fM | %s | MIC:%s",
-                              s_loss / 10.0, static_cast<unsigned long long>(s_fec),
-                              s_abr / 1000.0, s_acodec.c_str(), mic_tag);
+                if (narrow) {
+                    line(kColIris, "%u FPS  %ux%u  %s", s_fps, tex_w, tex_h, s_netpath.c_str());
+                    line(kColText, "%s > %s", s_ename.c_str(), s_dname.c_str());
+                    line(kColText, "Cap %.1f  Enc %.1f  RTT %.1f ms",
+                         s_cap / 1000.0, s_enc / 1000.0, s_rtt / 1000.0);
+                    line(kColText, "Jit %.1f  Dec %.1f  Draw %.1f ms",
+                         s_jit / 1000.0, s_dec / 1000.0, last_render_us / 1000.0);
+                    line(kColMint, "Loss %.1f%%  FEC %llu  ABR %.1fM", s_loss / 10.0,
+                         static_cast<unsigned long long>(s_fec), s_abr / 1000.0);
+                } else {
+                    line(kColIris, "RaguDesk   %u FPS   %ux%u   %s   %s", s_fps, tex_w, tex_h,
+                         opts.smooth_pacing ? "Smooth" : "MinLat", s_netpath.c_str());
+                    line(kColText, "%s  >  %s  >  SDL %s%s", s_ename.c_str(), s_dname.c_str(),
+                         s_rname.c_str(), s_zc ? " [DMA-BUF]" : "");
+                    line(kColText, "ms  Cap %.1f  Enc %.1f  RTT %.1f  Jit %.1f  Dec %.1f  Draw %.1f",
+                         s_cap / 1000.0, s_enc / 1000.0, s_rtt / 1000.0, s_jit / 1000.0,
+                         s_dec / 1000.0, last_render_us / 1000.0);
+                    line(kColMint, "Loss %.1f%%   FEC %llu   ABR %.1fM   %s   Mic %s", s_loss / 10.0,
+                         static_cast<unsigned long long>(s_fec), s_abr / 1000.0, s_acodec.c_str(), mic_tag);
+                }
 
-                SDL_SetRenderDrawColorFloat(ren, kColCoralGlow.r, kColCoralGlow.g, kColCoralGlow.b, 1.0f);
-                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 10.0f, l1);
-                SDL_SetRenderDrawColorFloat(ren, kColText.r, kColText.g, kColText.b, 1.0f);
-                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 28.0f, l2);
-                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 46.0f, l3);
-                SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, 1.0f);
-                SDL_RenderDebugText(ren, ov.x + 12.0f, ov.y + 64.0f, l4);
-
-                SDL_FRect sp{ov.x + 12.0f, ov.y + 84.0f, ov.w - 24.0f, 50.0f};
-                draw_filled_rounded_rect(ren, sp, 7.0f, rgba_f(17, 23, 34, 210));
+                SDL_FRect sp{ov.x + 12.0f, line_y + 2.0f, ov.w - 24.0f, 50.0f};
+                draw_filled_rounded_rect(ren, sp, 7.0f, kColBg);
                 draw_stroked_rounded_rect(ren, sp, 7.0f, 0.8f, rgba_f(255, 255, 255, 28));
 
                 float max_ms = 20.0f;
@@ -2149,7 +2069,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                 // 16.6ms (60 FPS budget) baseline guide inside sparkline
                 float y60 = sp.y + sp.h - 4.0f - (16.6f / max_ms) * (sp.h - 8.0f);
                 if (y60 > sp.y + 3.0f && y60 < sp.y + sp.h - 3.0f) {
-                    SDL_SetRenderDrawColorFloat(ren, kColEmerald.r, kColEmerald.g, kColEmerald.b, 0.28f);
+                    SDL_SetRenderDrawColorFloat(ren, kColMint.r, kColMint.g, kColMint.b, 0.28f);
                     SDL_RenderLine(ren, sp.x + 4.0f, y60, sp.x + sp.w - 4.0f, y60);
                 }
 
@@ -2166,9 +2086,9 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
                         float y1 = sp.y + sp.h - 4.0f - (v1 / max_ms) * inner_h;
                         bool healthy = (v1 <= 16.6f);
                         SDL_SetRenderDrawColorFloat(ren,
-                                                    healthy ? kColEmerald.r : kColCoralGlow.r,
-                                                    healthy ? kColEmerald.g : kColCoralGlow.g,
-                                                    healthy ? kColEmerald.b : kColCoralGlow.b,
+                                                    healthy ? kColMint.r : kColIris.r,
+                                                    healthy ? kColMint.g : kColIris.g,
+                                                    healthy ? kColMint.b : kColIris.b,
                                                     0.95f);
                         SDL_RenderLine(ren, x0, y0, x1, y1);
                     }
@@ -2218,14 +2138,12 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     mic_thread.join();
     if (audio_ok) audio_out.close();
 
-    if (yuv444_sws) sws_freeContext(yuv444_sws);
-    if (p010_sws) sws_freeContext(p010_sws);
+    video.reset();
     if (cur_pointer) SDL_DestroyCursor(cur_pointer);
     if (cur_move) SDL_DestroyCursor(cur_move);
     if (cur_default) SDL_DestroyCursor(cur_default);
     if (active_cursor) SDL_DestroyCursor(active_cursor);
     if (favicon_tex) SDL_DestroyTexture(favicon_tex);
-    if (tex) SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
     SDL_DestroyWindow(win);
     SDL_Quit();

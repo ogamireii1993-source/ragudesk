@@ -2,9 +2,10 @@
 
 #include "../interfaces.hpp"
 
+#include <CoreVideo/CoreVideo.h>
+
 #include <atomic>
 #include <chrono>
-#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -20,35 +21,30 @@ public:
 
     std::vector<RemoteDisplayInfo> list_displays() override;
     bool select_display(uint16_t index) override;
+    void end_session() override;
     bool capture_frame(CapturedFrame& out_frame) override;
     bool query_cursor(CursorImage& out_cursor, uint32_t& last_serial) override;
     void set_privacy_mode(bool enabled) override;
 
-    void on_new_bgra_frame(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t stride);
+    void on_new_pixel_buffer(CVPixelBufferRef buffer);
 
 private:
-    void start_sc_stream(uint32_t display_id, uint32_t w, uint32_t h);
+    bool start_sc_stream(uint32_t display_id, uint32_t w, uint32_t h);
     void stop_sc_stream();
 
     std::mutex mu_;
     std::vector<RemoteDisplayInfo> displays_;
     std::vector<uint32_t> display_ids_;
-    uint16_t selected_idx_ = 0;
 
-    std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
     std::mutex sc_mu_;
     void* sc_stream_ = nullptr;   // SCStream* bridged retained
     void* sc_delegate_ = nullptr; // NDSCOutput* bridged retained
     void* sc_queue_ = nullptr;    // dispatch_queue_t bridged retained
 
     std::mutex frame_mu_;
-    std::vector<uint8_t> frame_buf_;
-    std::vector<uint8_t> out_copy_;
-    uint32_t frame_w_ = 0;
-    uint32_t frame_h_ = 0;
-    uint32_t frame_stride_ = 0;
+    CVPixelBufferRef latest_ = nullptr; // ScreenCaptureKit callback owns this retain.
+    CVPixelBufferRef in_use_ = nullptr; // Host thread holds this until its next capture.
     uint64_t frame_ts_us_ = 0;
-    bool has_frame_ = false;
 };
 
 class MacInputInjector : public IInputInjector {

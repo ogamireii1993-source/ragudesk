@@ -1,4 +1,5 @@
 #include "win_mf_encoder.hpp"
+#include "win_video_pixels.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -206,85 +207,22 @@ void scan_av1_obus(const uint8_t* data, size_t len,
     }
 }
 
-void bgra_to_nv12_bt709(const uint8_t* bgra, uint32_t src_stride,
-                        uint32_t width, uint32_t height,
-                        uint8_t* dst_nv12) {
-    uint8_t* y_plane = dst_nv12;
-    uint8_t* uv_plane = dst_nv12 + static_cast<size_t>(width) * height;
-
-    for (uint32_t y = 0; y + 1 < height; y += 2) {
-        const uint8_t* row0 = bgra + static_cast<size_t>(y) * src_stride;
-        const uint8_t* row1 = row0 + src_stride;
-        uint8_t* y_dst0 = y_plane + static_cast<size_t>(y) * width;
-        uint8_t* y_dst1 = y_dst0 + width;
-        uint8_t* uv_dst = uv_plane + static_cast<size_t>(y / 2) * width;
-
-        for (uint32_t x = 0; x + 1 < width; x += 2) {
-            const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4u;
-            const uint8_t* p01 = p00 + 4u;
-            const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4u;
-            const uint8_t* p11 = p10 + 4u;
-
-            y_dst0[x + 0] = static_cast<uint8_t>(((47 * p00[2] + 157 * p00[1] + 16 * p00[0] + 128) >> 8) + 16);
-            y_dst0[x + 1] = static_cast<uint8_t>(((47 * p01[2] + 157 * p01[1] + 16 * p01[0] + 128) >> 8) + 16);
-            y_dst1[x + 0] = static_cast<uint8_t>(((47 * p10[2] + 157 * p10[1] + 16 * p10[0] + 128) >> 8) + 16);
-            y_dst1[x + 1] = static_cast<uint8_t>(((47 * p11[2] + 157 * p11[1] + 16 * p11[0] + 128) >> 8) + 16);
-
-            int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-            int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
-            int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
-            uv_dst[x + 0] = static_cast<uint8_t>(((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128);
-            uv_dst[x + 1] = static_cast<uint8_t>(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
-        }
-    }
-}
-
-void bgra_to_p010_bt709(const uint8_t* bgra, uint32_t src_stride,
-                        uint32_t width, uint32_t height,
-                        uint8_t* dst_p010) {
-    auto* y_plane = reinterpret_cast<uint16_t*>(dst_p010);
-    auto* uv_plane = reinterpret_cast<uint16_t*>(dst_p010 + static_cast<size_t>(width) * height * 2u);
-
-    auto pack10 = [](int v8, int off) -> uint16_t {
-        int c = std::clamp(v8, 0, 255);
-        int v10 = (c << 2) | (c >> 6);
-        (void)off;
-        return static_cast<uint16_t>((v10 & 0x3FF) << 6);
+// DXGI capture supplies SDR BGRA. Request matching metadata on both sides
+// of the transform, falling back to the driver's original type if necessary.
+bool set_video_type(IMFTransform* mft, DWORD stream, IMFMediaType* type, bool input) {
+    auto negotiate = [&]() {
+        return input ? mft->SetInputType(stream, type, 0) : mft->SetOutputType(stream, type, 0);
     };
-    (void)pack10;
-
-    for (uint32_t y = 0; y + 1 < height; y += 2) {
-        const uint8_t* row0 = bgra + static_cast<size_t>(y) * src_stride;
-        const uint8_t* row1 = row0 + src_stride;
-        uint16_t* y_dst0 = y_plane + static_cast<size_t>(y) * width;
-        uint16_t* y_dst1 = y_dst0 + width;
-        uint16_t* uv_dst = uv_plane + static_cast<size_t>(y / 2) * width;
-
-        for (uint32_t x = 0; x + 1 < width; x += 2) {
-            const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4u;
-            const uint8_t* p01 = p00 + 4u;
-            const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4u;
-            const uint8_t* p11 = p10 + 4u;
-
-            auto y10 = [](const uint8_t* p) -> uint16_t {
-                int y8 = ((47 * p[2] + 157 * p[1] + 16 * p[0] + 128) >> 8) + 16;
-                int v10 = std::clamp(y8 << 2, 64, 940);
-                return static_cast<uint16_t>(v10 << 6);
-            };
-            y_dst0[x + 0] = y10(p00);
-            y_dst0[x + 1] = y10(p01);
-            y_dst1[x + 0] = y10(p10);
-            y_dst1[x + 1] = y10(p11);
-
-            int b = (p00[0] + p01[0] + p10[0] + p11[0] + 2) >> 2;
-            int g = (p00[1] + p01[1] + p10[1] + p11[1] + 2) >> 2;
-            int r = (p00[2] + p01[2] + p10[2] + p11[2] + 2) >> 2;
-            int u8 = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
-            int v8 = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-            uv_dst[x + 0] = static_cast<uint16_t>(std::clamp(u8 << 2, 64, 960) << 6);
-            uv_dst[x + 1] = static_cast<uint16_t>(std::clamp(v8 << 2, 64, 960) << 6);
-        }
-    }
+    type->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+    type->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
+    type->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    type->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+    if (SUCCEEDED(negotiate())) return true;
+    type->DeleteItem(MF_MT_YUV_MATRIX);
+    type->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+    type->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+    type->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+    return SUCCEEDED(negotiate());
 }
 
 } // namespace
@@ -500,10 +438,10 @@ struct WinMfEncoder::Impl {
             out_mt->SetUINT32(MF_MT_MPEG2_PROFILE, prof);
         }
 
-        if (FAILED(cand->SetOutputType(oid, out_mt.Get(), 0))) {
+        if (!set_video_type(cand.Get(), oid, out_mt.Get(), false)) {
             // Retry without explicit profile in case driver rejects profile attribute
             out_mt->DeleteItem(MF_MT_MPEG2_PROFILE);
-            if (FAILED(cand->SetOutputType(oid, out_mt.Get(), 0))) {
+            if (!set_video_type(cand.Get(), oid, out_mt.Get(), false)) {
                 cand.Reset();
                 act->ShutdownObject();
                 return false;
@@ -524,7 +462,7 @@ struct WinMfEncoder::Impl {
         MFSetAttributeRatio(in_mt.Get(), MF_MT_FRAME_RATE, target_fps, 1);
         MFSetAttributeRatio(in_mt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
-        if (FAILED(cand->SetInputType(iid, in_mt.Get(), 0))) {
+        if (!set_video_type(cand.Get(), iid, in_mt.Get(), true)) {
             // Negotiate via GetInputAvailableType for preferred subtype
             bool matched = false;
             for (DWORD idx = 0;; ++idx) {
@@ -822,7 +760,8 @@ VideoCodec WinMfEncoder::codec() const {
 bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     ensure_thread_com();
     std::lock_guard<std::mutex> lk(impl_->mu);
-    if (!impl_->mft || !frame.bgra_data || frame.width < impl_->width || frame.height < impl_->height) {
+    if (!impl_->mft || !frame.bgra_data || frame.stride < impl_->width * 4u ||
+        frame.width < impl_->width || frame.height < impl_->height) {
         return false;
     }
 
@@ -839,9 +778,10 @@ bool WinMfEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
         return false;
     }
     if (impl_->use_p010) {
-        bgra_to_p010_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
+        win_pixels::bgra_to_420_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height,
+                                     reinterpret_cast<uint16_t*>(dst));
     } else {
-        bgra_to_nv12_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
+        win_pixels::bgra_to_420_bt709(frame.bgra_data, frame.stride, impl_->width, impl_->height, dst);
     }
     in_mbuf->Unlock();
     in_mbuf->SetCurrentLength(in_bytes);

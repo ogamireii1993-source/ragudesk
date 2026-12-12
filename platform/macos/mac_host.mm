@@ -1,4 +1,5 @@
 #import "mac_host.hpp"
+#import "mac_strings.hpp"
 #include "../../core/keycodes.hpp"
 #include "../../core/session.hpp"
 
@@ -15,19 +16,6 @@
 #include <dispatch/dispatch.h>
 
 namespace {
-NSString* safe_nsstring(const std::string& s) {
-    if (s.empty()) return @"";
-    NSString* str = [[NSString alloc] initWithBytes:s.data()
-                                             length:s.size()
-                                           encoding:NSUTF8StringEncoding];
-    if (!str) {
-        str = [[NSString alloc] initWithBytes:s.data()
-                                       length:s.size()
-                                     encoding:NSISOLatin1StringEncoding];
-    }
-    return str ?: @"";
-}
-
 CGEventFlags modifiers_to_cgflags(uint16_t modifiers) {
     CGEventFlags flags = 0;
     if (modifiers & (novadesk::MOD_LSHIFT | novadesk::MOD_RSHIFT)) flags |= kCGEventFlagMaskShift;
@@ -63,17 +51,18 @@ API_AVAILABLE(macos(12.3))
     (void)stream;
     novadesk::MacScreenCapture* owner = _owner.load(std::memory_order_acquire);
     if (type != SCStreamOutputTypeScreen || !owner || !sampleBuffer) return;
-    CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!img) return;
-    CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
-    const uint8_t* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(img));
-    uint32_t w = static_cast<uint32_t>(CVPixelBufferGetWidth(img));
-    uint32_t h = static_cast<uint32_t>(CVPixelBufferGetHeight(img));
-    uint32_t stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRow(img));
-    if (base && w > 0 && h > 0) {
-        owner->on_new_bgra_frame(base, w, h, stride);
+    if (!CMSampleBufferIsValid(sampleBuffer) || !CMSampleBufferDataIsReady(sampleBuffer)) return;
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        NSDictionary* info = (__bridge NSDictionary*)CFArrayGetValueAtIndex(attachments, 0);
+        NSNumber* status = info[SCStreamFrameInfoStatus];
+        if (status && status.integerValue != SCFrameStatusComplete) return;
     }
-    CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!img || CVPixelBufferGetPixelFormatType(img) != kCVPixelFormatType_32BGRA) return;
+    const size_t width = CVPixelBufferGetWidth(img);
+    if (!width || !CVPixelBufferGetHeight(img) || CVPixelBufferGetBytesPerRow(img) < width * 4) return;
+    owner->on_new_pixel_buffer(img);
 }
 @end
 
@@ -84,8 +73,13 @@ MacScreenCapture::MacScreenCapture() {
 }
 
 MacScreenCapture::~MacScreenCapture() {
-    alive_->store(false);
+    end_session();
+}
+
+void MacScreenCapture::end_session() {
     stop_sc_stream();
+    if (in_use_) CVPixelBufferRelease(in_use_);
+    in_use_ = nullptr;
 }
 
 std::vector<RemoteDisplayInfo> MacScreenCapture::list_displays() {
@@ -127,13 +121,11 @@ bool MacScreenCapture::select_display(uint16_t index) {
         std::lock_guard<std::mutex> lk(mu_);
         if (displays_.empty()) return false;
         if (index >= displays_.size()) index = 0;
-        selected_idx_ = index;
         did = display_ids_[index];
         w = displays_[index].width;
         h = displays_[index].height;
     }
-    start_sc_stream(did, w, h);
-    return true;
+    return start_sc_stream(did, w, h);
 }
 
 void MacScreenCapture::stop_sc_stream() {
@@ -167,82 +159,99 @@ void MacScreenCapture::stop_sc_stream() {
             dispatch_sync(q, ^{});
         }
     }
+    // A newly selected display must never inherit the previous desktop.
+    std::lock_guard<std::mutex> lk(frame_mu_);
+    if (latest_) CVPixelBufferRelease(latest_);
+    latest_ = nullptr;
 }
 
-void MacScreenCapture::start_sc_stream(uint32_t display_id, uint32_t w, uint32_t h) {
+bool MacScreenCapture::start_sc_stream(uint32_t display_id, uint32_t w, uint32_t h) {
     stop_sc_stream();
-    if (!alive_->load()) return;
     if (@available(macOS 12.3, *)) {
-        auto alive = alive_;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                  onScreenWindowsOnly:YES
-                                                    completionHandler:^(SCShareableContent* content, NSError*) {
-            @autoreleasepool {
-                if (alive->load() && content) {
-                    SCDisplay* target = nil;
-                    for (SCDisplay* d in content.displays) {
-                        if (d.displayID == display_id) { target = d; break; }
-                    }
-                    if (!target && content.displays.count > 0) target = content.displays[0];
-                    if (target) {
-                        SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-                        SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
-                        cfg.width = std::max<uint32_t>(2, w & ~1u);
-                        cfg.height = std::max<uint32_t>(2, h & ~1u);
-                        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                        cfg.minimumFrameInterval = CMTimeMake(1, 60);
-                        cfg.queueDepth = 2;
-                        cfg.showsCursor = YES;
-                        cfg.scalesToFit = YES;
-
-                        NDSCOutput* del = [[NDSCOutput alloc] init];
-                        [del setOwner:this];
-                        SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
-                        dispatch_queue_t q = dispatch_queue_create("com.novadesk.sc", DISPATCH_QUEUE_SERIAL);
-                        NSError* addErr = nil;
-                        if ([stream addStreamOutput:del type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
-                            [stream startCaptureWithCompletionHandler:^(NSError*) {}];
-                            std::lock_guard<std::mutex> lk(sc_mu_);
-                            if (alive->load()) {
-                                sc_delegate_ = (__bridge_retained void*)del;
-                                sc_stream_ = (__bridge_retained void*)stream;
-                                sc_queue_ = (__bridge_retained void*)q;
-                            } else {
-                                [del detachOwner];
-                                [stream stopCaptureWithCompletionHandler:^(NSError*) {}];
-                            }
-                        } else {
-                            [del detachOwner];
-                        }
-                    }
+        @autoreleasepool {
+            // After a timeout an old completion may still run. Never capture
+            // this or install a stream from that asynchronous callback.
+            __block SCShareableContent* content = nil;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                      onScreenWindowsOnly:YES
+                                                        completionHandler:^(SCShareableContent* result, NSError*) {
+                content = result;
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC))) return false;
+            SCDisplay* target = nil;
+            for (SCDisplay* d in content.displays) {
+                if (d.displayID == display_id) {
+                    target = d;
+                    break;
                 }
             }
-            dispatch_semaphore_signal(sem);
-        }];
-        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+            if (!target) return false;
+
+            SCContentFilter* filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+            SCStreamConfiguration* cfg = [[SCStreamConfiguration alloc] init];
+            cfg.width = std::max<uint32_t>(2, w & ~1u);
+            cfg.height = std::max<uint32_t>(2, h & ~1u);
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+            cfg.colorSpaceName = kCGColorSpaceSRGB;
+            // The host paces encoding at the requested FPS. One surface may
+            // still be encoding while another awaits the next capture.
+            cfg.minimumFrameInterval = CMTimeMake(1, 144);
+            cfg.queueDepth = 4;
+            cfg.showsCursor = YES;
+            cfg.scalesToFit = YES;
+
+            NDSCOutput* del = [[NDSCOutput alloc] init];
+            SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:nil];
+            dispatch_queue_t q = dispatch_queue_create("com.novadesk.sc", DISPATCH_QUEUE_SERIAL);
+            NSError* addErr = nil;
+            if (![stream addStreamOutput:del type:SCStreamOutputTypeScreen sampleHandlerQueue:q error:&addErr]) {
+                return false;
+            }
+            [del setOwner:this];
+            __block BOOL started = NO;
+            [stream startCaptureWithCompletionHandler:^(NSError* error) {
+                started = (error == nil);
+                dispatch_semaphore_signal(sem);
+            }];
+            if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) || !started) {
+                [del detachOwner];
+                [stream stopCaptureWithCompletionHandler:^(NSError*) {}];
+                dispatch_sync(q, ^{});
+                return false;
+            }
+            std::lock_guard<std::mutex> lk(sc_mu_);
+            sc_delegate_ = (__bridge_retained void*)del;
+            sc_stream_ = (__bridge_retained void*)stream;
+            sc_queue_ = (__bridge_retained void*)q;
+            return true;
+        }
     }
+    return false;
 }
 
-void MacScreenCapture::on_new_bgra_frame(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t stride) {
+void MacScreenCapture::on_new_pixel_buffer(CVPixelBufferRef buffer) {
     std::lock_guard<std::mutex> lk(frame_mu_);
-    frame_w_ = w;
-    frame_h_ = h;
-    frame_stride_ = stride;
+    if (latest_) CVPixelBufferRelease(latest_);
+    latest_ = CVPixelBufferRetain(buffer);
     frame_ts_us_ = steady_now_us();
-    frame_buf_.assign(bgra, bgra + static_cast<size_t>(stride) * h);
-    has_frame_ = true;
 }
 
 bool MacScreenCapture::capture_frame(CapturedFrame& out_frame) {
     std::lock_guard<std::mutex> lk(frame_mu_);
-    if (!has_frame_ || frame_buf_.empty()) return false;
-    out_copy_ = frame_buf_;
-    out_frame.width = frame_w_;
-    out_frame.height = frame_h_;
-    out_frame.stride = frame_stride_;
+    if (in_use_) CVPixelBufferRelease(in_use_);
+    in_use_ = nullptr;
+    if (!latest_) return false;
+    // Hold a second reference independently of incoming captures. Idle
+    // desktops may still need a fresh keyframe in response to a client PLI.
+    in_use_ = CVPixelBufferRetain(latest_);
+    out_frame.width = static_cast<uint32_t>(CVPixelBufferGetWidth(in_use_));
+    out_frame.height = static_cast<uint32_t>(CVPixelBufferGetHeight(in_use_));
+    out_frame.stride = static_cast<uint32_t>(CVPixelBufferGetBytesPerRow(in_use_));
     out_frame.capture_ts_us = frame_ts_us_;
-    out_frame.bgra_data = out_copy_.data();
+    out_frame.bgra_data = nullptr;
+    out_frame.native_pixel_buffer = in_use_;
     return true;
 }
 
@@ -421,7 +430,7 @@ void MacClipboard::set_text(const std::string& text) {
         @autoreleasepool {
             NSPasteboard* pb = [NSPasteboard generalPasteboard];
             [pb clearContents];
-            [pb setString:safe_nsstring(copy) forType:NSPasteboardTypeString];
+            [pb setString:ragudesk_ui::safeNSString(copy) forType:NSPasteboardTypeString];
         }
     });
 }

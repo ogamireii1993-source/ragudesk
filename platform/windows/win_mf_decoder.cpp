@@ -1,4 +1,5 @@
 #include "win_mf_decoder.hpp"
+#include "win_video_pixels.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -468,6 +469,8 @@ struct WinMfDecoder::Impl {
             }
         }
 
+        const uint32_t w = width & ~1u, h = height & ~1u;
+        const uint32_t cx = crop_x & ~1u, cy = crop_y & ~1u;
         // Fast hardware DXVA D3D11 surface path
         ComPtr<IMFDXGIBuffer> dxgi_buf;
         if (using_d3d11 && dxgi_mgr && d3d_dev && d3d_ctx && dxgi_dev_handle &&
@@ -478,8 +481,9 @@ struct WinMfDecoder::Impl {
                 SUCCEEDED(dxgi_buf->GetSubresourceIndex(&subres))) {
                 D3D11_TEXTURE2D_DESC td{};
                 gpu_tex->GetDesc(&td);
-                if (td.Width >= 2 && td.Height >= 2 &&
-                    (td.Format == DXGI_FORMAT_NV12 || td.Format == DXGI_FORMAT_420_OPAQUE)) {
+                // Opaque surfaces cannot be read as a pair of NV12 planes.
+                if (td.Format == DXGI_FORMAT_NV12 && td.Width >= cx && td.Width - cx >= w &&
+                    td.Height >= cy && td.Height - cy >= h) {
                     ComPtr<ID3D11Device> locked_dev;
                     if (SUCCEEDED(dxgi_mgr->LockDevice(dxgi_dev_handle, IID_PPV_ARGS(&locked_dev), TRUE))) {
                         bool copied = false;
@@ -508,41 +512,8 @@ struct WinMfDecoder::Impl {
                             D3D11_MAPPED_SUBRESOURCE mapped{};
                             if (SUCCEEDED(d3d_ctx->Map(staging_tex.Get(), 0, D3D11_MAP_READ, 0, &mapped)) &&
                                 mapped.pData) {
-                                uint32_t eff_w = (display_w > 0 && crop_x + display_w <= td.Width)
-                                                     ? display_w
-                                                     : td.Width;
-                                uint32_t eff_h = (display_h > 0 && crop_y + display_h <= td.Height)
-                                                     ? display_h
-                                                     : td.Height;
-                                eff_w &= ~1u;
-                                eff_h &= ~1u;
-                                uint32_t uv_h = eff_h / 2u;
-                                uint32_t cx = crop_x & ~1u;
-                                uint32_t cy = crop_y & ~1u;
-                                if (eff_w >= 2 && uv_h >= 1 && mapped.RowPitch >= cx + eff_w) {
-                                    out_frame.width = eff_w;
-                                    out_frame.height = eff_h;
-                                    out_frame.is_nv12 = true;
-                                    out_frame.y_stride = eff_w;
-                                    out_frame.u_stride = eff_w;
-                                    out_frame.v_stride = 0;
-                                    out_frame.y.resize(static_cast<size_t>(eff_w) * eff_h);
-                                    out_frame.u.resize(static_cast<size_t>(eff_w) * uv_h);
-                                    out_frame.v.clear();
-
-                                    const auto* base = static_cast<const uint8_t*>(mapped.pData);
-                                    const uint8_t* y_src = base + static_cast<size_t>(cy) * mapped.RowPitch + cx;
-                                    const uint8_t* uv_src = base + static_cast<size_t>(td.Height + (cy / 2u)) * mapped.RowPitch + cx;
-                                    for (uint32_t r = 0; r < eff_h; ++r) {
-                                        std::memcpy(out_frame.y.data() + static_cast<size_t>(r) * eff_w,
-                                                    y_src + static_cast<size_t>(r) * mapped.RowPitch, eff_w);
-                                    }
-                                    for (uint32_t r = 0; r < uv_h; ++r) {
-                                        std::memcpy(out_frame.u.data() + static_cast<size_t>(r) * eff_w,
-                                                    uv_src + static_cast<size_t>(r) * mapped.RowPitch, eff_w);
-                                    }
-                                    copied = true;
-                                }
+                                copied = win_pixels::copy_nv12(static_cast<const uint8_t*>(mapped.pData),
+                                    mapped.RowPitch, td.Height, cx, cy, w, h, out_frame);
                                 d3d_ctx->Unmap(staging_tex.Get(), 0);
                             }
                         }
@@ -562,80 +533,34 @@ struct WinMfDecoder::Impl {
             }
         }
 
-        const uint32_t ch = (coded_h >= height) ? coded_h : height;
-        const uint32_t w = width & ~1u;
-        const uint32_t h = height & ~1u;
-        const uint32_t uv_h = h / 2u;
-        const uint32_t cx = crop_x & ~1u;
-        const uint32_t cy = crop_y & ~1u;
-        if (w < 2 || uv_h == 0) return false;
-
-        out_frame.width = w;
-        out_frame.height = h;
-        out_frame.is_nv12 = true;
-        out_frame.y_stride = w;
-        out_frame.u_stride = w;
-        out_frame.v_stride = 0;
-        out_frame.y.resize(static_cast<size_t>(w) * h);
-        out_frame.u.resize(static_cast<size_t>(w) * uv_h);
-        out_frame.v.clear();
-
+        const uint32_t storage_h = std::max(coded_h, height);
         ComPtr<IMF2DBuffer> buf2d;
         if (SUCCEEDED(buf.As(&buf2d)) && buf2d) {
             BYTE* scan0 = nullptr;
             LONG pitch = 0;
-            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch)) && scan0) {
-                if (pitch > 0) {
-                    uint32_t abs_pitch = static_cast<uint32_t>(pitch);
-                    const uint8_t* y_src = scan0 + static_cast<size_t>(cy) * abs_pitch + cx;
-                    const uint8_t* uv_src = scan0 + static_cast<size_t>(ch + (cy / 2u)) * abs_pitch + cx;
-                    for (uint32_t row = 0; row < h; ++row) {
-                        std::memcpy(out_frame.y.data() + static_cast<size_t>(row) * w,
-                                    y_src + static_cast<size_t>(row) * abs_pitch, w);
-                    }
-                    for (uint32_t row = 0; row < uv_h; ++row) {
-                        std::memcpy(out_frame.u.data() + static_cast<size_t>(row) * w,
-                                    uv_src + static_cast<size_t>(row) * abs_pitch, w);
-                    }
-                    buf2d->Unlock2D();
-                    return true;
-                }
+            if (SUCCEEDED(buf2d->Lock2D(&scan0, &pitch))) {
+                const bool copied = pitch > 0 && win_pixels::copy_nv12(scan0,
+                    static_cast<uint32_t>(pitch), storage_h, cx, cy, w, h, out_frame);
                 buf2d->Unlock2D();
+                if (copied) return true;
             }
         }
 
         BYTE* raw = nullptr;
         DWORD cur_len = 0;
-        if (FAILED(buf->Lock(&raw, nullptr, &cur_len)) || !raw) {
-            return false;
-        }
-        uint32_t src_stride = (default_stride >= cx + w) ? default_stride : std::max(coded_w, cx + w);
-        size_t needed = static_cast<size_t>(src_stride) * (static_cast<size_t>(ch) + (ch / 2u));
-        if (cur_len < needed && cur_len >= static_cast<size_t>(w) * (static_cast<size_t>(h) + uv_h)) {
-            src_stride = w;
-            needed = static_cast<size_t>(w) * (static_cast<size_t>(h) + uv_h);
-        }
-        if (cur_len < needed) {
-            buf->Unlock();
-            return false;
-        }
-
-        uint32_t plane_h = (src_stride == w && cx == 0 && cy == 0 && ch > h &&
-                            cur_len < static_cast<size_t>(src_stride) * (static_cast<size_t>(ch) + ch / 2u))
-                               ? h
-                               : ch;
-        const uint8_t* y_src = raw + static_cast<size_t>(cy) * src_stride + cx;
-        const uint8_t* uv_src = raw + static_cast<size_t>(plane_h + (cy / 2u)) * src_stride + cx;
-        for (uint32_t row = 0; row < h; ++row) {
-            std::memcpy(out_frame.y.data() + static_cast<size_t>(row) * w,
-                        y_src + static_cast<size_t>(row) * src_stride, w);
-        }
-        for (uint32_t row = 0; row < uv_h; ++row) {
-            std::memcpy(out_frame.u.data() + static_cast<size_t>(row) * w,
-                        uv_src + static_cast<size_t>(row) * src_stride, w);
+        if (FAILED(buf->Lock(&raw, nullptr, &cur_len))) return false;
+        const uint32_t pitch = std::max(default_stride, coded_w);
+        const size_t needed = static_cast<size_t>(pitch) * (static_cast<size_t>(storage_h) + storage_h / 2);
+        bool copied = false;
+        if (cur_len >= needed) {
+            copied = win_pixels::copy_nv12(raw, pitch, storage_h, cx, cy, w, h, out_frame);
+        } else if (cx == 0 && cy == 0 && cur_len == static_cast<size_t>(w) * (h + h / 2)) {
+            // Some MFTs return just the visible, tightly packed aperture.
+            // Do not apply a second crop or guess offsets on truncated samples.
+            copied = win_pixels::copy_nv12(raw, w, h, 0, 0, w, h, out_frame);
         }
         buf->Unlock();
-        return true;
+        return copied;
     }
 
     // Returns: 1 = decoded frame, 0 = need more input, 2 = stream change, -1 = error
@@ -817,15 +742,15 @@ bool WinMfDecoder::decode(const uint8_t* data, size_t len, DecodedFrame& out_fra
                 if (rc == 2) {
                     rc = impl_->process_one_output_locked(out_frame);
                 }
+                if (rc < 0) return false;
                 if (rc == 1) got_frame = true;
             } else if (met == METransformDrainComplete || met == MEError) {
                 return false;
             }
         }
-        if (impl_->pending_need_input == 0) {
-            impl_->last_needed_more_input = true;
-            return got_frame;
-        }
+        // If this input was never accepted, later predictions are unsafe
+        // even when an earlier picture happened to be ready for display.
+        if (impl_->pending_need_input == 0) return false;
 
         if (FAILED(impl_->mft->ProcessInput(impl_->in_id, sample.Get(), 0))) {
             return false;
@@ -849,7 +774,9 @@ bool WinMfDecoder::decode(const uint8_t* data, size_t len, DecodedFrame& out_fra
                 if (rc == 2) {
                     rc = impl_->process_one_output_locked(out_frame);
                 }
+                if (rc < 0) return false;
                 if (rc == 1) got_frame = true;
+                if (!got_frame) impl_->last_needed_more_input = true;
                 break;
             }
             if (met == METransformNeedInput) {
@@ -857,9 +784,7 @@ bool WinMfDecoder::decode(const uint8_t* data, size_t len, DecodedFrame& out_fra
                 if (!got_frame) impl_->last_needed_more_input = true;
                 break;
             }
-            if (met == METransformDrainComplete || met == MEError) {
-                break;
-            }
+            if (met == METransformDrainComplete || met == MEError) return false;
         }
         return got_frame;
     }
@@ -873,13 +798,12 @@ bool WinMfDecoder::decode(const uint8_t* data, size_t len, DecodedFrame& out_fra
                 continue;
             }
             if (rc == 2) continue;
+            if (rc < 0) return false;
             break;
         }
         hr = impl_->mft->ProcessInput(impl_->in_id, sample.Get(), 0);
     }
-    if (FAILED(hr)) {
-        return got_frame;
-    }
+    if (FAILED(hr)) return false;
 
     bool saw_need_more_input = false;
     for (int iter = 0; iter < 16; ++iter) {
@@ -891,9 +815,8 @@ bool WinMfDecoder::decode(const uint8_t* data, size_t len, DecodedFrame& out_fra
         if (rc == 2) {
             continue;
         }
-        if (rc == 0) {
-            saw_need_more_input = true;
-        }
+        if (rc < 0) return false;
+        saw_need_more_input = true;
         break;
     }
     if (!got_frame && saw_need_more_input) {

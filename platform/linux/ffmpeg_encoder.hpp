@@ -63,7 +63,6 @@ private:
     bool try_upload_dmabuf_to_vaapi(const CapturedFrame& frame, AVFrame*& out_hw_frame);
     void cleanup();
     void cache_extradata();
-    bool has_param_nal(const uint8_t* data, size_t len) const;
 
     std::mutex mu_;
     AVBufferRef* drm_device_ctx_ = nullptr;

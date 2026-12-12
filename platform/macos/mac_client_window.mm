@@ -1,3 +1,5 @@
+#import "mac_stream_options.hpp"
+#import "mac_controls.hpp"
 #import "mac_client_window.hpp"
 #import "mac_audio.hpp"
 #import "mac_file_manager.hpp"
@@ -7,7 +9,9 @@
 #import <CoreVideo/CoreVideo.h>
 
 #include "../../core/audio_codec.hpp"
+#include "../../core/decode_queue.hpp"
 #include "../../core/gamepad_protocol.hpp"
+#include "../../core/mouse_input.hpp"
 #include "../../core/net_socket.hpp"
 #include "../../core/relay.hpp"
 #include "../../core/session.hpp"
@@ -28,26 +32,15 @@
 #include <tuple>
 #include <unordered_map>
 
+using namespace ragudesk_ui;
+
 namespace {
+constexpr std::array<uint32_t, 4> kHudBitrates = {10000, 20000, 45000, 100000};
+
 struct OutTcpMsg {
     novadesk::TcpMsgType type;
     std::vector<uint8_t> payload;
 };
-
-NSColor* ndColor(double r, double g, double b, double a = 1.0) {
-    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
-}
-
-NSColor* kBgSidebar()   { return ndColor(0x11 / 255.0, 0x17 / 255.0, 0x22 / 255.0); }
-NSColor* kBgSurface(double a = 1.0)  { return ndColor(0x16 / 255.0, 0x1E / 255.0, 0x2B / 255.0, a); }
-NSColor* kBorderHair(double a = 0.08) { return ndColor(1.0, 1.0, 1.0, a); }
-NSColor* kCoralBorder(double a = 0.30) { return ndColor(0xF4 / 255.0, 0xA2 / 255.0, 0x84 / 255.0, a); }
-NSColor* kTextPrimary() { return ndColor(0xF8 / 255.0, 0xFA / 255.0, 0xFC / 255.0); }
-NSColor* kTextSec()     { return ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0); }
-NSColor* kTextMuted()   { return ndColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255.0); }
-NSColor* kCoral()       { return ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0); }
-NSColor* kEmerald()     { return ndColor(0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0); }
-NSColor* kBtnChip()     { return ndColor(1.0, 1.0, 1.0, 0.08); }
 
 NSImage* loadRaguDeskFaviconImage() {
     static NSImage* cached = nil;
@@ -67,18 +60,6 @@ NSImage* loadRaguDeskFaviconImage() {
     return cached;
 }
 
-NSString* safeNSString(const std::string& s) {
-    if (s.empty()) return @"";
-    NSString* str = [[NSString alloc] initWithBytes:s.data()
-                                             length:s.size()
-                                           encoding:NSUTF8StringEncoding];
-    if (!str) {
-        str = [[NSString alloc] initWithBytes:s.data()
-                                       length:s.size()
-                                     encoding:NSISOLatin1StringEncoding];
-    }
-    return str ?: @"";
-}
 } // namespace
 
 @interface NDHudDragView : NSView
@@ -194,20 +175,7 @@ NSString* safeNSString(const std::string& s) {
         [img drawInRect:b fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
         return;
     }
-    CGFloat rad = std::max<CGFloat>(5.0, b.size.width * 0.24);
-    NSBezierPath* bg = [NSBezierPath bezierPathWithRoundedRect:b xRadius:rad yRadius:rad];
-    [kCoral() setFill];
-    [bg fill];
-
-    NSDictionary* attrs = @{
-        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:std::max<CGFloat>(9.0, b.size.width * 0.42)
-                                                          weight:NSFontWeightHeavy],
-        NSForegroundColorAttributeName: [NSColor whiteColor]
-    };
-    NSString* txt = @"RD";
-    NSSize ts = [txt sizeWithAttributes:attrs];
-    [txt drawAtPoint:NSMakePoint((b.size.width - ts.width) * 0.5, (b.size.height - ts.height) * 0.5)
-      withAttributes:attrs];
+    drawDisplayMark(b);
 }
 @end
 
@@ -233,6 +201,9 @@ NSString* safeNSString(const std::string& s) {
 
 @implementation NDStreamWindowController {
     novadesk::MacConnectOptions _opts;
+    // Only the main thread edits the requested settings. The connection
+    // options remain immutable for the decoder and transport threads.
+    novadesk::StreamConfig _hudStream;
     void (^_onClosed)(NSString*);
 
     NDMetalView* _metalView;
@@ -304,6 +275,7 @@ NSString* safeNSString(const std::string& s) {
     uint64_t _udpTxSeq;
     uint32_t _sessionId;
     uint32_t _mouseSeq;
+    novadesk::MouseButtons _mouseButtons;
     std::atomic<uint32_t> _fileTid;
     std::vector<novadesk::RemoteDisplayInfo> _displays;
     std::mutex _peerIdMu;
@@ -319,7 +291,7 @@ NSString* safeNSString(const std::string& s) {
     // 2-slot Video Decode Queue (separates UDP rx from VideoToolbox decode)
     std::mutex _decMu;
     std::condition_variable _decCv;
-    std::deque<novadesk::ReassembledFrame> _decQueue;
+    novadesk::DecodeQueue _decQueue;
     std::thread _decodeThread;
 
     novadesk::MacVTDecoder _decoder;
@@ -368,6 +340,7 @@ NSString* safeNSString(const std::string& s) {
     self = [super initWithWindow:win];
     if (self) {
         _opts = opts;
+        _hudStream = opts.stream;
         _onClosed = [onClosed copy];
         _hudCollapsed = NO;
         _hudDragging = NO;
@@ -440,7 +413,7 @@ NSString* safeNSString(const std::string& s) {
     _metalView.mapCmdToCtrl = _opts.map_cmd_to_ctrl ? YES : NO;
     [content addSubview:_metalView];
 
-    // 1. Movable Coral-Obsidian HUD Pill + Collapsible Floating Favicon Bubble
+    // 1. Movable HUD Pill + Collapsible Floating Favicon Bubble
     _orbPill = [[NDHudDragView alloc] init];
     _orbPill.wantsLayer = YES;
     _orbPill.layer.backgroundColor = [kBgSidebar() colorWithAlphaComponent:0.92].CGColor;
@@ -476,7 +449,7 @@ NSString* safeNSString(const std::string& s) {
 
     _orbMinChip = [[NSView alloc] init];
     _orbMinChip.wantsLayer = YES;
-    _orbMinChip.layer.backgroundColor = kBtnChip().CGColor;
+    _orbMinChip.layer.backgroundColor = kBgSecondary().CGColor;
     _orbMinChip.layer.cornerRadius = 10.0;
     _orbMinChip.layer.borderWidth = 0.75;
     _orbMinChip.layer.borderColor = kBorderHair(0.12).CGColor;
@@ -542,7 +515,7 @@ NSString* safeNSString(const std::string& s) {
 
     NSView* bubbleHalo = [[NSView alloc] init];
     bubbleHalo.wantsLayer = YES;
-    bubbleHalo.layer.backgroundColor = ndColor(10 / 255.0, 12 / 255.0, 18 / 255.0, 1.0).CGColor;
+    bubbleHalo.layer.backgroundColor = kBgBottom().CGColor;
     bubbleHalo.layer.cornerRadius = 5.0;
     bubbleHalo.translatesAutoresizingMaskIntoConstraints = NO;
     [_faviconBubble addSubview:bubbleHalo];
@@ -578,13 +551,13 @@ NSString* safeNSString(const std::string& s) {
         [_bubbleDot.heightAnchor constraintEqualToConstant:7]
     ]];
 
-    // 2. Coral-Obsidian Control Center Panel
+    // 2. Control Center Panel
     _controlPanel = [[NSView alloc] init];
     _controlPanel.wantsLayer = YES;
     _controlPanel.layer.backgroundColor = kBgSurface(0.96).CGColor;
     _controlPanel.layer.cornerRadius = 14.0;
     _controlPanel.layer.borderWidth = 1.0;
-    _controlPanel.layer.borderColor = kCoralBorder(0.30).CGColor;
+    _controlPanel.layer.borderColor = kLilacBdr().CGColor;
     _controlPanel.hidden = YES;
     _controlPanel.translatesAutoresizingMaskIntoConstraints = NO;
     [content addSubview:_controlPanel];
@@ -684,51 +657,33 @@ NSString* safeNSString(const std::string& s) {
                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
                                                           target:self
                                                           action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _qualitySeg.selectedSegmentBezelColor = kCoral();
-    _qualitySeg.selectedSegment = (_opts.stream.bitrate_kbps >= 75000) ? 3
-                                : (_opts.stream.bitrate_kbps >= 32000 ? 2
-                                : (_opts.stream.bitrate_kbps >= 15000 ? 1 : 0));
+    if (@available(macOS 10.14, *)) _qualitySeg.selectedSegmentBezelColor = kLilac();
+    _qualitySeg.selectedSegment = -1;
+    for (NSInteger i = 0; i < _qualitySeg.segmentCount; ++i) {
+        if (kHudBitrates[i] == _opts.stream.bitrate_kbps) _qualitySeg.selectedSegment = i;
+    }
     addRow(@"Bitrate", _qualitySeg);
 
     _fpsSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"30", @"60", @"75", @"120"]
                                                 trackingMode:NSSegmentSwitchTrackingSelectOne
                                                       target:self
                                                       action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _fpsSeg.selectedSegmentBezelColor = kCoral();
-    _fpsSeg.selectedSegment = (_opts.stream.target_fps >= 100) ? 3
-                            : (_opts.stream.target_fps >= 70 ? 2
-                            : (_opts.stream.target_fps >= 50 ? 1 : 0));
+    if (@available(macOS 10.14, *)) _fpsSeg.selectedSegmentBezelColor = kLilac();
+    _fpsSeg.selectedSegment = indexForFps(_opts.stream.target_fps);
     addRow(@"FPS", _fpsSeg);
 
     _codecSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"H.264 HW", @"HEVC HW", @"AV1 HW"]
                                                   trackingMode:NSSegmentSwitchTrackingSelectOne
                                                         target:self
                                                         action:@selector(streamSettingsChanged:)];
-    if (@available(macOS 10.14, *)) _codecSeg.selectedSegmentBezelColor = kCoral();
+    if (@available(macOS 10.14, *)) _codecSeg.selectedSegmentBezelColor = kLilac();
     _codecSeg.selectedSegment = (_opts.stream.video_codec == novadesk::VideoCodec::AV1) ? 2
                               : ((_opts.stream.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0);
     addRow(@"Codec", _codecSeg);
 
     _resPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 220, 24) pullsDown:NO];
     _resPopup.controlSize = NSControlSizeSmall;
-    [_resPopup addItemsWithTitles:@[
-        @"Match Mac (Logical)",
-        @"Match Mac (Retina 2x)",
-        @"1280 × 800 (16:10)",
-        @"1440 × 900 (16:10)",
-        @"1600 × 1000 (16:10)",
-        @"1680 × 1050 (16:10)",
-        @"1920 × 1080 (Full HD)",
-        @"1920 × 1200 (WUXGA)",
-        @"2048 × 1280 (HiDPI)",
-        @"2560 × 1440 (QHD)",
-        @"2560 × 1600 (WQXGA)",
-        @"2880 × 1800 (Retina)",
-        @"3440 × 1440 (Ultrawide)",
-        @"3840 × 2160 (4K UHD)",
-        @"Host Native",
-        @"Custom..."
-    ]];
+    [_resPopup addItemsWithTitles:resolutionTitles()];
     _resPopup.target = self;
     _resPopup.action = @selector(resPopupChanged:);
     [_resPopup.widthAnchor constraintEqualToConstant:298].active = YES;
@@ -751,7 +706,7 @@ NSString* safeNSString(const std::string& s) {
     NSButton* applyResBtn = [NSButton buttonWithTitle:@"Apply" target:self action:@selector(applyCustomResolution:)];
     applyResBtn.bezelStyle = NSBezelStyleRounded;
     applyResBtn.controlSize = NSControlSizeSmall;
-    if (@available(macOS 10.14, *)) applyResBtn.bezelColor = kCoral();
+    if (@available(macOS 10.14, *)) applyResBtn.bezelColor = kLilac();
     [applyResBtn.widthAnchor constraintEqualToConstant:58].active = YES;
 
     NSTextField* cSpacer = [NSTextField labelWithString:@""];
@@ -764,47 +719,12 @@ NSString* safeNSString(const std::string& s) {
     [pStack addArrangedSubview:_customResRow];
 
     // Pre-select matching preset or Custom... from initial stream config
-    static const uint16_t kInitPresets[12][2] = {
-        {1280, 800}, {1440, 900}, {1600, 1000}, {1680, 1050},
-        {1920, 1080}, {1920, 1200}, {2048, 1280}, {2560, 1440},
-        {2560, 1600}, {2880, 1800}, {3440, 1440}, {3840, 2160},
-    };
-    NSInteger initSel = 0;
-    if (_opts.stream.desired_width == 0 || _opts.stream.desired_height == 0) {
-        initSel = 14;
-    } else {
-        bool matched = false;
-        NSScreen* scr = [NSScreen mainScreen];
-        if (scr) {
-            uint16_t logW = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(scr.frame.size.width), 640, 4096) & ~1);
-            uint16_t logH = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(scr.frame.size.height), 480, 2160) & ~1);
-            CGFloat sc = std::max<CGFloat>(1.0, scr.backingScaleFactor);
-            uint16_t retW = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(scr.frame.size.width * sc), 640, 4096) & ~1);
-            uint16_t retH = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(scr.frame.size.height * sc), 480, 2160) & ~1);
-            if (_opts.stream.desired_width == logW && _opts.stream.desired_height == logH) {
-                initSel = 0;
-                matched = true;
-            } else if (sc > 1.0 && _opts.stream.desired_width == retW && _opts.stream.desired_height == retH) {
-                initSel = 1;
-                matched = true;
-            }
-        }
-        if (!matched) {
-            for (int i = 0; i < 12; ++i) {
-                if (_opts.stream.desired_width == kInitPresets[i][0] &&
-                    _opts.stream.desired_height == kInitPresets[i][1]) {
-                    initSel = 2 + i;
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if (!matched) {
-            initSel = 15;
-            _customWField.stringValue = [NSString stringWithFormat:@"%u", _opts.stream.desired_width];
-            _customHField.stringValue = [NSString stringWithFormat:@"%u", _opts.stream.desired_height];
-            _customResRow.hidden = NO;
-        }
+    const NSInteger initSel = indexForSize({_opts.stream.desired_width, _opts.stream.desired_height},
+                                            self.window.screen ?: NSScreen.mainScreen);
+    if (initSel == customResolution) {
+        _customWField.stringValue = [NSString stringWithFormat:@"%u", _opts.stream.desired_width];
+        _customHField.stringValue = [NSString stringWithFormat:@"%u", _opts.stream.desired_height];
+        _customResRow.hidden = NO;
     }
     if (_customWField.stringValue.length == 0) _customWField.stringValue = @"1920";
     if (_customHField.stringValue.length == 0) _customHField.stringValue = @"1200";
@@ -851,7 +771,7 @@ NSString* safeNSString(const std::string& s) {
     NSButton* btnDisc = [NSButton buttonWithTitle:@"Disconnect Session" target:self action:@selector(disconnectClicked:)];
     btnDisc.bezelStyle = NSBezelStyleRounded;
     if (@available(macOS 10.14, *)) {
-        btnDisc.contentTintColor = kCoral();
+        btnDisc.contentTintColor = kFailRed();
     }
     [btnDisc.widthAnchor constraintEqualToConstant:249].active = YES;
     [btnDisc.heightAnchor constraintEqualToConstant:28].active = YES;
@@ -927,23 +847,14 @@ NSString* safeNSString(const std::string& s) {
     _metalView.onMouseMove = ^(float x, float y, BOOL relative) {
         __strong NDStreamWindowController* s = weakSelf;
         if (!s || !s->_running) return;
-        novadesk::ByteWriter w;
-        w.write_u8(static_cast<uint8_t>(novadesk::UdpMsgType::UDP_MOUSE_MOVE));
-        w.write_u32(s->_mouseSeq++);
-        w.write_u8(relative ? novadesk::kMouseFlagRelative : 0);
-        w.write_f32(x);
-        w.write_f32(y);
-        [s sendUdpPayload:w.data()];
+        [s sendUdpPayload:novadesk::mouse_motion_packet(s->_mouseSeq++, x, y, relative)];
     };
     _metalView.onMouseButton = ^(uint8_t btn, BOOL down, float nx, float ny) {
         __strong NDStreamWindowController* s = weakSelf;
         if (!s || !s->_running) return;
-        novadesk::ByteWriter w;
-        w.write_u8(btn);
-        w.write_u8(down ? 1 : 0);
-        w.write_f32(nx);
-        w.write_f32(ny);
-        [s enqueueTcpHigh:novadesk::TcpMsgType::INPUT_MOUSE_BUTTON payload:w.data()];
+        s->_mouseButtons.update(btn, down, nx, ny, [s](novadesk::TcpMsgType type, std::vector<uint8_t> payload) {
+            [s enqueueTcpHigh:type payload:std::move(payload)];
+        });
     };
     _metalView.onMouseWheel = ^(float dx, float dy) {
         __strong NDStreamWindowController* s = weakSelf;
@@ -1190,6 +1101,15 @@ NSString* safeNSString(const std::string& s) {
     }).detach();
 }
 
+- (void)requestRemoteClose {
+    // Only the main thread stops the workers. A simultaneous read/write
+    // failure must close the window once, without skipping the joins.
+    if (_remoteClosed.exchange(true) || _closed.load()) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self->_closed.load()) [self.window close];
+    });
+}
+
 - (void)txLoop {
     while (_running) {
         OutTcpMsg msg;
@@ -1208,8 +1128,7 @@ NSString* safeNSString(const std::string& s) {
             }
         }
         if (!_tcpCh.send_msg(msg.type, msg.payload)) {
-            _running = false;
-            _decCv.notify_all();
+            [self requestRemoteClose];
             break;
         }
     }
@@ -1239,12 +1158,7 @@ NSString* safeNSString(const std::string& s) {
             }
             {
                 std::lock_guard<std::mutex> lk(_decMu);
-                if (_decQueue.size() >= 2 && isKey) {
-                    _decQueue.clear();
-                } else if (_decQueue.size() >= 2) {
-                    _decQueue.pop_front(); // Drop oldest un-decoded frame
-                }
-                _decQueue.push_back(std::move(rf));
+                if (!_decQueue.push(std::move(rf))) continue;
             }
             _decCv.notify_one();
         }
@@ -1356,6 +1270,10 @@ NSString* safeNSString(const std::string& s) {
                 std::vector<novadesk::NackRequest> nacks;
                 bool pli = false;
                 reassembler.poll_maintenance(nacks, pli);
+                {
+                    std::lock_guard<std::mutex> lk(_decMu);
+                    pli = _decQueue.poll_pli(now) || pli;
+                }
                 for (const auto& nk : nacks) {
                     novadesk::ByteWriter w;
                     w.write_u8(static_cast<uint8_t>(novadesk::UdpMsgType::UDP_VIDEO_NACK));
@@ -1386,7 +1304,6 @@ NSString* safeNSString(const std::string& s) {
     auto connectTs = fpsStart;
     auto lastThumb = fpsStart;
     BOOL savedFirstThumb = NO;
-    auto lastPli = fpsStart - std::chrono::milliseconds(200);
     uint32_t fpsCnt = 0;
 
     while (_running) {
@@ -1396,8 +1313,7 @@ NSString* safeNSString(const std::string& s) {
                 std::unique_lock<std::mutex> lk(_decMu);
                 _decCv.wait(lk, [&]() { return !_running || !_decQueue.empty(); });
                 if (!_running) break;
-                rf = std::move(_decQueue.front());
-                _decQueue.pop_front();
+                rf = _decQueue.pop();
             }
 
             auto fcodec = novadesk::video_codec_from_flags(rf.video_flags);
@@ -1422,7 +1338,8 @@ NSString* safeNSString(const std::string& s) {
                 BOOL wantThumb = (!savedFirstThumb && now - connectTs >= std::chrono::milliseconds(1500)) ||
                                  (savedFirstThumb && now - lastThumb >= std::chrono::seconds(15));
                 if (wantThumb && fw > 0 && fh > 0 &&
-                    CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
+                    (CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                     CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) &&
                     CVPixelBufferGetPlaneCount(pb) >= 2) {
                     if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
                         const uint8_t* yPlane = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(pb, 0));
@@ -1484,7 +1401,7 @@ NSString* safeNSString(const std::string& s) {
                         }
                     }
                 }
-                [_metalView submitPixelBuffer:pb];
+                [_metalView submitPixelBuffer:pb hdr10:fHdr];
                 CVPixelBufferRelease(pb);
                 std::lock_guard<std::mutex> lk(_statsMu);
                 _decodeUs = static_cast<uint32_t>(t1 - t0);
@@ -1492,10 +1409,11 @@ NSString* safeNSString(const std::string& s) {
                     _streamWidth = fw;
                     _streamHeight = fh;
                 }
-            } else if (now - lastPli >= std::chrono::milliseconds(200)) {
-                lastPli = now;
-                std::vector<uint8_t> pli = {static_cast<uint8_t>(novadesk::UdpMsgType::UDP_PLI)};
-                [self sendUdpPayload:pli];
+            } else {
+                // Synchronous VideoToolbox decode returned no usable image.
+                // Let the UDP maintenance loop request a clean reference.
+                std::lock_guard<std::mutex> lk(_decMu);
+                _decQueue.on_decode_error();
             }
 
             if (now - fpsStart >= std::chrono::seconds(1)) {
@@ -1535,12 +1453,8 @@ NSString* safeNSString(const std::string& s) {
             uint8_t flags = 0;
             std::vector<uint8_t> payload;
             if (!_tcpCh.recv_msg(type, payload, flags, 2000)) {
-                _remoteClosed = true;
-                _running = false;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [self.window close];
-                });
-                break;
+                [self requestRemoteClose];
+                return;
             }
 
             novadesk::ByteReader r(payload);
@@ -1549,7 +1463,7 @@ NSString* safeNSString(const std::string& s) {
                     uint64_t ts = r.read_u64();
                     (void)r.read_u32();
                     uint32_t henc = r.read_u32();
-                    uint32_t hkbps = r.read_u32();
+                    const uint32_t hkbps = r.read_u32();
                     uint32_t lossPm = 0;
                     std::string encName;
                     if (r.remaining() >= 19) {
@@ -1558,10 +1472,9 @@ NSString* safeNSString(const std::string& s) {
                             (void)r.read_u32(); // capture_us
                             (void)r.read_u32(); // jitter_us
                             lossPm = r.read_u32();
-                            uint32_t abrKbps = r.read_u32();
+                            (void)r.read_u32(); // ABR target, distinct from measured bitrate
                             (void)r.read_u8();  // zero_copy
                             encName = r.read_str16();
-                            if (abrKbps > 0) hkbps = abrKbps;
                         }
                     }
                     if (r.ok()) {
@@ -1770,10 +1683,8 @@ NSString* safeNSString(const std::string& s) {
                     break;
                 }
                 case novadesk::TcpMsgType::DISCONNECT: {
-                    _remoteClosed = true;
-                    _running = false;
-                    dispatch_async(dispatch_get_main_queue(), ^{ [self.window close]; });
-                    break;
+                    [self requestRemoteClose];
+                    return;
                 }
                 case novadesk::TcpMsgType::DISPLAY_LIST: {
                     uint16_t activeIdx = r.read_u16();
@@ -1843,11 +1754,11 @@ NSString* safeNSString(const std::string& s) {
 - (void)refreshHudBorder {
     BOOL hi = (_hudDragging || _hudHovered);
     if (_orbPill) {
-        _orbPill.layer.borderColor = hi ? kCoralBorder(0.75).CGColor : kBorderHair(0.14).CGColor;
+        _orbPill.layer.borderColor = hi ? kAccentBorder(0.75).CGColor : kBorderHair(0.14).CGColor;
         _orbPill.layer.borderWidth = hi ? 1.5 : 1.0;
     }
     if (_faviconBubble) {
-        _faviconBubble.layer.borderColor = hi ? kCoralBorder(0.85).CGColor : kBorderHair(0.16).CGColor;
+        _faviconBubble.layer.borderColor = hi ? kAccentBorder(0.85).CGColor : kBorderHair(0.16).CGColor;
         _faviconBubble.layer.borderWidth = hi ? 1.6 : 1.1;
     }
 }
@@ -1914,10 +1825,10 @@ NSString* safeNSString(const std::string& s) {
             : @"";
         NSString* lockTag = locked ? @"  ·  GAME MODE (Ctrl+Opt+G)" : @"";
         if (_orbDot) {
-            _orbDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+            _orbDot.layer.backgroundColor = (locked ? kLilac() : kMint()).CGColor;
         }
         if (_bubbleDot) {
-            _bubbleDot.layer.backgroundColor = (locked ? kCoral() : kEmerald()).CGColor;
+            _bubbleDot.layer.backgroundColor = (locked ? kLilac() : kMint()).CGColor;
         }
         _orbLabel.stringValue = [NSString stringWithFormat:@"%u FPS  ·  %.1f ms%@%@%@  %@",
                                  _clientFps, _rttUs / 1000.0, resTag, encTag, lockTag, _panelExpanded ? @"▴" : @"▾"];
@@ -1982,7 +1893,7 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)resPopupChanged:(id)sender {
     NSInteger idx = _resPopup ? _resPopup.indexOfSelectedItem : 0;
-    if (idx == 15) {
+    if (idx == customResolution) {
         NSInteger dPos = _displayPopup ? _displayPopup.indexOfSelectedItem : 0;
         if (dPos >= 0 && static_cast<size_t>(dPos) < _displays.size()) {
             const auto& d = _displays[static_cast<size_t>(dPos)];
@@ -2003,11 +1914,7 @@ NSString* safeNSString(const std::string& s) {
 }
 
 - (void)applyCustomResolution:(id)sender {
-    int cwRaw = std::max(0, _customWField ? _customWField.intValue : 1920);
-    int chRaw = std::max(0, _customHField ? _customHField.intValue : 1200);
-    uint16_t w = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(cwRaw, 1, 65535)) : 1920;
-    uint16_t h = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(chRaw, 1, 65535)) : 1200;
-    novadesk::sanitize_stream_resolution(w, h);
+    auto [w, h] = normalizedSize(_customWField.intValue, _customHField.intValue);
     _customWField.stringValue = [NSString stringWithFormat:@"%u", w];
     _customHField.stringValue = [NSString stringWithFormat:@"%u", h];
 
@@ -2020,15 +1927,7 @@ NSString* safeNSString(const std::string& s) {
 }
 
 - (void)streamSettingsChanged:(id)sender {
-    (void)sender;
-    static const uint32_t kBitrates[4] = {10000, 20000, 45000, 100000};
-    static const uint16_t kFps[4] = {30, 60, 75, 120};
-    static const uint16_t kPresetRes[12][2] = {
-        {1280, 800}, {1440, 900}, {1600, 1000}, {1680, 1050},
-        {1920, 1080}, {1920, 1200}, {2048, 1280}, {2560, 1440},
-        {2560, 1600}, {2880, 1800}, {3440, 1440}, {3840, 2160},
-    };
-    NSInteger bIdx = std::clamp<NSInteger>(_qualitySeg.selectedSegment, 0, 3);
+    const NSInteger bitrateIndex = _qualitySeg.selectedSegment;
     NSInteger fIdx = std::clamp<NSInteger>(_fpsSeg.selectedSegment, 0, 3);
     NSInteger cIdx = std::clamp<NSInteger>(_codecSeg.selectedSegment, 0, 2);
     NSInteger dPos = _displayPopup.indexOfSelectedItem;
@@ -2036,10 +1935,14 @@ NSString* safeNSString(const std::string& s) {
                            ? _displays[static_cast<size_t>(dPos)].index
                            : static_cast<uint16_t>(std::max<NSInteger>(0, dPos));
 
-    novadesk::StreamConfig cfg = _opts.stream;
+    novadesk::StreamConfig& cfg = _hudStream;
     cfg.display_index = dispIdx;
-    cfg.target_fps = kFps[fIdx];
-    cfg.bitrate_kbps = kBitrates[bIdx];
+    cfg.target_fps = frameRates[fIdx];
+    // A custom or preset rate may not match any shortcut. Changing the
+    // microphone, screen or codec must not quantize it to a different rate.
+    if (sender == _qualitySeg && bitrateIndex >= 0 && static_cast<size_t>(bitrateIndex) < kHudBitrates.size()) {
+        cfg.bitrate_kbps = kHudBitrates[bitrateIndex];
+    }
     if (cIdx == 2) cfg.video_codec = novadesk::VideoCodec::AV1;
     else if (cIdx == 1) cfg.video_codec = novadesk::VideoCodec::HEVC;
     else cfg.video_codec = novadesk::VideoCodec::H264;
@@ -2050,50 +1953,10 @@ NSString* safeNSString(const std::string& s) {
     cfg.mic_enabled = _micEnabled.load(std::memory_order_relaxed) ? 1 : 0;
     cfg.low_latency_mode = 1;
 
-    NSInteger rIdx = _resPopup ? _resPopup.indexOfSelectedItem : 0;
-    if (rIdx == 0) {
-        NSScreen* scr = self.window.screen ?: [NSScreen mainScreen];
-        if (scr) {
-            CGSize sz = scr.frame.size;
-            uint16_t w = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.width), 640, 4096));
-            uint16_t h = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.height), 480, 2160));
-            novadesk::sanitize_stream_resolution(w, h);
-            cfg.desired_width = w;
-            cfg.desired_height = h;
-        } else {
-            cfg.desired_width = _opts.stream.desired_width;
-            cfg.desired_height = _opts.stream.desired_height;
-        }
-    } else if (rIdx == 1) {
-        NSScreen* scr = self.window.screen ?: [NSScreen mainScreen];
-        if (scr) {
-            CGSize sz = scr.frame.size;
-            CGFloat sc = std::max<CGFloat>(1.0, scr.backingScaleFactor);
-            uint16_t w = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.width * sc), 640, 4096));
-            uint16_t h = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.height * sc), 480, 2160));
-            novadesk::sanitize_stream_resolution(w, h);
-            cfg.desired_width = w;
-            cfg.desired_height = h;
-        } else {
-            cfg.desired_width = 2816;
-            cfg.desired_height = 1760;
-        }
-    } else if (rIdx >= 2 && rIdx <= 13) {
-        cfg.desired_width = kPresetRes[rIdx - 2][0];
-        cfg.desired_height = kPresetRes[rIdx - 2][1];
-    } else if (rIdx == 15) {
-        int cwRaw = std::max(0, _customWField ? _customWField.intValue : 1920);
-        int chRaw = std::max(0, _customHField ? _customHField.intValue : 1200);
-        uint16_t w = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(cwRaw, 1, 65535)) : 1920;
-        uint16_t h = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(chRaw, 1, 65535)) : 1200;
-        novadesk::sanitize_stream_resolution(w, h);
-        cfg.desired_width = w;
-        cfg.desired_height = h;
-    } else {
-        cfg.desired_width = 0;
-        cfg.desired_height = 0;
-    }
-    cfg.virtual_display_mode = _opts.stream.virtual_display_mode;
+    const StreamSize size = selectedSize(_resPopup.indexOfSelectedItem, self.window.screen ?: NSScreen.mainScreen,
+                                         _customWField.intValue, _customHField.intValue);
+    cfg.desired_width = size.width;
+    cfg.desired_height = size.height;
 
     novadesk::ByteWriter w;
     w.write_u16(cfg.display_index);
@@ -2391,6 +2254,9 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)windowDidResignKey:(NSNotification*)notification {
     (void)notification;
+    _mouseButtons.release_all([self](novadesk::TcpMsgType type, std::vector<uint8_t> payload) {
+        if (_running) [self enqueueTcpHigh:type payload:std::move(payload)];
+    });
     _hudDragging = NO;
     _hudHovered = NO;
     [self refreshHudBorder];
@@ -2406,7 +2272,7 @@ NSString* safeNSString(const std::string& s) {
 
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
-    _closed = true;
+    if (_closed.exchange(true)) return;
     if (_keyMonitor) {
         [NSEvent removeMonitor:_keyMonitor];
         _keyMonitor = nil;
@@ -2420,14 +2286,19 @@ NSString* safeNSString(const std::string& s) {
         _fileManager = nil;
     }
     [_metalView releaseAllPressedKeys];
-    [_metalView shutdown];
-    if (_running.exchange(false)) {
+    // Before startup the asynchronous handshake still owns its sockets.
+    if (_running.load()) {
         _cancelTransfers = true;
-        if (!_remoteClosed.load()) {
-            _tcpCh.send_msg(novadesk::TcpMsgType::DISCONNECT);
+        {
+            // Change the shared wait predicate under both queue locks so
+            // neither worker can miss its final wakeup.
+            std::scoped_lock lk(_txMu, _decMu);
+            _running = false;
         }
         _txCv.notify_all();
         _decCv.notify_all();
+        // The host handles EOF like DISCONNECT. A synchronous last send on
+        // AppKit could wait indefinitely behind a stalled file transfer.
         _tcpCh.close();
         _udpSock.close();
         if (_txThread.joinable()) _txThread.join();
@@ -2437,6 +2308,7 @@ NSString* safeNSString(const std::string& s) {
         if (_micThread.joinable()) _micThread.join();
         _audioPlayer.close();
     }
+    [_metalView shutdown];
     _gamepadClient.stop();
     if (_onClosed) {
         auto cb = _onClosed;

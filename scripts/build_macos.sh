@@ -135,6 +135,7 @@ MM_SRCS=(
     "$ROOT_DIR/platform/macos/mac_audio.mm"
     "$ROOT_DIR/platform/macos/mac_gamepad_client.mm"
     "$ROOT_DIR/platform/macos/mac_host.mm"
+    "$ROOT_DIR/platform/macos/mac_controls.mm"
     "$ROOT_DIR/platform/macos/mac_file_manager.mm"
     "$ROOT_DIR/platform/macos/mac_client_window.mm"
     "$ROOT_DIR/platform/macos/mac_app_main.mm"

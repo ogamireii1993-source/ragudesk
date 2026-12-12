@@ -63,29 +63,16 @@ else()
     endif()
 endif()
 
-# Cross-platform core & portable protocol tests
-add_executable(test_crypto tests/test_crypto.cpp)
-target_link_libraries(test_crypto PRIVATE ragudesk_core)
-add_test(NAME test_crypto COMMAND test_crypto)
-
-add_executable(test_transport tests/test_transport.cpp)
-target_link_libraries(test_transport PRIVATE ragudesk_core)
-add_test(NAME test_transport COMMAND test_transport)
-
-add_executable(test_v2_core tests/test_v2_core.cpp)
-target_link_libraries(test_v2_core PRIVATE ragudesk_core)
-add_test(NAME test_v2_core COMMAND test_v2_core)
-
-add_executable(test_v2_relay tests/test_v2_relay.cpp)
-target_link_libraries(test_v2_relay PRIVATE ragudesk_core)
-add_test(NAME test_v2_relay COMMAND test_v2_relay)
+# Portable tests also run in Windows Release builds.
+foreach(test_name IN ITEMS test_crypto test_transport test_decode_queue test_win_pixels
+                           test_v2_core test_v2_relay test_gamepad)
+    add_executable(${test_name} tests/${test_name}.cpp)
+    target_link_libraries(${test_name} PRIVATE ragudesk_core)
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endforeach()
 
 add_executable(ragudesk-relay relay/relay_main.cpp)
 target_link_libraries(ragudesk-relay PRIVATE ragudesk_core)
-
-add_executable(test_gamepad tests/test_gamepad.cpp)
-target_link_libraries(test_gamepad PRIVATE ragudesk_core)
-add_test(NAME test_gamepad COMMAND test_gamepad)
 
 add_executable(test_usbip_dualsense
     tests/test_usbip_dualsense.cpp

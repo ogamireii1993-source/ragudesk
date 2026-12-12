@@ -73,6 +73,7 @@ public:
 
 private:
     void cleanup();
+    bool apply_bitrate_locked(uint32_t bitrate_kbps);
     static void vt_encode_callback(void* outputCallbackRefCon,
                                    void* sourceFrameRefCon,
                                    OSStatus status,
@@ -86,7 +87,9 @@ private:
     uint32_t fps_ = 60;
     int64_t frame_pts_ = 0;
     VideoCodec codec_ = VideoCodec::H264;
-    bool hdr10_ = false;
+    bool main10_ = false;
+    bool direct_capture_ = true;
+    bool constrain_rate_ = false;
     std::string encoder_name_ = "VideoToolbox";
     std::atomic<bool> force_idr_{false};
 

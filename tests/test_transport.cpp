@@ -1,5 +1,6 @@
 #include "../core/audio_codec.hpp"
 #include "../core/keycodes.hpp"
+#include "../core/mouse_input.hpp"
 #include "../core/net_socket.hpp"
 #include "../core/session.hpp"
 #include "../core/trust_store.hpp"
@@ -9,12 +10,12 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -30,7 +31,259 @@
 
 using namespace novadesk;
 
+namespace {
+
+void test_mouse_motion_order() {
+    for (bool relative : {false, true}) {
+        const auto bytes = mouse_motion_packet(42, 0.25f, 0.75f, relative);
+        ByteReader r(bytes);
+        const auto type = r.read_u8();
+        const auto seq = r.read_u32();
+        const auto flags = r.read_u8();
+        const auto x = r.read_f32();
+        const auto y = r.read_f32();
+        assert(type == static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE) && seq == 42);
+        assert(flags == (relative ? kMouseFlagRelative : 0));
+        assert(x == 0.25f && y == 0.75f && r.ok() && r.remaining() == 0);
+    }
+    MouseMotionOrder motion;
+    auto check = [&](uint32_t seq, bool relative, bool expected) {
+        const bool accepted = motion.accept(seq, relative);
+        assert(accepted == expected);
+    };
+    check(UINT32_MAX - 2, false, true);
+    check(0, false, true);
+    check(UINT32_MAX, false, false); // Stale absolute position after wrap.
+    check(0, false, false);
+    check(3, true, true);
+    check(1, true, true);            // Late relative deltas still count once.
+    check(1, true, false);
+    check(2, false, false);          // Old absolute would undo a newer delta.
+    check(5, false, true);
+    check(4, true, false);           // Superseded by absolute position.
+    check(100, true, true);
+    check(36, true, false);
+    check(37, true, true);
+    std::cout << "[PASS] Pointer order, relative deltas, duplicates and sequence wrap\n";
+}
+
+void test_reference_order() {
+    VideoFragmenter tx;
+    VideoReassembler rx;
+    std::vector<ReassembledFrame> frames;
+    std::vector<uint8_t> pixels(kUdpFragPayload + 13, 0x24);
+    auto send = [&](const std::vector<uint8_t>& frag) {
+        rx.push_fragment(frag.data(), frag.size(), frames);
+    };
+    auto key = tx.fragment_frame(1, kVideoFlagKeyframe, 10, pixels.data(), pixels.size());
+    auto p2 = tx.fragment_frame(2, 0, 20, pixels.data(), pixels.size());
+    auto p3 = tx.fragment_frame(3, 0, 30, pixels.data(), 1);
+    auto p4 = tx.fragment_frame(4, 0, 40, pixels.data(), 1);
+    send(key[0]);
+    send(p2[0]);
+    send(p3[0]); // Completes first; neither of its references is ready.
+    send(p4[0]);
+    assert(frames.empty());
+    send(key[1]);
+    assert(frames.size() == 1 && frames.front().frame_id == 1);
+    auto parity = tx.generate_fec_packets(2, 0, 20, p2, 1);
+    rx.push_fec_packet(parity[0].data(), parity[0].size(), frames);
+    assert(frames.size() == 4 && frames[1].data == pixels);
+    for (size_t i = 0; i < frames.size(); ++i) assert(frames[i].frame_id == i + 1);
+    send(p2[1]);
+    send(key[1]); // Late retransmits must not roll back the picture.
+    assert(frames.size() == 4 && rx.fec_recovered() == 1 && rx.frames_dropped() == 0);
+    std::cout << "[PASS] Reordered IDR and dependent frames drain in order after FEC repair\n";
+}
+
+void test_whole_frame_loss() {
+    using namespace std::chrono_literals;
+    VideoFragmenter tx;
+    VideoReassembler rx;
+    std::vector<ReassembledFrame> frames;
+    std::vector<NackRequest> nacks;
+    bool pli = false;
+    std::vector<uint8_t> pixels(64 * kUdpFragPayload + 1, 0xAF);
+    auto key = tx.fragment_frame(UINT32_MAX, kVideoFlagKeyframe, 10, pixels.data(), 1);
+    auto lost = tx.fragment_frame(0, 0, 20, pixels.data(), pixels.size());
+    auto next = tx.fragment_frame(1, 0, 30, pixels.data(), 1);
+    rx.push_fragment(key[0].data(), key[0].size(), frames);
+    rx.push_fragment(next[0].data(), next[0].size(), frames);
+    assert(frames.size() == 1 && frames.front().frame_id == UINT32_MAX);
+
+    // No fragment of frame zero arrived. Bootstrap a NACK without knowing
+    // the original fragment count, then request the last missing fragment.
+    rx.poll_maintenance(nacks, pli, std::chrono::steady_clock::now() + 5ms);
+    assert(!pli && nacks.size() == 1 && nacks.front().frame_id == 0);
+    auto retry = tx.get_nack_retransmits(0, nacks[0].base_idx, nacks[0].missing_mask);
+    assert(retry.size() == 64 && lost.size() == 65);
+    for (const auto& f : retry) rx.push_fragment(f.data(), f.size(), frames);
+    rx.poll_maintenance(nacks, pli, std::chrono::steady_clock::now() + 10ms);
+    assert(!pli && nacks.size() == 1 && nacks[0].base_idx == 64 && nacks[0].missing_mask == 1);
+    retry = tx.get_nack_retransmits(0, nacks[0].base_idx, nacks[0].missing_mask);
+    for (const auto& f : retry) rx.push_fragment(f.data(), f.size(), frames);
+    assert(frames.size() == 3 && frames[1].data == pixels && frames[2].frame_id == 1);
+    assert(!rx.waiting_for_idr() && rx.nacks_sent() == 2);
+
+    tx.reset();
+    auto stale = tx.get_nack_retransmits(1, 0, 1);
+    assert(stale.empty());
+    std::cout << "[PASS] Whole-frame repair across ID wrap, 64-packet boundary and session reset\n";
+}
+
+void test_burst_loss() {
+    using namespace std::chrono_literals;
+    VideoFragmenter tx;
+    VideoReassembler rx;
+    std::vector<ReassembledFrame> frames;
+    std::vector<NackRequest> nacks;
+    bool pli = false;
+    auto send = [&](uint32_t id, uint8_t flags, bool lost = false) {
+        const auto byte = static_cast<uint8_t>(id);
+        auto packet = tx.fragment_frame(id, flags, 0, &byte, 1);
+        if (!lost) rx.push_fragment(packet[0].data(), packet[0].size(), frames);
+    };
+    auto retry = [&](const NackRequest& req) {
+        for (const auto& packet : tx.get_nack_retransmits(req.frame_id, req.base_idx, req.missing_mask))
+            rx.push_fragment(packet.data(), packet.size(), frames);
+    };
+
+    // Two serial round trips at 25 ms would miss the 45 ms deadline.
+    send(UINT32_MAX - 1, kVideoFlagKeyframe);
+    send(UINT32_MAX, 0, true);
+    send(0, 0, true);
+    send(1, 0);
+    const auto now = std::chrono::steady_clock::now();
+    rx.poll_maintenance(nacks, pli, now + 5ms);
+    assert(!pli && nacks.size() == 2 && nacks[0].frame_id == UINT32_MAX && nacks[1].frame_id == 0);
+    retry(nacks.front());
+    rx.poll_maintenance(nacks, pli, now + 6ms);
+    assert(!pli && nacks.empty()); // First repair must not restart the second frame's timer.
+    rx.poll_maintenance(nacks, pli, now + 13ms);
+    assert(!pli && nacks.size() == 1 && nacks.front().frame_id == 0);
+    retry(nacks.front());
+    rx.poll_maintenance(nacks, pli, now + 46ms);
+    assert(!pli && nacks.empty() && frames.size() == 4 && rx.frames_dropped() == 0);
+    assert(frames[1].frame_id == UINT32_MAX && frames[2].frame_id == 0 && frames[3].frame_id == 1);
+
+    // An early reply in the middle leaves two holes. Retry both, then
+    // accept reverse-order replies without re-requesting a buffered frame.
+    send(2, 0, true);
+    send(3, 0, true);
+    send(4, 0, true);
+    send(5, 0);
+    const auto second = std::chrono::steady_clock::now();
+    rx.poll_maintenance(nacks, pli, second + 5ms);
+    assert(!pli && nacks.size() == 3 && nacks[1].frame_id == 3);
+    retry(nacks[1]);
+    rx.poll_maintenance(nacks, pli, second + 13ms);
+    assert(!pli && nacks.size() == 2 && nacks[0].frame_id == 2 && nacks[1].frame_id == 4);
+    retry(nacks[1]);
+    retry(nacks[0]);
+    assert(frames.size() == 8 && frames.back().frame_id == 5 && !rx.waiting_for_idr());
+    assert(rx.nacks_sent() == 8 && rx.frames_dropped() == 0);
+
+    send(10000, 0);
+    rx.poll_maintenance(nacks, pli, std::chrono::steady_clock::now() + 5ms);
+    assert(!pli && !nacks.empty() && nacks.size() <= VideoReassembler::kMaxSlots - 1);
+    std::cout << "[PASS] Bounded burst repair across ID wrap, partial retries and reverse-order replies\n";
+}
+
+void test_reference_timeout() {
+    using namespace std::chrono_literals;
+    VideoFragmenter tx;
+    VideoReassembler rx;
+    std::vector<ReassembledFrame> frames;
+    std::vector<NackRequest> nacks;
+    bool pli = false;
+    auto send = [&](uint32_t id, uint8_t flags) {
+        const uint8_t byte = static_cast<uint8_t>(id);
+        auto packet = tx.fragment_frame(id, flags, 0, &byte, 1);
+        rx.push_fragment(packet[0].data(), packet[0].size(), frames);
+    };
+    send(1, kVideoFlagKeyframe);
+    send(3, 0);
+    const auto now = std::chrono::steady_clock::now();
+    rx.poll_maintenance(nacks, pli, now + 46ms);
+    assert(pli && rx.waiting_for_idr() && frames.size() == 1 && nacks.empty());
+    send(4, 0);
+    send(2, 0); // Even a late repair cannot reopen a broken reference chain.
+    assert(frames.size() == 1);
+    rx.poll_maintenance(nacks, pli, now + 100ms);
+    assert(!pli && nacks.empty());
+    rx.poll_maintenance(nacks, pli, now + 350ms);
+    assert(pli); // No further media needed to retry if the first PLI was lost.
+    send(5, kVideoFlagKeyframe);
+    send(6, 0);
+    assert(!rx.waiting_for_idr() && frames.size() == 3 && frames[1].frame_id == 5);
+    rx.poll_maintenance(nacks, pli, now + 700ms);
+    assert(!pli && nacks.empty());
+
+    send(7, kVideoFlagHevc);
+    assert(rx.waiting_for_idr() && frames.size() == 3);
+    send(8, kVideoFlagHevc | kVideoFlagKeyframe);
+    send(9, kVideoFlagHevc);
+    assert(!rx.waiting_for_idr() && frames.size() == 5);
+    rx.reset();
+    send(20, 0);
+    rx.poll_maintenance(nacks, pli, std::chrono::steady_clock::now() + 5ms);
+    assert(pli && frames.size() == 5);
+    send(19, kVideoFlagKeyframe);
+    assert(!rx.waiting_for_idr() && frames.size() == 7 && frames.back().frame_id == 20);
+
+    // Exhaust the bounded reorder window. No dependent frame may escape,
+    // and an independent picture must immediately supersede the backlog.
+    for (uint32_t i = 0; i <= VideoReassembler::kMaxSlots; ++i) send(22 + i, 0);
+    assert(rx.waiting_for_idr() && frames.size() == 7);
+    send(40, kVideoFlagKeyframe);
+    assert(!rx.waiting_for_idr() && frames.size() == 8 && frames.back().frame_id == 40);
+    rx.on_decode_error();
+    send(41, 0);
+    rx.poll_maintenance(nacks, pli, now + 1200ms);
+    assert(pli && frames.size() == 8);
+    send(42, kVideoFlagKeyframe);
+    assert(!rx.waiting_for_idr() && frames.size() == 9);
+    std::cout << "[PASS] Lost PLI retries, decoder damage, IDR recovery, codec change, startup and reorder overflow\n";
+}
+
+void test_fragment_consistency() {
+    VideoFragmenter tx;
+    VideoReassembler rx;
+    std::vector<ReassembledFrame> frames;
+    std::vector<uint8_t> pixels(kUdpFragPayload + 5, 0xCD);
+    auto frags = tx.fragment_frame(1, kVideoFlagKeyframe, 1, pixels.data(), pixels.size());
+    auto fec = tx.generate_fec_packets(1, kVideoFlagKeyframe, 1, frags, 1);
+    // Parity first, short last shard, corrupt metadata in the recovered header.
+    auto bad = fec[0];
+    bad[23 + 2] ^= 1;
+    rx.push_fec_packet(bad.data(), bad.size(), frames);
+    rx.push_fragment(frags[1].data(), frags[1].size(), frames);
+    assert(frames.empty() && rx.fec_recovered() == 0);
+    auto wrong = frags[0];
+    wrong[9] ^= kVideoFlagKeyframe;
+    rx.push_fragment(wrong.data(), wrong.size(), frames);
+    rx.push_fragment(frags[0].data(), frags[0].size() - 1, frames);
+    assert(frames.empty());
+    rx.push_fragment(frags[0].data(), frags[0].size(), frames);
+    assert(frames.size() == 1 && frames[0].data == pixels);
+
+    rx.reset();
+    rx.push_fec_packet(fec[0].data(), fec[0].size(), frames);
+    rx.push_fragment(frags[1].data(), frags[1].size(), frames);
+    assert(frames.size() == 2 && frames[1].data == pixels && rx.fec_recovered() == 1);
+    std::cout << "[PASS] Parity-first FEC, invalid recovered metadata and truncated fragment rejection\n";
+}
+
+} // namespace
+
 int main() {
+    test_mouse_motion_order();
+    test_reference_order();
+    test_whole_frame_loss();
+    test_burst_loss();
+    test_reference_timeout();
+    test_fragment_consistency();
+
     // 1. Test VideoFragmenter + VideoReassembler with simulated loss & NACK recovery
     VideoFragmenter fragger;
     VideoReassembler reasm;
@@ -51,11 +304,10 @@ int main() {
     }
     assert(out.empty());
 
-    // Wait >3ms so maintenance triggers NACK
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // Advance the maintenance clock without sleeping on CI.
     std::vector<NackRequest> nacks;
     bool pli = false;
-    reasm.poll_maintenance(nacks, pli);
+    reasm.poll_maintenance(nacks, pli, std::chrono::steady_clock::now() + std::chrono::milliseconds(5));
     assert(!pli);
     assert(nacks.size() == 1);
     assert(nacks[0].frame_id == 42);

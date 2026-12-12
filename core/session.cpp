@@ -165,7 +165,7 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
                                        const std::string& expected_pin,
                                        uint16_t host_udp_port,
                                        const std::string& host_name,
-                                       const std::vector<RemoteDisplayInfo>& displays,
+                                       const AuthenticatedDisplays& on_authenticated,
                                        SessionCipher& out_cipher,
                                        bool require_encryption,
                                        const std::string& host_id,
@@ -312,9 +312,10 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
 
     // 4. Send AUTH_OK with display list
     {
+        res.displays = on_authenticated();
         ByteWriter w;
-        w.write_u16(static_cast<uint16_t>(displays.size()));
-        for (const auto& d : displays) {
+        w.write_u16(static_cast<uint16_t>(res.displays.size()));
+        for (const auto& d : res.displays) {
             w.write_u16(d.index);
             w.write_u16(d.width);
             w.write_u16(d.height);
@@ -338,7 +339,6 @@ HandshakeResult perform_host_handshake(TcpSocket& sock,
     res.used_trusted_token = used_token;
     res.pair_requested = pair_requested;
     res.peer_caps = peer_caps;
-    res.displays = displays;
     return res;
 }
 

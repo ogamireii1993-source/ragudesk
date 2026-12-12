@@ -1,3 +1,5 @@
+#import "mac_stream_options.hpp"
+#import "mac_controls.hpp"
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/QuartzCore.h>
@@ -26,66 +28,9 @@
 #include <string>
 #include <vector>
 
+using namespace ragudesk_ui;
+
 namespace {
-NSColor* ndColor(double r, double g, double b, double a = 1.0) {
-    return [NSColor colorWithSRGBRed:r green:g blue:b alpha:a];
-}
-
-// Coral-Obsidian Exact sRGB Palette (matching docs/images/linux-host-ui.png)
-NSColor* kBgTop()        { return ndColor(0x0E / 255.0, 0x13 / 255.0, 0x1D / 255.0); }
-NSColor* kBgBottom()     { return ndColor(0x0A / 255.0, 0x0E / 255.0, 0x15 / 255.0); }
-NSColor* kBgSidebar()    { return ndColor(0x11 / 255.0, 0x17 / 255.0, 0x22 / 255.0); }
-NSColor* kBgSurface()    { return ndColor(0x16 / 255.0, 0x1E / 255.0, 0x2B / 255.0); }
-NSColor* kBgPinHero()    { return ndColor(0x16 / 255.0, 0x1C / 255.0, 0x29 / 255.0); }
-NSColor* kBgInput()      { return ndColor(0x0E / 255.0, 0x13 / 255.0, 0x1C / 255.0); }
-NSColor* kBgSecondary()  { return ndColor(0x20 / 255.0, 0x28 / 255.0, 0x38 / 255.0); }
-NSColor* kBgSecHover()   { return ndColor(0x29 / 255.0, 0x33 / 255.0, 0x47 / 255.0); }
-NSColor* kBgNavHover()   { return ndColor(0x1A / 255.0, 0x22 / 255.0, 0x31 / 255.0); }
-NSColor* kBgPillVer()    { return ndColor(0x1E / 255.0, 0x26 / 255.0, 0x34 / 255.0); }
-NSColor* kBgDropZone()   { return ndColor(0x14 / 255.0, 0x1B / 255.0, 0x27 / 255.0); }
-NSColor* kBorderHair(double a = 0.08) { return ndColor(1.0, 1.0, 1.0, a); }
-NSColor* kCoralStart()   { return ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0); }
-NSColor* kCoralEnd()     { return ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0); }
-NSColor* kCoralGlowBdr() { return ndColor(0xF4 / 255.0, 0xA2 / 255.0, 0x84 / 255.0, 0.50); }
-NSColor* kCoralTintTxt() { return ndColor(0xFC / 255.0, 0xA5 / 255.0, 0xA5 / 255.0); }
-NSColor* kEmerald()      { return ndColor(0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0); }
-NSColor* kEmeraldBar()   { return ndColor(0x22 / 255.0, 0xC5 / 255.0, 0x94 / 255.0); }
-NSColor* kEmeraldBg()    { return ndColor(0x13 / 255.0, 0x34 / 255.0, 0x29 / 255.0); }
-NSColor* kEmeraldBdr()   { return ndColor(0x34 / 255.0, 0xD3 / 255.0, 0x99 / 255.0, 0.42); }
-NSColor* kFailRed()      { return ndColor(0xF8 / 255.0, 0x71 / 255.0, 0x71 / 255.0); }
-NSColor* kTextPrimary()  { return ndColor(0xF8 / 255.0, 0xFA / 255.0, 0xFC / 255.0); }
-NSColor* kTextBody()     { return ndColor(0xF1 / 255.0, 0xF5 / 255.0, 0xF9 / 255.0); }
-NSColor* kTextSec()      { return ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0); }
-NSColor* kTextBtnSec()   { return ndColor(0xE2 / 255.0, 0xE8 / 255.0, 0xF0 / 255.0); }
-NSColor* kTextMuted()    { return ndColor(0x7D / 255.0, 0x8B / 255.0, 0x9D / 255.0); }
-NSColor* kTextMono()     { return ndColor(0x8A / 255.0, 0x96 / 255.0, 0xA8 / 255.0); }
-NSColor* kTextFooter()   { return ndColor(0x64 / 255.0, 0x74 / 255.0, 0x8B / 255.0); }
-NSColor* kTrough()       { return ndColor(0x1F / 255.0, 0x29 / 255.0, 0x37 / 255.0); }
-NSColor* kCyan()         { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0); }
-NSColor* kCyanText()     { return ndColor(0x67 / 255.0, 0xE8 / 255.0, 0xF9 / 255.0); }
-NSColor* kCyanBg()       { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0, 0.14); }
-NSColor* kCyanBdr()      { return ndColor(0x06 / 255.0, 0xB6 / 255.0, 0xD4 / 255.0, 0.34); }
-
-NSString* safeNSString(const std::string& s) {
-    if (s.empty()) return @"";
-    NSString* str = [[NSString alloc] initWithBytes:s.data()
-                                             length:s.size()
-                                           encoding:NSUTF8StringEncoding];
-    if (!str) {
-        str = [[NSString alloc] initWithBytes:s.data()
-                                       length:s.size()
-                                     encoding:NSISOLatin1StringEncoding];
-    }
-    return str ?: @"";
-}
-
-NSString* formatByteCount(uint64_t b) {
-    if (b < 1024ULL) return [NSString stringWithFormat:@"%llu B", static_cast<unsigned long long>(b)];
-    if (b < 1024ULL * 1024ULL) return [NSString stringWithFormat:@"%.1f KB", b / 1024.0];
-    if (b < 1024ULL * 1024ULL * 1024ULL) return [NSString stringWithFormat:@"%.1f MB", b / (1024.0 * 1024.0)];
-    return [NSString stringWithFormat:@"%.2f GB", b / (1024.0 * 1024.0 * 1024.0)];
-}
-
 struct NDTransferRecord {
     uint32_t transferId = 0;
     std::string filename;
@@ -102,8 +47,18 @@ struct NDTransferRecord {
 } // namespace
 
 // ============================================================================
-// Custom AppKit Coral-Obsidian Components (100% Native Cocoa, Zero WebView)
+// Custom AppKit Components (100% Native Cocoa, Zero WebView)
 // ============================================================================
+
+@interface NDDisplayMark : NSView
+@end
+
+@implementation NDDisplayMark
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    drawDisplayMark(self.bounds);
+}
+@end
 
 @interface NDFlippedView : NSView
 @end
@@ -178,278 +133,10 @@ struct NDTransferRecord {
 }
 @end
 
-typedef NS_ENUM(NSInteger, NDButtonStyle) {
-    NDButtonStylePrimaryCoral = 0,
-    NDButtonStyleSecondaryDark = 1,
-    NDButtonStyleDangerSubtle = 2,
-    NDButtonStyleFilterIdle = 3,
-    NDButtonStyleFilterActive = 4,
-    NDButtonStyleWarmSubtle = 5,
-};
-
-@interface NDPillButton : NSButton
-@property(nonatomic, assign) NDButtonStyle pillStyle;
-- (void)setSymbol:(NSString*)sym;
-+ (instancetype)buttonWithTitle:(NSString*)title
-                         symbol:(NSString*)sym
-                          style:(NDButtonStyle)style
-                         target:(id)target
-                         action:(SEL)action;
-@end
-
-@implementation NDPillButton {
-    CAGradientLayer* _grad;
-    NSTrackingArea* _track;
-    BOOL _hovered;
-    NSImageView* _iconView;
-    NSTextField* _labelView;
-}
-
-+ (instancetype)buttonWithTitle:(NSString*)title
-                         symbol:(NSString*)sym
-                          style:(NDButtonStyle)style
-                         target:(id)target
-                         action:(SEL)action {
-    NDPillButton* b = [[NDPillButton alloc] initWithFrame:NSZeroRect];
-    b.pillStyle = style;
-    b.bordered = NO;
-    b.target = target;
-    b.action = action;
-    b.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
-    b.wantsLayer = YES;
-    b.layer.masksToBounds = YES;
-    b.layer.cornerRadius = (style == NDButtonStyleDangerSubtle)
-        ? 10.0
-        : ((style == NDButtonStyleFilterIdle || style == NDButtonStyleFilterActive) ? 6.5 : 8.0);
-
-    b->_labelView = [NSTextField labelWithString:(title ?: @"")];
-    b->_labelView.font = b.font;
-    b->_labelView.alignment = NSTextAlignmentCenter;
-    b->_labelView.lineBreakMode = NSLineBreakByTruncatingTail;
-    b->_labelView.translatesAutoresizingMaskIntoConstraints = NO;
-    b.title = title ?: @"";
-
-    NSStackView* contentStack = nil;
-    if (sym.length > 0 && (title.length > 0)) {
-        b->_iconView = [[NSImageView alloc] init];
-        if (@available(macOS 11.0, *)) {
-            b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
-            b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:11.5 weight:NSFontWeightSemibold];
-        }
-        b->_iconView.translatesAutoresizingMaskIntoConstraints = NO;
-        [b->_iconView.widthAnchor constraintEqualToConstant:14].active = YES;
-        [b->_iconView.heightAnchor constraintEqualToConstant:14].active = YES;
-        contentStack = [NSStackView stackViewWithViews:@[b->_iconView, b->_labelView]];
-    } else if (sym.length > 0) {
-        b->_iconView = [[NSImageView alloc] init];
-        if (@available(macOS 11.0, *)) {
-            b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:@"Action"];
-            b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:12.5 weight:NSFontWeightSemibold];
-        }
-        b->_iconView.translatesAutoresizingMaskIntoConstraints = NO;
-        [b->_iconView.widthAnchor constraintEqualToConstant:15].active = YES;
-        [b->_iconView.heightAnchor constraintEqualToConstant:15].active = YES;
-        contentStack = [NSStackView stackViewWithViews:@[b->_iconView]];
-    } else {
-        contentStack = [NSStackView stackViewWithViews:@[b->_labelView]];
-    }
-    contentStack.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-    contentStack.alignment = NSLayoutAttributeCenterY;
-    contentStack.spacing = 6;
-    contentStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [b addSubview:contentStack];
-
-    CGFloat hPad = (style == NDButtonStyleFilterIdle || style == NDButtonStyleFilterActive) ? 9.0 : 8.0;
-    [NSLayoutConstraint activateConstraints:@[
-        [contentStack.centerXAnchor constraintEqualToAnchor:b.centerXAnchor],
-        [contentStack.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-        [contentStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:b.leadingAnchor constant:hPad],
-        [contentStack.trailingAnchor constraintLessThanOrEqualToAnchor:b.trailingAnchor constant:-hPad]
-    ]];
-
-    [b refreshVisuals];
-    return b;
-}
-
-- (void)setSymbol:(NSString*)sym {
-    if (!_iconView) return;
-    if (@available(macOS 11.0, *)) {
-        _iconView.image = sym.length > 0
-            ? [NSImage imageWithSystemSymbolName:sym accessibilityDescription:self.title]
-            : nil;
-    }
-    [self refreshVisuals];
-}
-
-- (void)drawRect:(NSRect)dirtyRect {
-    (void)dirtyRect;
-}
-
-- (NSView*)hitTest:(NSPoint)point {
-    NSPoint local = [self convertPoint:point fromView:self.superview];
-    return NSPointInRect(local, self.bounds) ? self : nil;
-}
-
-- (void)setFont:(NSFont*)font {
-    [super setFont:font];
-    if (_labelView && font) _labelView.font = font;
-}
-
-- (void)setTitle:(NSString*)title {
-    [super setTitle:title ?: @""];
-    if (_labelView) _labelView.stringValue = title ?: @"";
-    [self refreshVisuals];
-}
-
-- (void)setEnabled:(BOOL)enabled {
-    [super setEnabled:enabled];
-    [self refreshVisuals];
-}
-
-- (void)setPillStyle:(NDButtonStyle)pillStyle {
-    _pillStyle = pillStyle;
-    self.wantsLayer = YES;
-    self.layer.masksToBounds = YES;
-    self.layer.cornerRadius = (pillStyle == NDButtonStyleDangerSubtle)
-        ? 10.0
-        : ((pillStyle == NDButtonStyleFilterIdle || pillStyle == NDButtonStyleFilterActive) ? 6.5 : 8.0);
-    if (_grad) _grad.cornerRadius = self.layer.cornerRadius;
-    [self refreshVisuals];
-}
-
-- (void)updateTrackingAreas {
-    [super updateTrackingAreas];
-    if (_track) [self removeTrackingArea:_track];
-    _track = [[NSTrackingArea alloc]
-        initWithRect:self.bounds
-             options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect)
-               owner:self
-            userInfo:nil];
-    [self addTrackingArea:_track];
-}
-
-- (void)mouseEntered:(NSEvent*)event {
-    [super mouseEntered:event];
-    _hovered = YES;
-    [self refreshVisuals];
-}
-
-- (void)mouseExited:(NSEvent*)event {
-    [super mouseExited:event];
-    _hovered = NO;
-    [self refreshVisuals];
-}
-
-- (void)layout {
-    [super layout];
-    if (_grad) _grad.frame = self.bounds;
-}
-
-- (void)refreshVisuals {
-    self.wantsLayer = YES;
-    self.alphaValue = self.enabled ? 1.0 : ((_pillStyle == NDButtonStyleSecondaryDark) ? 0.58 : 0.48);
-    if (_pillStyle == NDButtonStylePrimaryCoral) {
-        if (!_grad) {
-            _grad = [CAGradientLayer layer];
-            _grad.startPoint = CGPointMake(0.0, 0.5);
-            _grad.endPoint = CGPointMake(1.0, 0.5);
-            _grad.cornerRadius = self.layer.cornerRadius;
-            [self.layer insertSublayer:_grad atIndex:0];
-        }
-        _grad.colors = @[(id)kCoralStart().CGColor, (id)kCoralEnd().CGColor];
-        _grad.opacity = (_hovered && self.enabled) ? 0.90f : 1.0f;
-        _grad.frame = self.bounds;
-        self.layer.backgroundColor = [NSColor clearColor].CGColor;
-        self.layer.borderWidth = 0.0;
-        _labelView.textColor = [NSColor whiteColor];
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = [NSColor whiteColor];
-        }
-    } else if (_pillStyle == NDButtonStyleDangerSubtle) {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        BOOL hot = (_hovered && self.enabled);
-        self.layer.backgroundColor = hot
-            ? kCoralStart().CGColor
-            : [kCoralStart() colorWithAlphaComponent:0.12].CGColor;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = hot
-            ? kCoralStart().CGColor
-            : [kCoralStart() colorWithAlphaComponent:0.36].CGColor;
-        NSColor* fg = hot ? [NSColor whiteColor] : kCoralTintTxt();
-        _labelView.textColor = fg;
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = fg;
-        }
-    } else if (_pillStyle == NDButtonStyleWarmSubtle) {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        BOOL hot = (_hovered && self.enabled);
-        self.layer.backgroundColor = ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, hot ? 0.24 : 0.14).CGColor;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, hot ? 0.56 : 0.34).CGColor;
-        NSColor* fg = hot ? [NSColor whiteColor] : ndColor(0xFC / 255.0, 0xC5 / 255.0, 0xB8 / 255.0);
-        _labelView.textColor = fg;
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = fg;
-        }
-    } else if (_pillStyle == NDButtonStyleFilterActive) {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        self.layer.backgroundColor = ndColor(0x28 / 255.0, 0x33 / 255.0, 0x47 / 255.0).CGColor;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = kBorderHair(0.16).CGColor;
-        _labelView.textColor = [NSColor whiteColor];
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = [NSColor whiteColor];
-        }
-    } else if (_pillStyle == NDButtonStyleFilterIdle) {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        BOOL hot = (_hovered && self.enabled);
-        self.layer.backgroundColor = hot ? ndColor(1.0, 1.0, 1.0, 0.06).CGColor : [NSColor clearColor].CGColor;
-        self.layer.borderWidth = 0.0;
-        NSColor* fg = hot ? kTextPrimary() : kTextSec();
-        _labelView.textColor = fg;
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = fg;
-        }
-    } else {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        BOOL hot = (_hovered && self.enabled);
-        self.layer.backgroundColor = hot ? kBgSecHover().CGColor : kBgSecondary().CGColor;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = kBorderHair(hot ? 0.18 : 0.10).CGColor;
-        _labelView.textColor = kTextBtnSec();
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = kTextBtnSec();
-        }
-    }
-}
-
-@end
-
 @interface NDNavButton : NSButton
 @property(nonatomic, assign) BOOL navActive;
 @property(nonatomic, assign) BOOL drawerOpen;
-@property(nonatomic, assign) BOOL compactTopStyle;
 @property(nonatomic, assign) NSInteger badgeCount;
-+ (instancetype)navWithTitle:(NSString*)title
-                      symbol:(NSString*)sym
-                         tag:(NSInteger)tag
-                      target:(id)target
-                      action:(SEL)action;
 + (instancetype)topNavWithTitle:(NSString*)title
                          symbol:(NSString*)sym
                             tag:(NSInteger)tag
@@ -458,7 +145,6 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 @end
 
 @implementation NDNavButton {
-    CAGradientLayer* _grad;
     NSTrackingArea* _track;
     BOOL _hovered;
     NSImageView* _iconView;
@@ -467,39 +153,38 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSTextField* _badgeView;
 }
 
-+ (instancetype)buildNavWithTitle:(NSString*)title
++ (instancetype)topNavWithTitle:(NSString*)title
                            symbol:(NSString*)sym
                               tag:(NSInteger)tag
                            target:(id)target
-                           action:(SEL)action
-                          compact:(BOOL)compact {
+                           action:(SEL)action {
     NDNavButton* b = [[NDNavButton alloc] initWithFrame:NSZeroRect];
     b.tag = tag;
     b.target = target;
     b.action = action;
-    b.compactTopStyle = compact;
+    b.accessibilityLabel = title;
     b.bordered = NO;
     b.title = @"";
     b.wantsLayer = YES;
-    b.layer.cornerRadius = compact ? 8.0 : 10.0;
+    b.layer.cornerRadius = 9.0;
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    [b.heightAnchor constraintEqualToConstant:(compact ? 30.0 : 38.0)].active = YES;
+    [b.heightAnchor constraintEqualToConstant:36.0].active = YES;
 
     b->_iconView = [[NSImageView alloc] init];
     if (@available(macOS 11.0, *)) {
         b->_iconView.image = [NSImage imageWithSystemSymbolName:sym accessibilityDescription:title];
         b->_iconView.symbolConfiguration = [NSImageSymbolConfiguration
-            configurationWithPointSize:(compact ? 12.5 : 14.0) weight:NSFontWeightMedium];
+            configurationWithPointSize:12.5 weight:NSFontWeightMedium];
     }
     b->_iconView.translatesAutoresizingMaskIntoConstraints = NO;
-    [b->_iconView.widthAnchor constraintEqualToConstant:(compact ? 14 : 16)].active = YES;
-    [b->_iconView.heightAnchor constraintEqualToConstant:(compact ? 14 : 16)].active = YES;
+    [b->_iconView.widthAnchor constraintEqualToConstant:14].active = YES;
+    [b->_iconView.heightAnchor constraintEqualToConstant:14].active = YES;
 
     b->_labelView = [NSTextField labelWithString:title];
-    b->_labelView.font = [NSFont systemFontOfSize:(compact ? 12.0 : 13.0) weight:NSFontWeightSemibold];
+    b->_labelView.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold];
     b->_labelView.lineBreakMode = NSLineBreakByTruncatingTail;
     b->_labelView.translatesAutoresizingMaskIntoConstraints = NO;
-    [b->_labelView setContentCompressionResistancePriority:compact ? NSLayoutPriorityRequired : NSLayoutPriorityDefaultLow
+    [b->_labelView setContentCompressionResistancePriority:NSLayoutPriorityRequired
                                             forOrientation:NSLayoutConstraintOrientationHorizontal];
 
     b->_badgePill = [[NSView alloc] init];
@@ -526,52 +211,21 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         [b->_badgeView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.trailingAnchor constant:-5]
     ]];
 
-    if (compact) {
-        NSStackView* row = [NSStackView stackViewWithViews:@[b->_iconView, b->_labelView, b->_badgePill]];
-        row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
-        row.alignment = NSLayoutAttributeCenterY;
-        row.spacing = 6;
-        row.detachesHiddenViews = YES;
-        row.translatesAutoresizingMaskIntoConstraints = NO;
-        [b addSubview:row];
-        [NSLayoutConstraint activateConstraints:@[
-            [row.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-            [row.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:11],
-            [row.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-11]
-        ]];
-    } else {
-        [b addSubview:b->_iconView];
-        [b addSubview:b->_labelView];
-        [b addSubview:b->_badgePill];
-        [NSLayoutConstraint activateConstraints:@[
-            [b->_iconView.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:12],
-            [b->_iconView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-            [b->_labelView.leadingAnchor constraintEqualToAnchor:b->_iconView.trailingAnchor constant:10],
-            [b->_labelView.trailingAnchor constraintLessThanOrEqualToAnchor:b->_badgePill.leadingAnchor constant:-6],
-            [b->_labelView.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
-            [b->_badgePill.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-10],
-            [b->_badgePill.centerYAnchor constraintEqualToAnchor:b.centerYAnchor]
-        ]];
-    }
+    NSStackView* row = [NSStackView stackViewWithViews:@[b->_iconView, b->_labelView, b->_badgePill]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 6;
+    row.detachesHiddenViews = YES;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [b addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+        [row.leadingAnchor constraintEqualToAnchor:b.leadingAnchor constant:11],
+        [row.trailingAnchor constraintEqualToAnchor:b.trailingAnchor constant:-11]
+    ]];
 
     [b refreshVisuals];
     return b;
-}
-
-+ (instancetype)navWithTitle:(NSString*)title
-                      symbol:(NSString*)sym
-                         tag:(NSInteger)tag
-                      target:(id)target
-                      action:(SEL)action {
-    return [self buildNavWithTitle:title symbol:sym tag:tag target:target action:action compact:NO];
-}
-
-+ (instancetype)topNavWithTitle:(NSString*)title
-                         symbol:(NSString*)sym
-                            tag:(NSInteger)tag
-                         target:(id)target
-                         action:(SEL)action {
-    return [self buildNavWithTitle:title symbol:sym tag:tag target:target action:action compact:YES];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -626,68 +280,16 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     [self refreshVisuals];
 }
 
-- (void)layout {
-    [super layout];
-    if (_grad) _grad.frame = self.bounds;
-}
-
 - (void)refreshVisuals {
     self.wantsLayer = YES;
-    if (_navActive) {
-        if (!_grad) {
-            _grad = [CAGradientLayer layer];
-            _grad.startPoint = CGPointMake(0.5, 1.0);
-            _grad.endPoint = CGPointMake(0.5, 0.0);
-            _grad.cornerRadius = 10.0;
-            [self.layer insertSublayer:_grad atIndex:0];
-        }
-        _grad.colors = @[
-            (id)ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, 0.10).CGColor,
-            (id)ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.20).CGColor
-        ];
-        _grad.cornerRadius = _compactTopStyle ? 8.0 : 10.0;
-        _grad.frame = self.bounds;
-        self.layer.backgroundColor = [NSColor clearColor].CGColor;
-        self.layer.borderWidth = 1.0;
-        self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.45).CGColor;
-        self.layer.shadowColor = kCoralStart().CGColor;
-        self.layer.shadowOpacity = 0.22f;
-        self.layer.shadowRadius = 10.0;
-        self.layer.shadowOffset = CGSizeMake(0.0, -2.0);
-        _labelView.textColor = [NSColor whiteColor];
-        if (@available(macOS 10.14, *)) {
-            _iconView.contentTintColor = kCoralEnd();
-        }
-    } else {
-        if (_grad) {
-            [_grad removeFromSuperlayer];
-            _grad = nil;
-        }
-        self.layer.shadowOpacity = 0.0f;
-        if (_hovered) {
-            self.layer.backgroundColor = (_compactTopStyle
-                ? ndColor(0x23 / 255.0, 0x2D / 255.0, 0x40 / 255.0)
-                : kBgNavHover()).CGColor;
-            self.layer.borderWidth = _compactTopStyle ? 1.0 : 0.0;
-            self.layer.borderColor = kBorderHair(0.14).CGColor;
-            _labelView.textColor = kTextPrimary();
-            if (@available(macOS 10.14, *)) _iconView.contentTintColor = kTextPrimary();
-        } else if (_drawerOpen) {
-            self.layer.backgroundColor = [kBgNavHover() colorWithAlphaComponent:0.85].CGColor;
-            self.layer.borderWidth = 1.0;
-            self.layer.borderColor = ndColor(0xF4 / 255.0, 0x7A / 255.0, 0x60 / 255.0, 0.35).CGColor;
-            _labelView.textColor = kTextBody();
-            if (@available(macOS 10.14, *)) _iconView.contentTintColor = kCoralEnd();
-        } else {
-            self.layer.backgroundColor = (_compactTopStyle
-                ? ndColor(0x18 / 255.0, 0x20 / 255.0, 0x2E / 255.0)
-                : [NSColor clearColor]).CGColor;
-            self.layer.borderWidth = _compactTopStyle ? 1.0 : 0.0;
-            self.layer.borderColor = kBorderHair(0.09).CGColor;
-            _labelView.textColor = _compactTopStyle ? ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0) : kTextSec();
-            if (@available(macOS 10.14, *)) _iconView.contentTintColor = kTextSec();
-        }
-    }
+    const BOOL selected = _navActive || _drawerOpen;
+    NSColor* fill = selected ? kEmeraldBg() : (_hovered ? kBgNavHover() : NSColor.clearColor);
+    NSColor* text = selected ? kMint() : (_hovered ? kTextPrimary() : kTextSec());
+    self.layer.backgroundColor = fill.CGColor;
+    self.layer.borderWidth = selected ? 1.0 : 0.0;
+    self.layer.borderColor = kAccentBorder(0.26).CGColor;
+    _labelView.textColor = text;
+    _iconView.contentTintColor = text;
 }
 
 @end
@@ -825,7 +427,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     self.wantsLayer = YES;
     BOOL on = (self.state == NSControlStateValueOn);
     if (on) {
-        NSColor* c = _emeraldStyle ? kEmeraldBar() : kCoralStart();
+        NSColor* c = _emeraldStyle ? kEmeraldBar() : kMint();
         self.layer.backgroundColor = c.CGColor;
         self.layer.borderWidth = 1.0;
         self.layer.borderColor = c.CGColor;
@@ -847,53 +449,6 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         self.state = (self.state == NSControlStateValueOn) ? NSControlStateValueOff : NSControlStateValueOn;
         [self sendAction:self.action to:self.target];
     }
-}
-
-@end
-
-@interface NDProgressBarView : NSView
-@property(nonatomic, assign) double fraction; // 0.0 .. 1.0
-@end
-
-@implementation NDProgressBarView {
-    CALayer* _fillLayer;
-}
-
-- (instancetype)initWithFrame:(NSRect)frame {
-    self = [super initWithFrame:frame];
-    if (self) {
-        self.wantsLayer = YES;
-        self.layer.backgroundColor = kTrough().CGColor;
-        self.layer.cornerRadius = 2.5;
-        self.layer.masksToBounds = YES;
-        self.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.heightAnchor constraintEqualToConstant:5].active = YES;
-
-        _fillLayer = [CALayer layer];
-        _fillLayer.backgroundColor = kEmeraldBar().CGColor;
-        _fillLayer.cornerRadius = 2.5;
-        [self.layer addSublayer:_fillLayer];
-    }
-    return self;
-}
-
-- (void)setFraction:(double)fraction {
-    _fraction = std::clamp(fraction, 0.0, 1.0);
-    [self updateFillFrame];
-}
-
-- (void)layout {
-    [super layout];
-    [self updateFillFrame];
-}
-
-- (void)updateFillFrame {
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    _fillLayer.frame = CGRectMake(0.0, 0.0, (w > 0.0) ? (w * _fraction) : 0.0, h);
-    [CATransaction commit];
 }
 
 @end
@@ -1020,14 +575,14 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
 - (void)refreshStyle {
     BOOL hot = (_hovered || _dragActive);
     self.layer.backgroundColor = hot
-        ? [kCoralEnd() colorWithAlphaComponent:0.12].CGColor
+        ? [kMintLight() colorWithAlphaComponent:0.12].CGColor
         : kBgDropZone().CGColor;
     _dash.strokeColor = hot
-        ? kCoralEnd().CGColor
-        : [kCoralEnd() colorWithAlphaComponent:0.42].CGColor;
+        ? kMintLight().CGColor
+        : [kMintLight() colorWithAlphaComponent:0.42].CGColor;
     _label.textColor = hot ? kTextPrimary() : kTextSec();
     if (@available(macOS 10.14, *)) {
-        _iconView.contentTintColor = hot ? kCoralEnd() : kTextSec();
+        _iconView.contentTintColor = hot ? kMintLight() : kTextSec();
     }
 }
 
@@ -1091,7 +646,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     (void)dirtyRect;
     NSRect b = self.bounds;
     if (b.size.width < 4 || b.size.height < 4) return;
-    NSColor* c = _strokeColor ?: ndColor(0x22 / 255.0, 0xC5 / 255.0, 0x5E / 255.0);
+    NSColor* c = _strokeColor ?: kMint();
 
     [[NSColor colorWithSRGBRed:1.0 green:1.0 blue:1.0 alpha:0.06] setStroke];
     NSBezierPath* base = [NSBezierPath bezierPath];
@@ -1282,8 +837,8 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     [[NSBezierPath bezierPathWithRoundedRect:b xRadius:10.0 yRadius:10.0] addClip];
 
     NSGradient* bg = [[NSGradient alloc]
-        initWithStartingColor:ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0)
-                  endingColor:ndColor(0x16 / 255.0, 0x1E / 255.0, 0x2E / 255.0)];
+        initWithStartingColor:kBgBottom()
+                  endingColor:kBgSurface()];
     [bg drawInRect:b angle:90.0];
 
     NSImage* activeImg = (_thumbnailImage && _thumbnailImage.size.width > 0 && _thumbnailImage.size.height > 0)
@@ -1309,14 +864,14 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
                         hints:nil];
 
         NSGradient* topFade = [[NSGradient alloc]
-            initWithStartingColor:ndColor(0.03, 0.05, 0.08, 0.0)
-                      endingColor:ndColor(0.03, 0.05, 0.08, 0.56)];
+            initWithStartingColor:NSColor.clearColor
+                      endingColor:rgb(0x090E19, 0.56)];
         [topFade drawInRect:NSMakeRect(0, b.size.height - 42, b.size.width, 42) angle:90.0];
     } else if (_online) {
         // Minimal abstract desktop wireframe placeholder if asset unavailable
         NSRect win = NSMakeRect(b.size.width * 0.16, b.size.height * 0.18, b.size.width * 0.68, b.size.height * 0.58);
         NSBezierPath* wp = [NSBezierPath bezierPathWithRoundedRect:win xRadius:6 yRadius:6];
-        [ndColor(0x18 / 255.0, 0x22 / 255.0, 0x34 / 255.0, 0.85) setFill];
+        [kBgSurface(0.85) setFill];
         [wp fill];
         [kBorderHair(0.10) setStroke];
         [wp setLineWidth:1.0];
@@ -1325,7 +880,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
         // Clean crescent fallback if asset unavailable (no opaque smudge artifact)
         NSRect card = NSMakeRect(b.size.width * 0.24, b.size.height * 0.16, b.size.width * 0.52, b.size.height * 0.60);
         NSBezierPath* cp = [NSBezierPath bezierPathWithRoundedRect:card xRadius:8 yRadius:8];
-        [ndColor(0x1E / 255.0, 0x25 / 255.0, 0x33 / 255.0, 0.65) setFill];
+        [rgb(0x1D2C43, 0.65) setFill];
         [cp fill];
         CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
         if (ctx) {
@@ -1333,7 +888,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
             CGFloat cy = NSMidY(card);
             CGContextBeginTransparencyLayer(ctx, nullptr);
             NSBezierPath* outer = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 12, cy - 12, 24, 24)];
-            [ndColor(0x94 / 255.0, 0xA3 / 255.0, 0xB8 / 255.0, 0.55) setFill];
+            [rgb(0x9BADCA, 0.55) setFill];
             [outer fill];
             CGContextSetBlendMode(ctx, kCGBlendModeClear);
             NSBezierPath* cut = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(cx - 4, cy - 9, 20, 20)];
@@ -1347,7 +902,7 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     [self drawPillString:osTxt
                     icon:_osIconImage
                     atPt:NSMakePoint(8.0, b.size.height - 31.0)
-                      bg:ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0, 0.88)
+                      bg:rgb(0x090E19, 0.88)
                      bdr:kBorderHair(0.16)
                textColor:kTextPrimary()];
 
@@ -1355,15 +910,9 @@ typedef NS_ENUM(NSInteger, NDButtonStyle) {
     NSString* routeTxt = (_customRouteBadge.length > 0)
         ? _customRouteBadge
         : (!_online ? @"Offline" : (_isRemoteRoute ? @"Remote P2P" : @"LAN · Direct"));
-    NSColor* rBg = !_online ? ndColor(0x1E / 255.0, 0x26 / 255.0, 0x34 / 255.0, 0.90)
-                            : (_isRemoteRoute ? ndColor(0x28 / 255.0, 0xC2 / 255.0, 0xEB / 255.0, 0.96)
-                                              : ndColor(0x24 / 255.0, 0xB8 / 255.0, 0x74 / 255.0, 0.96));
-    NSColor* rBdr = !_online ? kBorderHair(0.14)
-                             : (_isRemoteRoute ? ndColor(0xA5 / 255.0, 0xF3 / 255.0, 0xFC / 255.0, 0.45)
-                                               : ndColor(0x6E / 255.0, 0xE7 / 255.0, 0xB7 / 255.0, 0.45));
-    NSColor* rFg = !_online ? ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0)
-                            : (_isRemoteRoute ? ndColor(0x05 / 255.0, 0x1E / 255.0, 0x2A / 255.0)
-                                              : ndColor(0x05 / 255.0, 0x1F / 255.0, 0x13 / 255.0));
+    NSColor* rBg = !_online ? kBgPillVer() : (_isRemoteRoute ? kLilac() : kMint());
+    NSColor* rBdr = !_online ? kStroke() : kBorderHair(0.16);
+    NSColor* rFg = !_online ? kTextMono() : kBgBottom();
     NSImage* routeIcon = nil;
     if (_online && _isRemoteRoute) {
         if (@available(macOS 12.0, *)) {
@@ -1430,10 +979,7 @@ struct NDDisplayDevice {
     NDNavButton* _navSettings;
     NDPillButton* _sidebarQuitBtn;
 
-    // Bottom Telemetry Bar & Split Hub Left/Right Telemetry
-    NSView* _localNodeDot;
-    NSTextField* _localNodeTitle;
-    NSTextField* _localNodeSub;
+    // Telemetry strip
     NSView* _bottomBarDot;
     NSTextField* _bottomBarLabel;
     NSTextField* _bottomBarRightLabel;
@@ -1442,7 +988,7 @@ struct NDDisplayDevice {
     std::string _remoteIdStr;
     uint16_t _activeHostPort;
 
-    // Dual-Mode Split Hub Left Pane (Host Controls & Profiles)
+    // Overview host controls and profiles
     NDToggleSwitch* _hubHostSwitch;
     NSBox* _hubHostPill;
     NSTextField* _hubHostPillLabel;
@@ -1466,12 +1012,10 @@ struct NDDisplayDevice {
     std::mutex _transfersMu;
     std::vector<NDTransferRecord> _transfers;
 
-    // Devices / Split Hub page (v2.0 Dual-Mode Split Hub)
+    // Overview connection and device list
     NSInteger _deviceFilter;
     NSMutableArray<NDPillButton*>* _filterBtns;
     NSTextField* _searchField;
-    BOOL _quickConnectVisible;
-    NSBox* _quickConnectBox;
     NSTextField* _ipField;
     NSTextField* _portField;
     NSTextField* _pinField;
@@ -1545,14 +1089,13 @@ struct NDDisplayDevice {
 
     _drawerVisible = NO;
     _deviceFilter = 0;
-    _quickConnectVisible = YES;
     _localHostId = novadesk::load_or_create_host_id();
     _remoteIdStr = novadesk::format_remote_id(_localHostId);
     _activeHostPort = novadesk::kControlPort;
     _pinKeycaps = [NSMutableArray arrayWithCapacity:6];
     _hubPinKeycaps = [NSMutableArray arrayWithCapacity:6];
     _hubPresetBtns = [NSMutableArray arrayWithCapacity:4];
-    _hubEncHistory = [NSMutableArray arrayWithArray:@[@0.2, @0.22, @0.21, @0.23, @0.2, @0.21, @0.22, @0.2]];
+    _hubEncHistory = [NSMutableArray arrayWithCapacity:24];
     _filterBtns = [NSMutableArray arrayWithCapacity:4];
     _sparkMap = [NSMutableDictionary dictionary];
     _rttMap = [NSMutableDictionary dictionary];
@@ -1682,7 +1225,7 @@ struct NDDisplayDevice {
 }
 
 - (NSBox*)makeCardBox {
-    return [self makeCardBoxWithBg:kBgSurface() radius:13.0 borderColor:kBorderHair(0.08)];
+    return [self makeCardBoxWithBg:kBgSurface() radius:14.0 borderColor:kStroke()];
 }
 
 - (NSTextField*)makeDarkTextFieldWithPlaceholder:(NSString*)placeholder font:(NSFont*)font {
@@ -1696,7 +1239,7 @@ struct NDDisplayDevice {
     tf.usesSingleLineMode = YES;
     tf.bordered = NO;
     tf.drawsBackground = NO;
-    tf.focusRingType = NSFocusRingTypeNone;
+    tf.focusRingType = NSFocusRingTypeExterior;
     tf.font = font;
     tf.textColor = kTextBody();
     if (placeholder.length > 0) {
@@ -1711,7 +1254,7 @@ struct NDDisplayDevice {
     tf.layer.backgroundColor = kBgInput().CGColor;
     tf.layer.cornerRadius = 8.0;
     tf.layer.borderWidth = 1.0;
-    tf.layer.borderColor = kBorderHair(0.10).CGColor;
+    tf.layer.borderColor = kStroke().CGColor;
     tf.translatesAutoresizingMaskIntoConstraints = NO;
     return tf;
 }
@@ -1762,10 +1305,10 @@ struct NDDisplayDevice {
 
     NSView* root = _mainWindow.contentView;
 
-    // 1. Top Utility Bar (54pt, #10151F + 1px bottom hairline; x>=82 clears traffic lights)
+    // Keep the window controls clear of the navigation bar.
     NSView* topBar = [[NSView alloc] init];
     topBar.wantsLayer = YES;
-    topBar.layer.backgroundColor = ndColor(0x10 / 255.0, 0x15 / 255.0, 0x1F / 255.0).CGColor;
+    topBar.layer.backgroundColor = kBgSidebar().CGColor;
     topBar.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:topBar];
 
@@ -1778,74 +1321,22 @@ struct NDDisplayDevice {
     [brandArea addGestureRecognizer:brandClick];
     [topBar addSubview:brandArea];
 
-    NSView* badgeGlow = [[NSView alloc] init];
-    badgeGlow.wantsLayer = YES;
-    badgeGlow.layer.shadowColor = kCoralStart().CGColor;
-    badgeGlow.layer.shadowOpacity = 0.45f;
-    badgeGlow.layer.shadowRadius = 10.0;
-    badgeGlow.layer.shadowOffset = CGSizeZero;
-    badgeGlow.translatesAutoresizingMaskIntoConstraints = NO;
-    [brandArea addSubview:badgeGlow];
-
-    NSView* badgeContainer = [[NSView alloc] init];
-    badgeContainer.wantsLayer = YES;
-    badgeContainer.layer.cornerRadius = 9.0;
-    badgeContainer.layer.masksToBounds = YES;
-    badgeContainer.layer.borderWidth = 1.0;
-    badgeContainer.layer.borderColor = ndColor(1.0, 1.0, 1.0, 0.22).CGColor;
-    badgeContainer.translatesAutoresizingMaskIntoConstraints = NO;
-    [badgeGlow addSubview:badgeContainer];
-
-    NDGradientView* badge = [[NDGradientView alloc] initWithTopColor:kCoralStart()
-                                                         bottomColor:kCoralEnd()
-                                                          startPoint:CGPointMake(0.0, 1.0)
-                                                            endPoint:CGPointMake(1.0, 0.0)];
-    badge.translatesAutoresizingMaskIntoConstraints = NO;
-    [badgeContainer addSubview:badge];
-
-    NSTextField* badgeLbl = [NSTextField labelWithString:@"RD"];
-    badgeLbl.font = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightHeavy];
-    badgeLbl.textColor = [NSColor whiteColor];
-    badgeLbl.alignment = NSTextAlignmentCenter;
-    badgeLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    [badge addSubview:badgeLbl];
-    [NSLayoutConstraint activateConstraints:@[
-        [badge.topAnchor constraintEqualToAnchor:badgeContainer.topAnchor],
-        [badge.bottomAnchor constraintEqualToAnchor:badgeContainer.bottomAnchor],
-        [badge.leadingAnchor constraintEqualToAnchor:badgeContainer.leadingAnchor],
-        [badge.trailingAnchor constraintEqualToAnchor:badgeContainer.trailingAnchor],
-        [badgeLbl.centerXAnchor constraintEqualToAnchor:badge.centerXAnchor],
-        [badgeLbl.centerYAnchor constraintEqualToAnchor:badge.centerYAnchor]
-    ]];
+    NDDisplayMark* mark = [[NDDisplayMark alloc] init];
+    mark.translatesAutoresizingMaskIntoConstraints = NO;
+    [brandArea addSubview:mark];
 
     NSTextField* brand = [NSTextField labelWithString:@"RaguDesk"];
-    brand.font = [NSFont systemFontOfSize:15 weight:NSFontWeightBold];
+    brand.font = [NSFont systemFontOfSize:19 weight:NSFontWeightBold];
     brand.textColor = kTextPrimary();
     brand.translatesAutoresizingMaskIntoConstraints = NO;
     [brandArea addSubview:brand];
 
-    NSBox* verPill = [self makeCardBoxWithBg:kBgPillVer() radius:5.5 borderColor:kCoralGlowBdr()];
-    [brandArea addSubview:verPill];
-
-    NSTextField* verPillTxt = [NSTextField labelWithString:@"2.0"];
-    verPillTxt.font = [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightBold];
-    verPillTxt.textColor = kCoralEnd();
-    verPillTxt.translatesAutoresizingMaskIntoConstraints = NO;
-    [verPill.contentView addSubview:verPillTxt];
-
-    NSTextField* tag = [NSTextField labelWithString:@"ScreenCaptureKit · Zero-Copy Engine"];
-    tag.font = [NSFont systemFontOfSize:10 weight:NSFontWeightMedium];
-    tag.textColor = kTextMuted();
-    tag.lineBreakMode = NSLineBreakByTruncatingTail;
-    tag.translatesAutoresizingMaskIntoConstraints = NO;
-    [brandArea addSubview:tag];
-
-    _navDevices = [NDNavButton topNavWithTitle:@"Split Hub" symbol:@"rectangle.split.2x1" tag:0 target:self action:@selector(navClicked:)];
-    _navHost = [NDNavButton topNavWithTitle:@"Host Studio" symbol:@"terminal" tag:1 target:self action:@selector(navClicked:)];
-    _navRelay = [NDNavButton topNavWithTitle:@"WAN Relay" symbol:@"arrow.up.right" tag:2 target:self action:@selector(navClicked:)];
-    _navTransfers = [NDNavButton topNavWithTitle:@"Transfers" symbol:@"folder" tag:99 target:self action:@selector(toggleDrawerClicked:)];
+    _navDevices = [NDNavButton topNavWithTitle:@"Overview" symbol:@"square.grid.2x2" tag:0 target:self action:@selector(navClicked:)];
+    _navHost = [NDNavButton topNavWithTitle:@"Host Studio" symbol:@"display" tag:1 target:self action:@selector(navClicked:)];
+    _navRelay = [NDNavButton topNavWithTitle:@"WAN Relay" symbol:@"network" tag:2 target:self action:@selector(navClicked:)];
+    _navTransfers = [NDNavButton topNavWithTitle:@"Transfers" symbol:@"arrow.up.arrow.down" tag:99 target:self action:@selector(toggleDrawerClicked:)];
     _navTransfers.drawerOpen = _drawerVisible;
-    _navSettings = [NDNavButton topNavWithTitle:@"Settings" symbol:@"gearshape" tag:3 target:self action:@selector(navClicked:)];
+    _navSettings = [NDNavButton topNavWithTitle:@"Settings" symbol:@"slider.horizontal.3" tag:3 target:self action:@selector(navClicked:)];
 
     _sidebarQuitBtn = [NDPillButton buttonWithTitle:@""
                                              symbol:@"power"
@@ -1853,6 +1344,7 @@ struct NDDisplayDevice {
                                              target:self
                                              action:@selector(sidebarQuitClicked:)];
     _sidebarQuitBtn.toolTip = @"Quit RaguDesk";
+    _sidebarQuitBtn.accessibilityLabel = _sidebarQuitBtn.toolTip;
     _sidebarQuitBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [_sidebarQuitBtn.widthAnchor constraintEqualToConstant:32].active = YES;
     [_sidebarQuitBtn.heightAnchor constraintEqualToConstant:30].active = YES;
@@ -1866,7 +1358,7 @@ struct NDDisplayDevice {
     navStack.translatesAutoresizingMaskIntoConstraints = NO;
     [topBar addSubview:navStack];
 
-    // 2. Center Workspace (#0E131D -> #0A0E15)
+    // Workspace
     NDGradientView* center = [[NDGradientView alloc] initWithTopColor:kBgTop()
                                                           bottomColor:kBgBottom()
                                                            startPoint:CGPointMake(0.5, 1.0)
@@ -1894,11 +1386,15 @@ struct NDDisplayDevice {
     _fileDrawer.hidden = YES;
     [root addSubview:_fileDrawer];
     _drawerWidthConstraint = [_fileDrawer.widthAnchor constraintEqualToConstant:0.0];
+    // On narrow windows the drawer can overlay the workspace without
+    // compressing the connection form, labels and device controls.
+    NSLayoutConstraint* dockDrawer = [center.trailingAnchor constraintEqualToAnchor:_fileDrawer.leadingAnchor];
+    dockDrawer.priority = NSLayoutPriorityDefaultHigh;
 
     // 4. Bottom 3-Zone Telemetry Strip (28pt)
     NSView* bottomBar = [[NSView alloc] init];
     bottomBar.wantsLayer = YES;
-    bottomBar.layer.backgroundColor = ndColor(0x0B / 255.0, 0x0F / 255.0, 0x17 / 255.0).CGColor;
+    bottomBar.layer.backgroundColor = kBgBottom().CGColor;
     bottomBar.translatesAutoresizingMaskIntoConstraints = NO;
     [root addSubview:bottomBar];
 
@@ -1940,7 +1436,7 @@ struct NDDisplayDevice {
         [topBar.topAnchor constraintEqualToAnchor:root.topAnchor],
         [topBar.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
         [topBar.trailingAnchor constraintEqualToAnchor:root.trailingAnchor],
-        [topBar.heightAnchor constraintEqualToConstant:54],
+        [topBar.heightAnchor constraintEqualToConstant:62],
 
         [topBorder.bottomAnchor constraintEqualToAnchor:topBar.bottomAnchor],
         [topBorder.leadingAnchor constraintEqualToAnchor:topBar.leadingAnchor],
@@ -1950,29 +1446,13 @@ struct NDDisplayDevice {
         [brandArea.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
         [brandArea.heightAnchor constraintEqualToConstant:36],
 
-        [badgeGlow.leadingAnchor constraintEqualToAnchor:brandArea.leadingAnchor],
-        [badgeGlow.centerYAnchor constraintEqualToAnchor:brandArea.centerYAnchor],
-        [badgeGlow.widthAnchor constraintEqualToConstant:32],
-        [badgeGlow.heightAnchor constraintEqualToConstant:32],
-
-        [badgeContainer.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor],
-        [badgeContainer.bottomAnchor constraintEqualToAnchor:badgeGlow.bottomAnchor],
-        [badgeContainer.leadingAnchor constraintEqualToAnchor:badgeGlow.leadingAnchor],
-        [badgeContainer.trailingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor],
-
-        [brand.topAnchor constraintEqualToAnchor:badgeGlow.topAnchor constant:-1],
-        [brand.leadingAnchor constraintEqualToAnchor:badgeGlow.trailingAnchor constant:9],
-
-        [verPill.centerYAnchor constraintEqualToAnchor:brand.centerYAnchor],
-        [verPill.leadingAnchor constraintEqualToAnchor:brand.trailingAnchor constant:6],
-        [verPill.widthAnchor constraintEqualToConstant:28],
-        [verPill.heightAnchor constraintEqualToConstant:17],
-        [verPillTxt.centerXAnchor constraintEqualToAnchor:verPill.contentView.centerXAnchor],
-        [verPillTxt.centerYAnchor constraintEqualToAnchor:verPill.contentView.centerYAnchor],
-
-        [tag.topAnchor constraintEqualToAnchor:brand.bottomAnchor constant:1],
-        [tag.leadingAnchor constraintEqualToAnchor:brand.leadingAnchor],
-        [tag.trailingAnchor constraintEqualToAnchor:brandArea.trailingAnchor],
+        [mark.leadingAnchor constraintEqualToAnchor:brandArea.leadingAnchor],
+        [mark.centerYAnchor constraintEqualToAnchor:brandArea.centerYAnchor],
+        [mark.widthAnchor constraintEqualToConstant:34],
+        [mark.heightAnchor constraintEqualToConstant:34],
+        [brand.centerYAnchor constraintEqualToAnchor:brandArea.centerYAnchor],
+        [brand.leadingAnchor constraintEqualToAnchor:mark.trailingAnchor constant:10],
+        [brand.trailingAnchor constraintEqualToAnchor:brandArea.trailingAnchor],
 
         [navStack.centerYAnchor constraintEqualToAnchor:topBar.centerYAnchor],
         [navStack.trailingAnchor constraintEqualToAnchor:topBar.trailingAnchor constant:-14],
@@ -2005,7 +1485,9 @@ struct NDDisplayDevice {
         [center.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
         [center.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
         [center.leadingAnchor constraintEqualToAnchor:root.leadingAnchor],
-        [center.trailingAnchor constraintEqualToAnchor:_fileDrawer.leadingAnchor],
+        [center.widthAnchor constraintGreaterThanOrEqualToConstant:1080],
+        [center.trailingAnchor constraintLessThanOrEqualToAnchor:root.trailingAnchor],
+        dockDrawer,
 
         [_fileDrawer.topAnchor constraintEqualToAnchor:topBar.bottomAnchor],
         [_fileDrawer.bottomAnchor constraintEqualToAnchor:bottomBar.topAnchor],
@@ -2098,9 +1580,9 @@ struct NDDisplayDevice {
     for (NSBox* tile in _hubPresetBtns) {
         BOOL active = (tile.identifier != nil && tile.identifier.integerValue == activeTag);
         tile.fillColor = active
-            ? ndColor(0xE9 / 255.0, 0x53 / 255.0, 0x4F / 255.0, 0.14)
+            ? kEmeraldBg()
             : kBgSurface();
-        tile.borderColor = active ? kCoralGlowBdr() : kBorderHair(0.09);
+        tile.borderColor = active ? kAccentBorder() : kBorderHair(0.09);
     }
 }
 
@@ -2110,21 +1592,6 @@ struct NDDisplayDevice {
     if (idx >= 0 && idx < _presetPopup.numberOfItems) {
         [_presetPopup selectItemAtIndex:idx];
         [self presetChanged:nil];
-    }
-}
-
-- (void)setQuickConnectVisible:(BOOL)visible {
-    (void)visible;
-    _quickConnectVisible = YES;
-    if (_quickConnectBox) _quickConnectBox.hidden = NO;
-}
-
-- (void)toggleQuickConnectClicked:(id)sender {
-    (void)sender;
-    if (_ipField && _ipField.stringValue.length > 0 && _pinField) {
-        [_mainWindow makeFirstResponder:_pinField];
-    } else if (_ipField) {
-        [_mainWindow makeFirstResponder:_ipField];
     }
 }
 
@@ -2191,23 +1658,88 @@ struct NDDisplayDevice {
         _hubPeersPillLabel.textColor = lanOnline > 0 ? kEmerald() : kTextSec();
         _hubPeersPillLabel.stringValue = [NSString stringWithFormat:@"● %zu online", lanOnline];
     }
-    if (_localNodeTitle) {
-        _localNodeTitle.stringValue = hosting ? @"This Mac · Hosting" : @"This Mac · Ready";
+}
+
+- (NSBox*)buildQuickConnectCard {
+    NSBox* card = [self makeCardBox];
+    NSView* content = card.contentView;
+    NSTextField* title = [NSTextField labelWithString:@"Quick connect"];
+    title.font = [NSFont systemFontOfSize:21 weight:NSFontWeightBold];
+    title.textColor = kTextPrimary();
+    title.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:title];
+
+    NSFont* mono = [NSFont monospacedSystemFontOfSize:13 weight:NSFontWeightMedium];
+    _ipField = [self makeDarkTextFieldWithPlaceholder:@"IP address or remote ID" font:mono];
+    _portField = [self makeDarkTextFieldWithPlaceholder:@"Port" font:mono];
+    _portField.stringValue = [NSString stringWithFormat:@"%u", novadesk::kControlPort];
+    _pinField = [self makeDarkTextFieldWithPlaceholder:@"PIN" font:mono];
+    _ipField.accessibilityLabel = @"Host IP or remote ID";
+    _portField.accessibilityLabel = @"Port";
+    _pinField.accessibilityLabel = @"Access PIN";
+
+    _connectBtn = [NDPillButton buttonWithTitle:@"Connect" symbol:@"arrow.up.right"
+                                         style:NDButtonStylePrimary target:self action:@selector(connectClicked:)];
+    _connectBtn.font = [NSFont systemFontOfSize:13 weight:NSFontWeightBold];
+    _connectBtn.keyEquivalent = @"\r";
+    _filesBtn = [NDPillButton buttonWithTitle:@"Files" symbol:@"folder"
+                                       style:NDButtonStyleSecondaryDark target:self action:@selector(openStandaloneFiles:)];
+
+    NSStackView* row = [NSStackView stackViewWithViews:@[_ipField, _portField, _pinField, _connectBtn, _filesBtn]];
+    row.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    row.alignment = NSLayoutAttributeCenterY;
+    row.spacing = 8;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:row];
+    for (NSView* item in row.arrangedSubviews) {
+        [item.heightAnchor constraintEqualToConstant:38].active = YES;
     }
-    if (_localNodeDot) {
-        BOOL active = (hosting || lanOnline > 0);
-        _localNodeDot.layer.backgroundColor = (active ? kEmerald() : kTextMuted()).CGColor;
-        _localNodeDot.layer.shadowOpacity = active ? 0.65f : 0.0f;
-    }
+    [_ipField setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_ipField setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+
+    _spinner = [[NSProgressIndicator alloc] init];
+    _spinner.style = NSProgressIndicatorStyleSpinning;
+    _spinner.controlSize = NSControlSizeSmall;
+    _spinner.displayedWhenStopped = NO;
+    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:_spinner];
+
+    _statusLabel = [NSTextField labelWithString:@"Use the PIN shown on the other computer to pair for the first time."];
+    _statusLabel.font = [NSFont systemFontOfSize:12];
+    _statusLabel.textColor = kTextSec();
+    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
+                                            forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [content addSubview:_statusLabel];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [title.topAnchor constraintEqualToAnchor:content.topAnchor constant:16],
+        [title.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:18],
+        [_spinner.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+        [_spinner.leadingAnchor constraintEqualToAnchor:title.trailingAnchor constant:10],
+        [row.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:14],
+        [row.leadingAnchor constraintEqualToAnchor:title.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-18],
+        [_portField.widthAnchor constraintEqualToConstant:76],
+        [_pinField.widthAnchor constraintEqualToConstant:92],
+        [_connectBtn.widthAnchor constraintEqualToConstant:112],
+        [_filesBtn.widthAnchor constraintEqualToConstant:80],
+        [_statusLabel.topAnchor constraintEqualToAnchor:row.bottomAnchor constant:10],
+        [_statusLabel.leadingAnchor constraintEqualToAnchor:row.leadingAnchor],
+        [_statusLabel.trailingAnchor constraintEqualToAnchor:row.trailingAnchor],
+        [_statusLabel.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-16]
+    ]];
+    return card;
 }
 
 - (NSView*)buildDevicesPage {
     NSView* page = [[NSView alloc] init];
 
-    // ---------- LEFT SPLIT PANE (432pt): THIS PC · HOST ----------
+    // Local computer
     NSView* hostPane = [[NSView alloc] init];
     hostPane.wantsLayer = YES;
-    hostPane.layer.backgroundColor = ndColor(0x10 / 255.0, 0x15 / 255.0, 0x1F / 255.0).CGColor;
+    hostPane.layer.backgroundColor = kBgSidebar().CGColor;
     hostPane.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:hostPane];
 
@@ -2217,8 +1749,8 @@ struct NDDisplayDevice {
     splitBorder.translatesAutoresizingMaskIntoConstraints = NO;
     [hostPane addSubview:splitBorder];
 
-    NSTextField* hlTitle = [NSTextField labelWithString:@"THIS PC · HOST"];
-    hlTitle.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightHeavy];
+    NSTextField* hlTitle = [NSTextField labelWithString:@"This computer"];
+    hlTitle.font = [NSFont systemFontOfSize:21 weight:NSFontWeightBold];
     hlTitle.textColor = kTextPrimary();
     hlTitle.translatesAutoresizingMaskIntoConstraints = NO;
     [hostPane addSubview:hlTitle];
@@ -2247,7 +1779,7 @@ struct NDDisplayDevice {
     // Remote ID + LAN IP Card
     auto ips = novadesk::get_local_lan_ips();
     NSString* localIp = ips.empty() ? @"127.0.0.1" : safeNSString(ips[0]);
-    NSBox* hlRidCard = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+    NSBox* hlRidCard = [self makeCardBoxWithBg:kBgSurface()
                                         radius:10.0
                                    borderColor:kBorderHair(0.09)];
     [hostPane addSubview:hlRidCard];
@@ -2255,8 +1787,8 @@ struct NDDisplayDevice {
 
     NSTextField* hlRidK = [self makeSectionKicker:[NSString stringWithFormat:@"REMOTE ID · %@", localIp]];
     NSTextField* hlRidV = [NSTextField labelWithString:safeNSString(_remoteIdStr)];
-    hlRidV.font = [NSFont monospacedSystemFontOfSize:14.5 weight:NSFontWeightHeavy];
-    hlRidV.textColor = kTextPrimary();
+    hlRidV.font = [NSFont monospacedSystemFontOfSize:17 weight:NSFontWeightSemibold];
+    hlRidV.textColor = kMint();
     hlRidV.translatesAutoresizingMaskIntoConstraints = NO;
 
     NDPillButton* hlRidCopy = [NDPillButton buttonWithTitle:@"Copy"
@@ -2269,8 +1801,8 @@ struct NDDisplayDevice {
     [rcv addSubview:hlRidV];
     [rcv addSubview:hlRidCopy];
 
-    // Coral ACCESS PIN Hero Card
-    NSBox* hlPinCard = [self makeCardBoxWithBg:kBgPinHero() radius:12.0 borderColor:kCoralGlowBdr()];
+    // Pairing PIN
+    NSBox* hlPinCard = [self makeCardBoxWithBg:kBgPinHero() radius:12.0 borderColor:kAccentBorder()];
     [hostPane addSubview:hlPinCard];
     NSView* hpv = hlPinCard.contentView;
 
@@ -2296,7 +1828,7 @@ struct NDDisplayDevice {
     NSMutableArray<NSView*>* hubCapBoxes = [NSMutableArray arrayWithCapacity:6];
     for (NSUInteger i = 0; i < 6; ++i) {
         NSBox* kc = [self makeCardBoxWithBg:kBgSecondary() radius:8.0 borderColor:kBorderHair(0.11)];
-        [kc.widthAnchor constraintEqualToConstant:40].active = YES;
+        [kc.widthAnchor constraintEqualToConstant:45].active = YES;
         [kc.heightAnchor constraintEqualToConstant:38].active = YES;
         NSString* ch = (i < initPin.length) ? [initPin substringWithRange:NSMakeRange(i, 1)] : @"0";
         NSTextField* d = [NSTextField labelWithString:ch];
@@ -2313,24 +1845,24 @@ struct NDDisplayDevice {
         [hubCapBoxes addObject:kc];
     }
     NSStackView* hlKeycapStack = [NSStackView stackViewWithViews:hubCapBoxes];
-    hlKeycapStack.spacing = 6;
+    hlKeycapStack.spacing = 9;
     hlKeycapStack.translatesAutoresizingMaskIntoConstraints = NO;
     [hpv addSubview:hlKeycapStack];
 
     // Live Pipeline & Telemetry Sparkline Card
-    NSBox* hlWaveCard = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+    NSBox* hlWaveCard = [self makeCardBoxWithBg:kBgSurface()
                                          radius:10.0
                                     borderColor:kBorderHair(0.09)];
     [hostPane addSubview:hlWaveCard];
     NSView* wcv = hlWaveCard.contentView;
 
-    NSBox* pipePill = [self makeCardBoxWithBg:ndColor(0x0D / 255.0, 0x11 / 255.0, 0x1A / 255.0)
+    NSBox* pipePill = [self makeCardBoxWithBg:kBgInput()
                                        radius:7.0
                                   borderColor:kBorderHair(0.08)];
     [wcv addSubview:pipePill];
-    NSTextField* pipePillLbl = [NSTextField labelWithString:@"ScreenCaptureKit -> VideoToolbox -> Opus 48k"];
+    NSTextField* pipePillLbl = [NSTextField labelWithString:@"SDR capture  →  VideoToolbox  →  Opus"];
     pipePillLbl.font = [NSFont monospacedSystemFontOfSize:10.5 weight:NSFontWeightRegular];
-    pipePillLbl.textColor = ndColor(0xCB / 255.0, 0xD5 / 255.0, 0xE1 / 255.0);
+    pipePillLbl.textColor = kTextMono();
     pipePillLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     pipePillLbl.translatesAutoresizingMaskIntoConstraints = NO;
     [pipePill.contentView addSubview:pipePillLbl];
@@ -2347,7 +1879,7 @@ struct NDDisplayDevice {
     _hubTelemetryLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [wcv addSubview:_hubTelemetryLabel];
 
-    NDPillButton* hlStudioBtn = [NDPillButton buttonWithTitle:@"Studio ->"
+    NDPillButton* hlStudioBtn = [NDPillButton buttonWithTitle:@"Studio →"
                                                        symbol:nil
                                                         style:NDButtonStyleSecondaryDark
                                                        target:self
@@ -2358,10 +1890,16 @@ struct NDDisplayDevice {
 
     // 2x2 Quick Profile Tiles
     [_hubPresetBtns removeAllObjects];
-    auto makePresetTile = ^NSBox*(NSString* title, NSString* sub, NSInteger tag) {
+    auto makePresetTile = ^NSBox*(NSString* title, NSString* sub, NSString* symbol, NSInteger tag) {
         NSBox* tile = [self makeCardBoxWithBg:kBgSurface() radius:9.0 borderColor:kBorderHair(0.09)];
         tile.identifier = [NSString stringWithFormat:@"%ld", (long)tag];
         NSView* tv = tile.contentView;
+        NSImageView* icon = [[NSImageView alloc] init];
+        icon.image = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+        icon.symbolConfiguration = [NSImageSymbolConfiguration configurationWithPointSize:15 weight:NSFontWeightMedium];
+        icon.contentTintColor = kLilacText();
+        icon.translatesAutoresizingMaskIntoConstraints = NO;
+        [tv addSubview:icon];
         NSTextField* tt = [NSTextField labelWithString:title];
         tt.font = [NSFont systemFontOfSize:12 weight:NSFontWeightBold];
         tt.textColor = kTextPrimary();
@@ -2375,6 +1913,7 @@ struct NDDisplayDevice {
         hit.title = @"";
         hit.transparent = YES;
         hit.tag = tag;
+        hit.accessibilityLabel = title;
         hit.target = self;
         hit.action = @selector(hubPresetTileClicked:);
         hit.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2382,12 +1921,16 @@ struct NDDisplayDevice {
         [tv addSubview:ts];
         [tv addSubview:hit];
         [NSLayoutConstraint activateConstraints:@[
-            [tile.heightAnchor constraintEqualToConstant:44],
-            [tt.topAnchor constraintEqualToAnchor:tv.topAnchor constant:7],
-            [tt.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:10],
+            [tile.heightAnchor constraintEqualToConstant:50],
+            [icon.widthAnchor constraintEqualToConstant:20],
+            [icon.heightAnchor constraintEqualToConstant:20],
+            [icon.centerYAnchor constraintEqualToAnchor:tv.centerYAnchor],
+            [icon.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:12],
+            [tt.topAnchor constraintEqualToAnchor:tv.topAnchor constant:9],
+            [tt.leadingAnchor constraintEqualToAnchor:icon.trailingAnchor constant:10],
             [tt.trailingAnchor constraintLessThanOrEqualToAnchor:tv.trailingAnchor constant:-8],
             [ts.topAnchor constraintEqualToAnchor:tt.bottomAnchor constant:1],
-            [ts.leadingAnchor constraintEqualToAnchor:tv.leadingAnchor constant:10],
+            [ts.leadingAnchor constraintEqualToAnchor:tt.leadingAnchor],
             [ts.trailingAnchor constraintLessThanOrEqualToAnchor:tv.trailingAnchor constant:-8],
             [hit.topAnchor constraintEqualToAnchor:tv.topAnchor],
             [hit.bottomAnchor constraintEqualToAnchor:tv.bottomAnchor],
@@ -2397,10 +1940,10 @@ struct NDDisplayDevice {
         return tile;
     };
 
-    NSBox* t0 = makePresetTile(@"Gaming 120",    @"120 FPS · 50 Mbps", 2);
-    NSBox* t1 = makePresetTile(@"Desktop 4:4:4", @"Crisp Text · 25M",  1);
-    NSBox* t2 = makePresetTile(@"4K HDR",        @"10-bit P010 · 60M", 3);
-    NSBox* t3 = makePresetTile(@"WAN Saver",     @"HEVC · 10 Mbps",    4);
+    NSBox* t0 = makePresetTile(@"Gaming 120",    @"120 FPS · 35 Mbps", @"gamecontroller", 2);
+    NSBox* t1 = makePresetTile(@"Desktop 4:4:4", @"60 FPS · 25 Mbps",  @"display",        1);
+    NSBox* t2 = makePresetTile(@"4K HDR",        @"10-bit · 60 Mbps",  @"film",           3);
+    NSBox* t3 = makePresetTile(@"WAN Saver",     @"HEVC · 10 Mbps",    @"globe",          4);
     [_hubPresetBtns addObjectsFromArray:@[t0, t1, t2, t3]];
 
     NSStackView* pRow1 = [NSStackView stackViewWithViews:@[t0, t1]];
@@ -2418,13 +1961,13 @@ struct NDDisplayDevice {
     [hostPane addSubview:pRow1];
     [hostPane addSubview:pRow2];
 
-    // ---------- RIGHT SPLIT PANE (62%): REMOTE MACHINES ----------
+    // Device library
     NSView* remotePane = [[NSView alloc] init];
     remotePane.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:remotePane];
 
-    NSTextField* hdr = [NSTextField labelWithString:@"REMOTE MACHINES"];
-    hdr.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightHeavy];
+    NSTextField* hdr = [NSTextField labelWithString:@"Remote devices"];
+    hdr.font = [NSFont systemFontOfSize:21 weight:NSFontWeightBold];
     hdr.textColor = kTextPrimary();
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
     [remotePane addSubview:hdr];
@@ -2437,7 +1980,7 @@ struct NDDisplayDevice {
     _hubPeersPillLabel.translatesAutoresizingMaskIntoConstraints = NO;
     [_hubPeersPill.contentView addSubview:_hubPeersPillLabel];
 
-    NSBox* filterTrack = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
+    NSBox* filterTrack = [self makeCardBoxWithBg:kBgSurface()
                                           radius:8.5
                                      borderColor:kBorderHair(0.10)];
     [remotePane addSubview:filterTrack];
@@ -2455,7 +1998,7 @@ struct NDDisplayDevice {
         fb.tag = static_cast<NSInteger>(i);
         fb.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
         fb.translatesAutoresizingMaskIntoConstraints = NO;
-        [fb.heightAnchor constraintEqualToConstant:24].active = YES;
+        [fb.heightAnchor constraintEqualToConstant:28].active = YES;
         [fb.widthAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
         [_filterBtns addObject:fb];
         [fViews addObject:fb];
@@ -2466,7 +2009,7 @@ struct NDDisplayDevice {
     filterStack.translatesAutoresizingMaskIntoConstraints = NO;
     [ftv addSubview:filterStack];
 
-    _searchField = [self makeDarkTextFieldWithPlaceholder:@"Search"
+    _searchField = [self makeDarkTextFieldWithPlaceholder:@"Search devices"
                                                      font:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]];
     if ([_searchField.cell isKindOfClass:[NDPaddedTextFieldCell class]]) {
         ((NDPaddedTextFieldCell*)_searchField.cell).leftPad = 28.0;
@@ -2493,56 +2036,8 @@ struct NDDisplayDevice {
     topScanBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [remotePane addSubview:topScanBtn];
 
-    // Always-visible 1-Line Instant Quick Connect Bar
-    _quickConnectBox = [self makeCardBoxWithBg:ndColor(0x13 / 255.0, 0x1A / 255.0, 0x26 / 255.0)
-                                        radius:10.5
-                                   borderColor:kBorderHair(0.09)];
-    [remotePane addSubview:_quickConnectBox];
-    NSView* qcv = _quickConnectBox.contentView;
-
-    NSFont* mono12 = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightMedium];
-    _ipField = [self makeDarkTextFieldWithPlaceholder:@"Host IP or RD-XXXX-XXXX" font:mono12];
-    _portField = [self makeDarkTextFieldWithPlaceholder:@"47989" font:mono12];
-    _portField.stringValue = @"47989";
-    _pinField = [self makeDarkTextFieldWithPlaceholder:@"PIN"
-                                                  font:[NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold]];
-
-    _connectBtn = [NDPillButton buttonWithTitle:@"Connect"
-                                         symbol:nil
-                                          style:NDButtonStylePrimaryCoral
-                                         target:self
-                                         action:@selector(connectClicked:)];
-    _connectBtn.keyEquivalent = @"\r";
-    _connectBtn.translatesAutoresizingMaskIntoConstraints = NO;
-
-    _filesBtn = [NDPillButton buttonWithTitle:@"Files"
-                                       symbol:@"folder"
-                                        style:NDButtonStyleSecondaryDark
-                                       target:self
-                                       action:@selector(openStandaloneFiles:)];
-    _filesBtn.translatesAutoresizingMaskIntoConstraints = NO;
-
-    [qcv addSubview:_ipField];
-    [qcv addSubview:_portField];
-    [qcv addSubview:_pinField];
-    [qcv addSubview:_connectBtn];
-    [qcv addSubview:_filesBtn];
-
-    _spinner = [[NSProgressIndicator alloc] init];
-    _spinner.style = NSProgressIndicatorStyleSpinning;
-    _spinner.controlSize = NSControlSizeSmall;
-    _spinner.displayedWhenStopped = NO;
-    _spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [remotePane addSubview:_spinner];
-
-    _statusLabel = [NSTextField labelWithString:@"Enter IP or Remote ID + 6-digit PIN once to pair, or click any card below."];
-    _statusLabel.font = [NSFont systemFontOfSize:11];
-    _statusLabel.textColor = kTextMuted();
-    _statusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    _statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
-    [_statusLabel setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow
-                                           forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [remotePane addSubview:_statusLabel];
+    NSBox* quickConnectBox = [self buildQuickConnectCard];
+    [remotePane addSubview:quickConnectBox];
 
     NSScrollView* scroll = [[NSScrollView alloc] init];
     scroll.hasVerticalScroller = YES;
@@ -2562,6 +2057,9 @@ struct NDDisplayDevice {
     [docView addSubview:_deviceCardsStack];
     scroll.documentView = docView;
 
+    NSLayoutConstraint* previewHeight = [hlPreview.heightAnchor constraintEqualToConstant:156];
+    previewHeight.priority = NSLayoutPriorityDefaultLow;
+
     [NSLayoutConstraint activateConstraints:@[
         // Split Panes
         [hostPane.topAnchor constraintEqualToAnchor:page.topAnchor],
@@ -2580,11 +2078,11 @@ struct NDDisplayDevice {
         [remotePane.trailingAnchor constraintEqualToAnchor:page.trailingAnchor],
 
         // Left Pane Contents
-        [hlTitle.topAnchor constraintEqualToAnchor:hostPane.topAnchor constant:13],
-        [hlTitle.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
+        [hlTitle.topAnchor constraintEqualToAnchor:hostPane.topAnchor constant:20],
+        [hlTitle.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
 
         [_hubHostPill.centerYAnchor constraintEqualToAnchor:hlTitle.centerYAnchor],
-        [_hubHostPill.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [_hubHostPill.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
         [_hubHostPill.heightAnchor constraintEqualToConstant:22],
         [_hubHostPillLabel.leadingAnchor constraintEqualToAnchor:_hubHostPill.contentView.leadingAnchor constant:10],
         [_hubHostPillLabel.trailingAnchor constraintEqualToAnchor:_hubHostPill.contentView.trailingAnchor constant:-10],
@@ -2593,14 +2091,16 @@ struct NDDisplayDevice {
         [_hubHostSwitch.centerYAnchor constraintEqualToAnchor:hlTitle.centerYAnchor],
         [_hubHostSwitch.trailingAnchor constraintEqualToAnchor:_hubHostPill.leadingAnchor constant:-8],
 
-        [hlPreview.topAnchor constraintEqualToAnchor:hlTitle.bottomAnchor constant:10],
-        [hlPreview.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [hlPreview.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
-        [hlPreview.heightAnchor constraintEqualToConstant:92],
+        [hlPreview.topAnchor constraintEqualToAnchor:hlTitle.bottomAnchor constant:14],
+        [hlPreview.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [hlPreview.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
+        [hlPreview.heightAnchor constraintGreaterThanOrEqualToConstant:66],
+        previewHeight,
+        [pRow2.bottomAnchor constraintLessThanOrEqualToAnchor:hostPane.bottomAnchor constant:-16],
 
-        [hlRidCard.topAnchor constraintEqualToAnchor:hlPreview.bottomAnchor constant:9],
-        [hlRidCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [hlRidCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [hlRidCard.topAnchor constraintEqualToAnchor:hlPreview.bottomAnchor constant:12],
+        [hlRidCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [hlRidCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
 
         [hlRidK.topAnchor constraintEqualToAnchor:rcv.topAnchor constant:8],
         [hlRidK.leadingAnchor constraintEqualToAnchor:rcv.leadingAnchor constant:12],
@@ -2612,9 +2112,9 @@ struct NDDisplayDevice {
         [hlRidCopy.widthAnchor constraintEqualToConstant:58],
         [hlRidCopy.heightAnchor constraintEqualToConstant:26],
 
-        [hlPinCard.topAnchor constraintEqualToAnchor:hlRidCard.bottomAnchor constant:9],
-        [hlPinCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [hlPinCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [hlPinCard.topAnchor constraintEqualToAnchor:hlRidCard.bottomAnchor constant:12],
+        [hlPinCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [hlPinCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
 
         [hlPinK.topAnchor constraintEqualToAnchor:hpv.topAnchor constant:10],
         [hlPinK.leadingAnchor constraintEqualToAnchor:hpv.leadingAnchor constant:12],
@@ -2631,9 +2131,9 @@ struct NDDisplayDevice {
         [hlKeycapStack.centerXAnchor constraintEqualToAnchor:hpv.centerXAnchor],
         [hlKeycapStack.bottomAnchor constraintEqualToAnchor:hpv.bottomAnchor constant:-11],
 
-        [hlWaveCard.topAnchor constraintEqualToAnchor:hlPinCard.bottomAnchor constant:9],
-        [hlWaveCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [hlWaveCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [hlWaveCard.topAnchor constraintEqualToAnchor:hlPinCard.bottomAnchor constant:12],
+        [hlWaveCard.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [hlWaveCard.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
 
         [pipePill.topAnchor constraintEqualToAnchor:wcv.topAnchor constant:9],
         [pipePill.leadingAnchor constraintEqualToAnchor:wcv.leadingAnchor constant:10],
@@ -2658,16 +2158,16 @@ struct NDDisplayDevice {
         [hlStudioBtn.widthAnchor constraintEqualToConstant:72],
         [hlStudioBtn.heightAnchor constraintEqualToConstant:22],
 
-        [pRow1.topAnchor constraintEqualToAnchor:hlWaveCard.bottomAnchor constant:9],
-        [pRow1.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [pRow1.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [pRow1.topAnchor constraintEqualToAnchor:hlWaveCard.bottomAnchor constant:12],
+        [pRow1.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [pRow1.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
 
         [pRow2.topAnchor constraintEqualToAnchor:pRow1.bottomAnchor constant:7],
-        [pRow2.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:16],
-        [pRow2.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-16],
+        [pRow2.leadingAnchor constraintEqualToAnchor:hostPane.leadingAnchor constant:20],
+        [pRow2.trailingAnchor constraintEqualToAnchor:hostPane.trailingAnchor constant:-20],
 
         // Right Pane Contents
-        [hdr.topAnchor constraintEqualToAnchor:remotePane.topAnchor constant:15],
+        [hdr.topAnchor constraintEqualToAnchor:quickConnectBox.bottomAnchor constant:24],
         [hdr.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
 
         [_hubPeersPill.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
@@ -2677,67 +2177,34 @@ struct NDDisplayDevice {
         [_hubPeersPillLabel.trailingAnchor constraintEqualToAnchor:_hubPeersPill.contentView.trailingAnchor constant:-10],
         [_hubPeersPillLabel.centerYAnchor constraintEqualToAnchor:_hubPeersPill.contentView.centerYAnchor],
 
-        [topScanBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [topScanBtn.centerYAnchor constraintEqualToAnchor:filterTrack.centerYAnchor],
         [topScanBtn.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
-        [topScanBtn.widthAnchor constraintEqualToConstant:68],
-        [topScanBtn.heightAnchor constraintEqualToConstant:28],
+        [topScanBtn.widthAnchor constraintEqualToConstant:84],
+        [topScanBtn.heightAnchor constraintEqualToConstant:34],
 
-        [_searchField.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
+        [_searchField.centerYAnchor constraintEqualToAnchor:filterTrack.centerYAnchor],
         [_searchField.trailingAnchor constraintEqualToAnchor:topScanBtn.leadingAnchor constant:-8],
-        [_searchField.widthAnchor constraintEqualToConstant:145],
-        [_searchField.heightAnchor constraintEqualToConstant:28],
+        [_searchField.widthAnchor constraintEqualToConstant:188],
+        [_searchField.heightAnchor constraintEqualToConstant:34],
 
         [searchIcon.leadingAnchor constraintEqualToAnchor:_searchField.leadingAnchor constant:9],
         [searchIcon.centerYAnchor constraintEqualToAnchor:_searchField.centerYAnchor],
         [searchIcon.widthAnchor constraintEqualToConstant:13],
         [searchIcon.heightAnchor constraintEqualToConstant:13],
 
-        [filterTrack.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [filterTrack.trailingAnchor constraintEqualToAnchor:_searchField.leadingAnchor constant:-8],
-        [filterTrack.leadingAnchor constraintGreaterThanOrEqualToAnchor:_hubPeersPill.trailingAnchor constant:10],
-        [filterTrack.heightAnchor constraintEqualToConstant:30],
+        [filterTrack.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:14],
+        [filterTrack.trailingAnchor constraintLessThanOrEqualToAnchor:_searchField.leadingAnchor constant:-12],
+        [filterTrack.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor],
         [filterStack.topAnchor constraintEqualToAnchor:ftv.topAnchor constant:3],
         [filterStack.bottomAnchor constraintEqualToAnchor:ftv.bottomAnchor constant:-3],
         [filterStack.leadingAnchor constraintEqualToAnchor:ftv.leadingAnchor constant:3],
         [filterStack.trailingAnchor constraintEqualToAnchor:ftv.trailingAnchor constant:-3],
 
-        [_quickConnectBox.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:12],
-        [_quickConnectBox.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
-        [_quickConnectBox.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
+        [quickConnectBox.topAnchor constraintEqualToAnchor:remotePane.topAnchor constant:20],
+        [quickConnectBox.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
+        [quickConnectBox.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
 
-        [_ipField.topAnchor constraintEqualToAnchor:qcv.topAnchor constant:9],
-        [_ipField.bottomAnchor constraintEqualToAnchor:qcv.bottomAnchor constant:-9],
-        [_ipField.leadingAnchor constraintEqualToAnchor:qcv.leadingAnchor constant:10],
-        [_ipField.heightAnchor constraintEqualToConstant:30],
-
-        [_portField.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
-        [_portField.leadingAnchor constraintEqualToAnchor:_ipField.trailingAnchor constant:7],
-        [_portField.widthAnchor constraintEqualToConstant:62],
-        [_portField.heightAnchor constraintEqualToConstant:30],
-
-        [_pinField.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
-        [_pinField.leadingAnchor constraintEqualToAnchor:_portField.trailingAnchor constant:7],
-        [_pinField.widthAnchor constraintEqualToConstant:88],
-        [_pinField.heightAnchor constraintEqualToConstant:30],
-
-        [_connectBtn.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
-        [_connectBtn.leadingAnchor constraintEqualToAnchor:_pinField.trailingAnchor constant:7],
-        [_connectBtn.widthAnchor constraintEqualToConstant:84],
-        [_connectBtn.heightAnchor constraintEqualToConstant:30],
-
-        [_filesBtn.centerYAnchor constraintEqualToAnchor:_ipField.centerYAnchor],
-        [_filesBtn.leadingAnchor constraintEqualToAnchor:_connectBtn.trailingAnchor constant:6],
-        [_filesBtn.trailingAnchor constraintEqualToAnchor:qcv.trailingAnchor constant:-10],
-        [_filesBtn.widthAnchor constraintEqualToConstant:68],
-        [_filesBtn.heightAnchor constraintEqualToConstant:30],
-
-        [_spinner.topAnchor constraintEqualToAnchor:_quickConnectBox.bottomAnchor constant:8],
-        [_spinner.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
-        [_statusLabel.centerYAnchor constraintEqualToAnchor:_spinner.centerYAnchor],
-        [_statusLabel.leadingAnchor constraintEqualToAnchor:_spinner.trailingAnchor constant:6],
-        [_statusLabel.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
-
-        [scroll.topAnchor constraintEqualToAnchor:_statusLabel.bottomAnchor constant:10],
+        [scroll.topAnchor constraintEqualToAnchor:filterTrack.bottomAnchor constant:14],
         [scroll.leadingAnchor constraintEqualToAnchor:remotePane.leadingAnchor constant:20],
         [scroll.trailingAnchor constraintEqualToAnchor:remotePane.trailingAnchor constant:-20],
         [scroll.bottomAnchor constraintEqualToAnchor:remotePane.bottomAnchor constant:-14],
@@ -2757,17 +2224,17 @@ struct NDDisplayDevice {
 
 - (NSString*)osAssetKeyForOS:(const std::string&)rawOS {
     NSString* lo = safeNSString(rawOS).lowercaseString;
-    if ([lo containsString:@"win"]) return @"windows";
     if ([lo containsString:@"mac"] || [lo containsString:@"darwin"]) return @"macos";
+    if ([lo containsString:@"win"]) return @"windows";
     if ([lo containsString:@"linux"]) return @"linux";
     return @"generic";
 }
 
 - (NSString*)formatOSDisplayName:(const std::string&)rawOS {
-    NSString* lo = safeNSString(rawOS).lowercaseString;
-    if ([lo containsString:@"win"]) return @"Windows";
-    if ([lo containsString:@"mac"] || [lo containsString:@"darwin"]) return @"macOS";
-    if ([lo containsString:@"linux"]) return @"Linux";
+    NSString* key = [self osAssetKeyForOS:rawOS];
+    if ([key isEqualToString:@"windows"]) return @"Windows";
+    if ([key isEqualToString:@"macos"]) return @"macOS";
+    if ([key isEqualToString:@"linux"]) return @"Linux";
     return rawOS.empty() ? @"Desktop" : safeNSString(rawOS);
 }
 
@@ -2894,7 +2361,7 @@ struct NDDisplayDevice {
     _displayDevices = filtered;
 
     // 4. Compute structural signature to update RTT + sparklines in place without flicker
-    NSMutableString* sig = [NSMutableString stringWithFormat:@"%ld|%s|", (long)_deviceFilter, q.c_str()];
+    NSMutableString* sig = [NSMutableString stringWithFormat:@"%ld|%s|%zu|", (long)_deviceFilter, q.c_str(), merged.size()];
     for (const auto& it : _displayDevices) {
         std::string tp = novadesk::has_device_thumbnail(it.host_id)
             ? novadesk::device_thumbnail_path(it.host_id)
@@ -2907,9 +2374,9 @@ struct NDDisplayDevice {
             auto ft = std::filesystem::last_write_time(tp, ec);
             if (!ec) tm = static_cast<long long>(ft.time_since_epoch().count());
         }
-        [sig appendFormat:@"%@;%@;%@;%@;%@;%u;%u;%@;%d;%d;%lld|",
+        [sig appendFormat:@"%@;%@;%@;%@;%@;%@;%u;%u;%@;%d;%d;%lld|",
             safeNSString(it.host_id), safeNSString(it.hostname), safeNSString(it.ip),
-            safeNSString(it.route_mode), safeNSString(it.encoder), it.width, it.height,
+            safeNSString(it.route_mode), safeNSString(it.os_name), safeNSString(it.encoder), it.width, it.height,
             safeNSString(it.mac_address), it.online ? 1 : 0, it.paired ? 1 : 0, tm];
     }
 
@@ -2941,23 +2408,41 @@ struct NDDisplayDevice {
     }
 
     if (_displayDevices.empty()) {
-        NSBox* emptyCard = [self makeCardBox];
-        NSView* ev = emptyCard.contentView;
-        NSTextField* empty = [NSTextField labelWithString:
-            merged.empty()
-                ? @"Scanning LAN for RaguDesk hosts (UDP 47988)... Click '+ Quick Connect' or start Host on another computer."
-                : @"No devices match the current filter or search."];
-        empty.textColor = kTextMuted();
-        empty.font = [NSFont systemFontOfSize:12.5];
-        empty.lineBreakMode = NSLineBreakByWordWrapping;
-        empty.maximumNumberOfLines = 2;
-        empty.translatesAutoresizingMaskIntoConstraints = NO;
-        [ev addSubview:empty];
+        NSBox* emptyCard = [self makeCardBoxWithBg:kBgSidebar() radius:16 borderColor:kStroke()];
+        NSView* content = emptyCard.contentView;
+        NSImageView* art = [[NSImageView alloc] init];
+        art.image = [self loadDeviceAsset:@"discovery"];
+        art.imageScaling = NSImageScaleProportionallyUpOrDown;
+        art.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:art];
+
+        NSTextField* title = [NSTextField labelWithString:merged.empty() ? @"No devices yet" : @"No matching devices"];
+        title.font = [NSFont systemFontOfSize:19 weight:NSFontWeightSemibold];
+        title.textColor = kTextPrimary();
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:title];
+
+        NSTextField* hint = [NSTextField labelWithString:merged.empty()
+            ? @"Turn on hosting on another computer or use Quick connect above."
+            : @"Try another search or select All to see more devices."];
+        hint.font = [NSFont systemFontOfSize:13];
+        hint.textColor = kTextSec();
+        hint.alignment = NSTextAlignmentCenter;
+        hint.lineBreakMode = NSLineBreakByWordWrapping;
+        hint.maximumNumberOfLines = 2;
+        hint.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:hint];
         [NSLayoutConstraint activateConstraints:@[
-            [empty.topAnchor constraintEqualToAnchor:ev.topAnchor constant:24],
-            [empty.leadingAnchor constraintEqualToAnchor:ev.leadingAnchor constant:20],
-            [empty.trailingAnchor constraintEqualToAnchor:ev.trailingAnchor constant:-20],
-            [empty.bottomAnchor constraintEqualToAnchor:ev.bottomAnchor constant:-24]
+            [art.topAnchor constraintEqualToAnchor:content.topAnchor constant:32],
+            [art.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+            [art.widthAnchor constraintEqualToConstant:320],
+            [art.heightAnchor constraintEqualToConstant:(art.image ? 124 : 0)],
+            [title.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+            [title.topAnchor constraintEqualToAnchor:art.bottomAnchor constant:12],
+            [hint.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:8],
+            [hint.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:20],
+            [hint.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-20],
+            [hint.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-44]
         ]];
         [_deviceCardsStack addArrangedSubview:emptyCard];
         return;
@@ -2987,7 +2472,7 @@ struct NDDisplayDevice {
             NSBox* card = [self makeCardBoxWithBg:kBgSurface()
                                            radius:13.0
                                       borderColor:(d.online && d.paired
-                                                   ? [kCoralGlowBdr() colorWithAlphaComponent:0.32]
+                                                   ? [kAccentBorder() colorWithAlphaComponent:0.32]
                                                    : kBorderHair(0.08))];
             if (!d.ip.empty()) {
                 card.toolTip = [NSString stringWithFormat:@"%@ · %@:%u",
@@ -3029,7 +2514,7 @@ struct NDDisplayDevice {
             NSTextField* rttLbl = nil;
             if (d.online) {
                 spark = [[NDMiniSparklineView alloc] initWithFrame:NSZeroRect];
-                spark.strokeColor = isRemote ? kCyan() : kEmerald();
+                spark.strokeColor = isRemote ? kLilac() : kEmerald();
                 NSMutableArray<NSNumber*>* arr = [NSMutableArray arrayWithCapacity:d.rtt_history.size()];
                 for (double v : d.rtt_history) [arr addObject:@(v)];
                 spark.samples = arr;
@@ -3041,7 +2526,7 @@ struct NDDisplayDevice {
                     : @"LAN";
                 rttLbl = [NSTextField labelWithString:rTxt];
                 rttLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.5 weight:NSFontWeightSemibold];
-                rttLbl.textColor = isRemote ? kCyanText() : kEmerald();
+                rttLbl.textColor = isRemote ? kLilacText() : kEmerald();
                 rttLbl.translatesAutoresizingMaskIntoConstraints = NO;
                 [rttLbl setContentCompressionResistancePriority:NSLayoutPriorityRequired
                                                  forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -3110,7 +2595,7 @@ struct NDDisplayDevice {
             if (d.online) {
                 NDPillButton* connBtn = [NDPillButton buttonWithTitle:(d.paired ? @"Connect" : @"Pair")
                                                                symbol:nil
-                                                                style:NDButtonStylePrimaryCoral
+                                                                style:NDButtonStylePrimary
                                                                target:self
                                                                action:@selector(gridConnectClicked:)];
                 connBtn.tag = static_cast<NSInteger>(idx);
@@ -3119,7 +2604,7 @@ struct NDDisplayDevice {
 
                 NDPillButton* filesBtn = [NDPillButton buttonWithTitle:@"Files"
                                                                 symbol:nil
-                                                                 style:NDButtonStyleWarmSubtle
+                                                                 style:NDButtonStyleLilac
                                                                 target:self
                                                                 action:@selector(gridFilesClicked:)];
                 filesBtn.tag = static_cast<NSInteger>(idx);
@@ -3203,17 +2688,17 @@ struct NDDisplayDevice {
 - (NSView*)buildRemoteRelayPage {
     NSView* page = [[NSView alloc] init];
 
-    NSTextField* hdr = [NSTextField labelWithString:@"Remote Relay"];
+    NSTextField* hdr = [NSTextField labelWithString:@"WAN Relay"];
     hdr.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
     hdr.textColor = kTextPrimary();
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:hdr];
 
-    NSBox* pill = [self makeCardBoxWithBg:kCyanBg() radius:12.0 borderColor:kCyanBdr()];
+    NSBox* pill = [self makeCardBoxWithBg:kLilacBg() radius:12.0 borderColor:kLilacBdr()];
     [page addSubview:pill];
     NSTextField* pillLbl = [NSTextField labelWithString:@"Phase 2 Preview"];
     pillLbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
-    pillLbl.textColor = kCyanText();
+    pillLbl.textColor = kLilacText();
     pillLbl.translatesAutoresizingMaskIntoConstraints = NO;
     [pill.contentView addSubview:pillLbl];
 
@@ -3381,7 +2866,7 @@ struct NDDisplayDevice {
 
     _hostToggleBtn = [NDPillButton buttonWithTitle:@"Start Mac Host"
                                             symbol:@"play.fill"
-                                             style:NDButtonStylePrimaryCoral
+                                             style:NDButtonStylePrimary
                                             target:self
                                             action:@selector(toggleHostClicked:)];
     _hostToggleBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3413,7 +2898,7 @@ struct NDDisplayDevice {
     auto makePipeArrow = ^NSTextField*() {
         NSTextField* a = [NSTextField labelWithString:@"->"];
         a.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold];
-        a.textColor = kCyanText();
+        a.textColor = kLilacText();
         a.translatesAutoresizingMaskIntoConstraints = NO;
         [a setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
         return a;
@@ -3425,7 +2910,7 @@ struct NDDisplayDevice {
         makePipeArrow(),
         makePipeStage(@"MEMORY PATH", @"IOSurface Zero-Copy", kBgSecondary(), kBorderHair(0.10), kTextBody()),
         makePipeArrow(),
-        makePipeStage(@"GPU ENCODER", @"VideoToolbox HW", ndColor(0xF2/255.0, 0x66/255.0, 0x52/255.0, 0.10), kCoralGlowBdr(), kTextPrimary()),
+        makePipeStage(@"GPU ENCODER", @"VideoToolbox HW", kEmeraldBg(), kAccentBorder(), kTextPrimary()),
         makePipeArrow(),
         makePipeStage(@"TRANSPORT", @"Opus 48k · RS-FEC", kEmeraldBg(), kEmeraldBdr(), kEmerald())
     ]];
@@ -3437,9 +2922,9 @@ struct NDDisplayDevice {
     [pipeCard.contentView addSubview:pipeStack];
 
     // 1. Glowing ACCESS PIN Hero Card with 6 Individual Keycaps
-    NSBox* pinHero = [self makeCardBoxWithBg:kBgPinHero() radius:14.0 borderColor:kCoralGlowBdr()];
+    NSBox* pinHero = [self makeCardBoxWithBg:kBgPinHero() radius:14.0 borderColor:kAccentBorder()];
     pinHero.wantsLayer = YES;
-    pinHero.layer.shadowColor = kCoralStart().CGColor;
+    pinHero.layer.shadowColor = kMint().CGColor;
     pinHero.layer.shadowOpacity = 0.16f;
     pinHero.layer.shadowRadius = 14.0;
     pinHero.layer.shadowOffset = CGSizeZero;
@@ -3767,13 +3252,13 @@ struct NDDisplayDevice {
 - (NSView*)buildSettingsPage {
     NSView* page = [[NSView alloc] init];
 
-    NSTextField* hdr = [NSTextField labelWithString:@"Stream Settings"];
+    NSTextField* hdr = [NSTextField labelWithString:@"Stream settings"];
     hdr.font = [NSFont systemFontOfSize:22 weight:NSFontWeightBold];
     hdr.textColor = kTextPrimary();
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
     [page addSubview:hdr];
 
-    NSTextField* sub = [NSTextField labelWithString:@"VideoToolbox hardware encoding, display matching & input"];
+    NSTextField* sub = [NSTextField labelWithString:@"Mac hosting captures SDR. Remote playback supports HDR10 on compatible displays."];
     sub.font = [NSFont systemFontOfSize:11.5];
     sub.textColor = kTextMuted();
     sub.lineBreakMode = NSLineBreakByTruncatingTail;
@@ -3830,7 +3315,7 @@ struct NDDisplayDevice {
     _bitrateLabel.textColor = kTextSec();
     _bitrateSlider = [NSSlider sliderWithValue:15 minValue:2 maxValue:150 target:self action:@selector(bitrateChanged:)];
     if (@available(macOS 10.12.2, *)) {
-        _bitrateSlider.trackFillColor = kCoralStart();
+        _bitrateSlider.trackFillColor = kMint();
     }
 
     _vdispModePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 240, 26) pullsDown:NO];
@@ -3843,24 +3328,7 @@ struct NDDisplayDevice {
     _vdispModePopup.action = @selector(streamPrefChanged:);
 
     _resScalePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 240, 26) pullsDown:NO];
-    [_resScalePopup addItemsWithTitles:@[
-        @"Match MacBook (Logical — Crisp UI)",
-        @"Match MacBook (Retina 2x — Ultra Sharp)",
-        @"1280 × 800 (16:10)",
-        @"1440 × 900 (16:10)",
-        @"1600 × 1000 (16:10)",
-        @"1680 × 1050 (16:10)",
-        @"1920 × 1080 (Full HD 16:9)",
-        @"1920 × 1200 (WUXGA 16:10)",
-        @"2048 × 1280 (16:10 HiDPI)",
-        @"2560 × 1440 (QHD 16:9)",
-        @"2560 × 1600 (WQXGA 16:10)",
-        @"2880 × 1800 (Retina 16:10)",
-        @"3440 × 1440 (Ultrawide 21:9)",
-        @"3840 × 2160 (4K UHD 16:9)",
-        @"Keep Host Native",
-        @"Custom Resolution..."
-    ]];
+    [_resScalePopup addItemsWithTitles:resolutionTitles()];
     _resScalePopup.target = self;
     _resScalePopup.action = @selector(streamPrefChanged:);
 
@@ -3979,7 +3447,7 @@ struct NDDisplayDevice {
     [aStack addArrangedSubview:makeSwitchRow(@"Stream System Audio (Opus 48 kHz Stereo)", _audioCheck)];
     [aStack addArrangedSubview:makeSwitchRow(@"Mute Remote Host Physical Speakers", _muteHostCheck)];
     [aStack addArrangedSubview:makeSwitchRow(@"YUV 4:4:4 Chroma (Sharp Text Mode)", _chroma444Check)];
-    [aStack addArrangedSubview:makeSwitchRow(@"10-bit HDR (P010 -> Metal EDR)", _hdr10Check)];
+    [aStack addArrangedSubview:makeSwitchRow(@"Request HDR10 from compatible hosts", _hdr10Check)];
     [aStack addArrangedSubview:makeSwitchRow(@"Map macOS Cmd → Linux Ctrl (Cmd+C/V/W)", _cmdCtrlCheck)];
     [aStack addArrangedSubview:[self makeHairline]];
 
@@ -4721,11 +4189,9 @@ struct NDDisplayDevice {
         if (migrated >= 0 && migrated < _resScalePopup.numberOfItems) [_resScalePopup selectItemAtIndex:migrated];
     }
     if ([ud objectForKey:@"pref_custom_w"] && [ud objectForKey:@"pref_custom_h"]) {
-        uint16_t cw = static_cast<uint16_t>(std::clamp<NSInteger>([ud integerForKey:@"pref_custom_w"], 640, 4096));
-        uint16_t ch = static_cast<uint16_t>(std::clamp<NSInteger>([ud integerForKey:@"pref_custom_h"], 480, 2160));
-        novadesk::sanitize_stream_resolution(cw, ch);
-        if (cw > 0) _customWField.stringValue = [NSString stringWithFormat:@"%u", cw];
-        if (ch > 0) _customHField.stringValue = [NSString stringWithFormat:@"%u", ch];
+        const auto size = normalizedSize([ud integerForKey:@"pref_custom_w"], [ud integerForKey:@"pref_custom_h"]);
+        _customWField.stringValue = [NSString stringWithFormat:@"%u", size.width];
+        _customHField.stringValue = [NSString stringWithFormat:@"%u", size.height];
     }
     if ([ud objectForKey:@"pref_vdisp_mode_v2"]) {
         NSInteger mode = [ud integerForKey:@"pref_vdisp_mode_v2"];
@@ -4734,8 +4200,7 @@ struct NDDisplayDevice {
         else if (mode == 0) idx = 2; // Physical
         if (idx < _vdispModePopup.numberOfItems) [_vdispModePopup selectItemAtIndex:idx];
     }
-    _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
-    _customResRow.hidden = !(_matchResCheck.state == NSControlStateValueOn && _resScalePopup.indexOfSelectedItem == 15);
+    [self syncResolutionFields];
     [self syncHubPresetTiles];
 }
 
@@ -4753,14 +4218,10 @@ struct NDDisplayDevice {
     [ud setBool:(_cmdCtrlCheck.state == NSControlStateValueOn) forKey:@"pref_cmd_to_ctrl"];
     [ud setBool:(_matchResCheck.state == NSControlStateValueOn) forKey:@"pref_match_res"];
     [ud setInteger:_resScalePopup.indexOfSelectedItem forKey:@"pref_res_preset_v3"];
-    int cwRaw = std::max(0, _customWField ? _customWField.intValue : 1920);
-    int chRaw = std::max(0, _customHField ? _customHField.intValue : 1200);
-    if (cwRaw > 0 && chRaw > 0) {
-        uint16_t cw = static_cast<uint16_t>(std::clamp(cwRaw, 1, 65535));
-        uint16_t ch = static_cast<uint16_t>(std::clamp(chRaw, 1, 65535));
-        novadesk::sanitize_stream_resolution(cw, ch);
-        [ud setInteger:cw forKey:@"pref_custom_w"];
-        [ud setInteger:ch forKey:@"pref_custom_h"];
+    if (_customWField.intValue > 0 && _customHField.intValue > 0) {
+        const auto size = normalizedSize(_customWField.intValue, _customHField.intValue);
+        [ud setInteger:size.width forKey:@"pref_custom_w"];
+        [ud setInteger:size.height forKey:@"pref_custom_h"];
     }
     NSInteger vidx = _vdispModePopup.indexOfSelectedItem;
     NSInteger mode = (vidx == 1) ? 1 : ((vidx == 2) ? 0 : 2);
@@ -4777,45 +4238,28 @@ struct NDDisplayDevice {
 // Devices Actions
 // ============================================================================
 - (void)gridConnectClicked:(NSButton*)sender {
-    NSInteger idx = sender.tag;
-    if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
-    const auto d = _displayDevices[static_cast<size_t>(idx)];
-    NSString* ip = safeNSString(d.ip);
-    _ipField.stringValue = ip;
-    _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
-
-    if (d.paired && !d.token.empty()) {
-        [self connectToHostIP:ip
-                         port:d.port
-                          pin:@""
-                 trustedToken:safeNSString(d.token)];
-    } else {
-        [self setQuickConnectVisible:YES];
-        [_mainWindow makeFirstResponder:_pinField];
-        _statusLabel.stringValue = [NSString stringWithFormat:@"Enter 6-digit PIN once to pair %@.",
-                                    safeNSString(d.hostname)];
-    }
+    [self selectDeviceAtIndex:sender.tag forFiles:NO];
 }
 
 - (void)gridFilesClicked:(NSButton*)sender {
-    NSInteger idx = sender.tag;
+    [self selectDeviceAtIndex:sender.tag forFiles:YES];
+}
+
+- (void)selectDeviceAtIndex:(NSInteger)idx forFiles:(BOOL)files {
     if (idx < 0 || static_cast<size_t>(idx) >= _displayDevices.size()) return;
-    const auto d = _displayDevices[static_cast<size_t>(idx)];
+    const auto& d = _displayDevices[static_cast<size_t>(idx)];
     NSString* ip = safeNSString(d.ip);
     _ipField.stringValue = ip;
     _portField.stringValue = [NSString stringWithFormat:@"%u", d.port];
-
-    if (d.paired && !d.token.empty()) {
-        [self openFilesForHostIP:ip
-                            port:d.port
-                             pin:@""
-                    trustedToken:safeNSString(d.token)];
-    } else {
-        [self setQuickConnectVisible:YES];
+    _pinField.stringValue = @"";
+    if (!d.paired || d.token.empty()) {
         [_mainWindow makeFirstResponder:_pinField];
-        _statusLabel.stringValue = [NSString stringWithFormat:@"Enter 6-digit PIN to open encrypted files on %@.",
-                                    safeNSString(d.hostname)];
+        _statusLabel.stringValue = [NSString stringWithFormat:@"Enter the six-digit PIN shown on %@.", safeNSString(d.hostname)];
+        return;
     }
+    NSString* token = safeNSString(d.token);
+    if (files) [self openFilesForHostIP:ip port:d.port pin:@"" trustedToken:token];
+    else [self connectToHostIP:ip port:d.port pin:@"" trustedToken:token];
 }
 
 - (void)gridWakeClicked:(NSButton*)sender {
@@ -4847,22 +4291,6 @@ struct NDDisplayDevice {
     _statusLabel.stringValue = @"Device unpaired. PIN will be requested on next connection.";
 }
 
-- (void)deviceCardClicked:(NSButton*)sender {
-    [self gridConnectClicked:sender];
-}
-
-- (void)savedConnectClicked:(NSButton*)sender {
-    [self gridConnectClicked:sender];
-}
-
-- (void)savedFilesClicked:(NSButton*)sender {
-    [self gridFilesClicked:sender];
-}
-
-- (void)savedUnpairClicked:(NSButton*)sender {
-    [self gridUnpairClicked:sender];
-}
-
 - (void)scanClicked:(id)sender {
     (void)sender;
     _scanner.send_probe();
@@ -4873,19 +4301,12 @@ struct NDDisplayDevice {
     NSInteger pidx = _presetPopup.indexOfSelectedItem;
     if (pidx > 0) {
         novadesk::StreamConfig tmp{};
-        novadesk::StreamPreset pr = novadesk::StreamPreset::CUSTOM;
-        if (pidx == 1) pr = novadesk::StreamPreset::DESKTOP_444;
-        else if (pidx == 2) pr = novadesk::StreamPreset::GAMING_ULL;
-        else if (pidx == 3) pr = novadesk::StreamPreset::CINEMA_4K_HDR;
-        else if (pidx == 4) pr = novadesk::StreamPreset::WAN_SAVER;
-        novadesk::apply_stream_preset(tmp, pr);
+        novadesk::apply_stream_preset(tmp, selectedPreset(pidx));
 
         NSInteger ci = (tmp.video_codec == novadesk::VideoCodec::AV1) ? 2 :
                        ((tmp.video_codec == novadesk::VideoCodec::HEVC) ? 1 : 0);
         [_codecPopup selectItemAtIndex:ci];
-        NSInteger fi = (tmp.target_fps >= 100) ? 3 :
-                       (tmp.target_fps >= 70 ? 2 : (tmp.target_fps >= 50 ? 1 : 0));
-        [_fpsPopup selectItemAtIndex:fi];
+        [_fpsPopup selectItemAtIndex:indexForFps(tmp.target_fps)];
         int br = std::clamp<int>(static_cast<int>(tmp.bitrate_kbps / 1000), 2, 150);
         _bitrateSlider.intValue = br;
         _bitrateLabel.stringValue = [NSString stringWithFormat:@"Default Bitrate: %d Mbps", br];
@@ -4899,10 +4320,14 @@ struct NDDisplayDevice {
     [self syncHubPresetTiles];
 }
 
+- (void)syncResolutionFields {
+    _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
+    _customResRow.hidden = !_resScalePopup.enabled || _resScalePopup.indexOfSelectedItem != customResolution;
+}
+
 - (void)streamPrefChanged:(id)sender {
     (void)sender;
-    _resScalePopup.enabled = (_matchResCheck.state == NSControlStateValueOn);
-    _customResRow.hidden = !(_matchResCheck.state == NSControlStateValueOn && _resScalePopup.indexOfSelectedItem == 15);
+    [self syncResolutionFields];
     [self saveStreamPrefs];
     [self syncHubPresetTiles];
 }
@@ -4939,9 +4364,11 @@ struct NDDisplayDevice {
         }
     }
 
-    int fpsVals[4] = {30, 60, 75, 120};
+    // Carry preset-only fields such as rate control and intra refresh over
+    // the wire as well as the values that have explicit UI overrides.
+    novadesk::apply_stream_preset(opts.stream, selectedPreset(_presetPopup.indexOfSelectedItem));
     NSInteger fidx = _fpsPopup.indexOfSelectedItem;
-    opts.stream.target_fps = static_cast<uint16_t>(fpsVals[(fidx >= 0 && fidx < 4) ? fidx : 1]);
+    opts.stream.target_fps = frameRates[(fidx >= 0 && fidx < 4) ? fidx : 1];
     opts.stream.bitrate_kbps = static_cast<uint32_t>(_bitrateSlider.intValue * 1000);
     NSInteger cidx = _codecPopup.indexOfSelectedItem;
     if (cidx == 2) opts.stream.video_codec = novadesk::VideoCodec::AV1;
@@ -4961,7 +4388,6 @@ struct NDDisplayDevice {
     NSInteger fci = _fecPopup ? _fecPopup.indexOfSelectedItem : 0;
     opts.stream.fec_mode = (fci == 1) ? novadesk::FecMode::OFF
                                       : ((fci == 2) ? novadesk::FecMode::STRONG : novadesk::FecMode::AUTO);
-    opts.stream.audio_bitrate_kbps = 128;
     opts.stream.abr_enabled = 1;
     opts.stream.low_latency_mode = 1;
 
@@ -4970,45 +4396,12 @@ struct NDDisplayDevice {
     else if (vidx == 2) opts.stream.virtual_display_mode = 0; // Physical Only
     else opts.stream.virtual_display_mode = 2;                // Virtual Solo (default)
 
-    static constexpr uint16_t kPresetRes[12][2] = {
-        {1280, 800},
-        {1440, 900},
-        {1600, 1000},
-        {1680, 1050},
-        {1920, 1080},
-        {1920, 1200},
-        {2048, 1280},
-        {2560, 1440},
-        {2560, 1600},
-        {2880, 1800},
-        {3440, 1440},
-        {3840, 2160},
-    };
-    NSInteger rmode = _resScalePopup.indexOfSelectedItem;
-    if (_matchResCheck.state == NSControlStateValueOn && rmode != 14) {
-        if (rmode == 0 || rmode == 1) {
-            NSScreen* scr = _mainWindow.screen ?: [NSScreen mainScreen];
-            if (scr) {
-                CGSize sz = scr.frame.size;
-                CGFloat scale = (rmode == 1) ? std::max<CGFloat>(1.0, scr.backingScaleFactor) : 1.0;
-                uint16_t w = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.width * scale), 640, 4096));
-                uint16_t h = static_cast<uint16_t>(std::clamp<int>(static_cast<int>(sz.height * scale), 480, 2160));
-                novadesk::sanitize_stream_resolution(w, h);
-                opts.stream.desired_width = w;
-                opts.stream.desired_height = h;
-            }
-        } else if (rmode >= 2 && rmode <= 13) {
-            opts.stream.desired_width = kPresetRes[rmode - 2][0];
-            opts.stream.desired_height = kPresetRes[rmode - 2][1];
-        } else if (rmode == 15) {
-            int cwRaw = std::max(0, _customWField ? _customWField.intValue : 1920);
-            int chRaw = std::max(0, _customHField ? _customHField.intValue : 1200);
-            uint16_t w = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(cwRaw, 1, 65535)) : 1920;
-            uint16_t h = (cwRaw > 0 && chRaw > 0) ? static_cast<uint16_t>(std::clamp(chRaw, 1, 65535)) : 1200;
-            novadesk::sanitize_stream_resolution(w, h);
-            opts.stream.desired_width = w;
-            opts.stream.desired_height = h;
-        }
+    if (_matchResCheck.state == NSControlStateValueOn) {
+        const StreamSize size = selectedSize(_resScalePopup.indexOfSelectedItem,
+                                             _mainWindow.screen ?: NSScreen.mainScreen,
+                                             _customWField.intValue, _customHField.intValue);
+        opts.stream.desired_width = size.width;
+        opts.stream.desired_height = size.height;
     }
 
     opts.map_cmd_to_ctrl = (_cmdCtrlCheck.state == NSControlStateValueOn);
@@ -5016,26 +4409,41 @@ struct NDDisplayDevice {
 }
 
 - (void)connectClicked:(id)sender {
-    (void)sender;
-    NSString* ip = _ipField.stringValue;
-    NSString* pin = _pinField.stringValue;
+    [self submitQuickConnectForFiles:NO];
+}
+
+- (void)openStandaloneFiles:(id)sender {
+    [self submitQuickConnectForFiles:YES];
+}
+
+- (void)submitQuickConnectForFiles:(BOOL)files {
+    NSCharacterSet* whitespace = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSString* ip = [_ipField.stringValue stringByTrimmingCharactersInSet:whitespace];
+    NSString* pin = [_pinField.stringValue stringByTrimmingCharactersInSet:whitespace];
     if (ip.length == 0) {
-        _statusLabel.stringValue = @"Enter Host IP.";
+        _statusLabel.stringValue = @"Enter an IP address or remote ID.";
+        [_mainWindow makeFirstResponder:_ipField];
         return;
     }
-    NSString* tok = @"";
-    if (pin.length == 0) {
+    NSString* portText = [_portField.stringValue stringByTrimmingCharactersInSet:whitespace];
+    NSInteger port = portText.length ? portText.integerValue : novadesk::kControlPort;
+    if (port < 1 || port > 65535 || [portText rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location != NSNotFound) {
+        _statusLabel.stringValue = @"Enter a port from 1 to 65535.";
+        [_mainWindow makeFirstResponder:_portField];
+        return;
+    }
+    NSString* token = @"";
+    if (!pin.length) {
         novadesk::SavedDevice saved;
-        if (novadesk::find_saved_device(ip.UTF8String, saved)) {
-            tok = safeNSString(saved.token);
-        } else {
-            _statusLabel.stringValue = @"Enter 6-digit PIN once to pair this device.";
+        if (novadesk::find_saved_device(ip.UTF8String, saved)) token = safeNSString(saved.token);
+        if (!token.length) {
+            _statusLabel.stringValue = @"Enter the PIN shown on the other computer.";
             [_mainWindow makeFirstResponder:_pinField];
             return;
         }
     }
-    uint16_t port = static_cast<uint16_t>(_portField.intValue > 0 ? _portField.intValue : 47989);
-    [self connectToHostIP:ip port:port pin:pin trustedToken:tok];
+    if (files) [self openFilesForHostIP:ip port:static_cast<uint16_t>(port) pin:pin trustedToken:token];
+    else [self connectToHostIP:ip port:static_cast<uint16_t>(port) pin:pin trustedToken:token];
 }
 
 - (void)connectToHostIP:(NSString*)ip port:(uint16_t)port pin:(NSString*)pin trustedToken:(NSString*)tok {
@@ -5096,29 +4504,6 @@ struct NDDisplayDevice {
             }
         }
     }];
-}
-
-- (void)openStandaloneFiles:(id)sender {
-    (void)sender;
-    NSString* ip = _ipField.stringValue;
-    NSString* pin = _pinField.stringValue;
-    if (ip.length == 0) {
-        _statusLabel.stringValue = @"Enter Host IP.";
-        return;
-    }
-    NSString* tok = @"";
-    if (pin.length == 0) {
-        novadesk::SavedDevice saved;
-        if (novadesk::find_saved_device(ip.UTF8String, saved)) {
-            tok = safeNSString(saved.token);
-        } else {
-            _statusLabel.stringValue = @"Enter 6-digit PIN once to pair this device.";
-            [_mainWindow makeFirstResponder:_pinField];
-            return;
-        }
-    }
-    uint16_t port = static_cast<uint16_t>(_portField.intValue > 0 ? _portField.intValue : 47989);
-    [self openFilesForHostIP:ip port:port pin:pin trustedToken:tok];
 }
 
 - (void)openFilesForHostIP:(NSString*)ip port:(uint16_t)port pin:(NSString*)pin trustedToken:(NSString*)tok {
@@ -5214,7 +4599,7 @@ struct NDDisplayDevice {
     BOOL hasScreen = CGPreflightScreenCaptureAccess();
     BOOL hasAx = AXIsProcessTrusted();
     _permScreenLabel.stringValue = hasScreen ? @"Granted" : @"Permission required";
-    _permScreenLabel.textColor = hasScreen ? kEmerald() : kCoralEnd();
+    _permScreenLabel.textColor = hasScreen ? kEmerald() : kFailRed();
     _permScreenBtn.hidden = hasScreen;
     _permAxLabel.stringValue = hasAx ? @"Granted" : @"Required for remote input";
     _permAxLabel.textColor = hasAx ? kEmerald() : kTextMuted();
@@ -5261,6 +4646,17 @@ struct NDDisplayDevice {
     if (_hostEngine) _hostEngine->disconnect_client();
 }
 
+- (void)resetHostMetrics {
+    _hostMetricRes.stringValue = @"Standby";
+    _hostMetricFps.stringValue = @"—";
+    _hostMetricEnc.stringValue = @"—";
+    _hostMetricBw.stringValue = @"—";
+    if (_hubEncHistory.count) {
+        [_hubEncHistory removeAllObjects];
+        _hubSparkView.samples = @[];
+    }
+}
+
 - (void)updateHostStatusTimer {
     if (!_hostEngine || !_hostEngine->is_running()) return;
     [self refreshHostPermissionsUI];
@@ -5280,8 +4676,8 @@ struct NDDisplayDevice {
             _hubTelemetryLabel.stringValue = [NSString stringWithFormat:@"%u FPS · %.1f ms · %.1f Mbps",
                                               st.current_fps, st.encode_us / 1000.0, st.bitrate_kbps / 1000.0];
         }
-        if (_hubSparkView && _hubEncHistory) {
-            [_hubEncHistory addObject:@(std::max(0.2, st.encode_us / 1000.0))];
+        if (_hubSparkView && st.frames_encoded > 0) {
+            [_hubEncHistory addObject:@(st.encode_us / 1000.0)];
             if (_hubEncHistory.count > 24) [_hubEncHistory removeObjectAtIndex:0];
             _hubSparkView.samples = [_hubEncHistory copy];
         }
@@ -5293,10 +4689,7 @@ struct NDDisplayDevice {
             permHint = @"Waiting... (Needs Accessibility permission for remote input)";
         }
         _hostStatusLabel.stringValue = permHint;
-        _hostMetricRes.stringValue = @"Standby";
-        _hostMetricFps.stringValue = @"—";
-        _hostMetricEnc.stringValue = @"—";
-        _hostMetricBw.stringValue = @"—";
+        [self resetHostMetrics];
         if (_hubTelemetryLabel) {
             _hubTelemetryLabel.stringValue = [NSString stringWithFormat:@"Host Live · Waiting (Port %u)",
                                               _activeHostPort ? _activeHostPort : novadesk::kControlPort];
@@ -5312,17 +4705,14 @@ struct NDDisplayDevice {
         _hostEngine->stop();
         _hostEngine.reset();
         _activeHostPort = novadesk::kControlPort;
-        _hostToggleBtn.pillStyle = NDButtonStylePrimaryCoral;
+        _hostToggleBtn.pillStyle = NDButtonStylePrimary;
         _hostToggleBtn.title = @"Start Mac Host";
         [_hostToggleBtn setSymbol:@"play.fill"];
         _sidebarQuitBtn.toolTip = @"Quit RaguDesk";
         [self setHostStatusPillOnline:NO port:0];
         _hostDisconnectBtn.enabled = NO;
         _hostStatusLabel.stringValue = @"Host Offline.";
-        _hostMetricRes.stringValue = @"Standby";
-        _hostMetricFps.stringValue = @"—";
-        _hostMetricEnc.stringValue = @"—";
-        _hostMetricBw.stringValue = @"—";
+        [self resetHostMetrics];
         if (_hubTelemetryLabel) {
             _hubTelemetryLabel.stringValue = @"Standby · VideoToolbox Ready";
         }

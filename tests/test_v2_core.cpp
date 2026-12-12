@@ -3,6 +3,7 @@
 #endif
 #include "../core/congestion.hpp"
 #include "../core/fec.hpp"
+#include "../core/mouse_input.hpp"
 #include "../core/net_socket.hpp"
 #include "../core/protocol.hpp"
 #include "../core/session.hpp"
@@ -99,6 +100,29 @@ void test_video_transport_fec_roundtrip() {
     std::cout << "[PASS] VideoFragmenter+VideoReassembler FEC recovered 3 dropped frags (incl. tail) with 0 NACKs\n";
 }
 
+void test_multi_block_fec() {
+    AdaptiveBitrateController abr;
+    for (size_t count : {65u, 128u, 129u, 201u}) {
+        VideoFragmenter tx;
+        VideoReassembler rx;
+        std::vector<uint8_t> source(kUdpFragPayload * (count - 1) + 37);
+        std::iota(source.begin(), source.end(), 0);
+        auto fragments = tx.fragment_frame(1, kVideoFlagKeyframe, 1, source.data(), source.size());
+        const auto budget = abr.recommended_fec_parity(count, FecMode::STRONG);
+        auto repairs = tx.generate_fec_packets(1, kVideoFlagKeyframe, 1, fragments, budget);
+        assert(!repairs.empty() && repairs.size() <= (count + 3) / 4);
+        assert(abr.recommended_fec_parity(count, FecMode::AUTO) == 0);
+        std::vector<ReassembledFrame> frames;
+        for (size_t i = 1; i + 1 < count; ++i)
+            rx.push_fragment(fragments[i].data(), fragments[i].size(), frames);
+        for (const auto& packet : repairs)
+            rx.push_fec_packet(packet.data(), packet.size(), frames);
+        assert(frames.size() == 1 && frames.front().data == source);
+        assert(rx.fec_recovered() == 2);
+    }
+    std::cout << "[PASS] Multi-block FEC repairs head and tail of large keyframes\n";
+}
+
 void test_adaptive_bitrate_controller() {
     AdaptiveBitrateController abr;
     abr.configure(4000, 50000, 30000);
@@ -122,6 +146,7 @@ void test_adaptive_bitrate_controller() {
     uint32_t reduced = abr.target_kbps();
     assert(reduced < 30000 && reduced >= 4000);
     assert(abr.recommended_fec_parity(20, FecMode::AUTO) > 0);
+    assert(abr.recommended_fec_parity(129, FecMode::AUTO) > 0);
     assert(abr.recommended_fec_parity(20, FecMode::OFF) == 0);
 
     // Clear link: RTT back to 2ms, 0 new NACKs over 2s -> bitrate recovers smoothly
@@ -133,6 +158,44 @@ void test_adaptive_bitrate_controller() {
     assert(abr.target_kbps() > reduced);
     std::cout << "[PASS] AdaptiveBitrateController congested=" << reduced
               << "kbps recovered=" << abr.target_kbps() << "kbps\n";
+}
+
+void test_sparse_bitrate_feedback() {
+    AdaptiveBitrateController abr;
+    abr.configure(2000, 30000, 30000);
+    uint64_t now = 1000000;
+    uint64_t packets = 100;
+    abr.on_tx_stats(packets, 0, now);
+    auto step = [&](uint64_t sent, uint64_t nacks) {
+        packets += sent;
+        now += 250000;
+        abr.on_tx_stats(packets, nacks, now);
+    };
+
+    // One burst followed by a quiet 30 FPS desktop (7-8 packets per tick).
+    step(100, 10);
+    const auto reduced = abr.target_kbps();
+    assert(reduced == 25500 && abr.loss_permille() == 25);
+    for (int i = 0; i < 36; ++i) {
+        step(7 + (i % 2), 10);
+        assert(abr.target_kbps() >= reduced);
+    }
+    assert(abr.loss_permille() == 0 && abr.target_kbps() > reduced);
+    assert(abr.recommended_fec_parity(8, FecMode::AUTO) == 0);
+
+    // Delay reports arrive more slowly than the controller evaluates.
+    abr.reset(30000);
+    abr.on_rtt_sample(2000);
+    step(100, 0);
+    abr.on_rtt_sample(250000);
+    step(100, 0);
+    assert(abr.target_kbps() == reduced);
+    for (int i = 0; i < 4; ++i) step(100, 0);
+    assert(abr.target_kbps() == reduced);
+    abr.on_rtt_sample(250000);
+    step(100, 0);
+    assert(abr.target_kbps() < reduced);
+    std::cout << "[PASS] Sparse loss recovery and one bitrate cut per fresh delay report\n";
 }
 
 void test_stun_rfc5389_vector() {
@@ -205,6 +268,46 @@ void test_stream_config_v2_roundtrip() {
     std::cout << "[PASS] StreamConfig v2 serialization + v1.3 backward compatibility verified\n";
 }
 
+void test_mouse_buttons() {
+    MouseButtons buttons;
+    struct Event {
+        uint8_t button, down;
+        float x, y;
+        bool operator==(const Event&) const = default;
+    };
+    std::vector<Event> events;
+    auto send = [&](TcpMsgType type, const std::vector<uint8_t>& payload) {
+        ByteReader r(payload);
+        events.push_back({r.read_u8(), r.read_u8(), r.read_f32(), r.read_f32()});
+        assert(type == TcpMsgType::INPUT_MOUSE_BUTTON && r.ok() && r.remaining() == 0);
+    };
+
+    buttons.update(0, true, 0, 0, send);
+    buttons.update(6, true, 0, 0, send);
+    buttons.update(1, false, 0, 0, send); // Local control, no remote press.
+    assert(buttons.empty() && events.empty());
+    for (uint8_t b = 1; b <= 5; ++b) {
+        buttons.update(b, true, 0.25f, 0.75f, send);
+        buttons.update(b, true, 0.25f, 0.75f, send);
+    }
+    buttons.update(3, false, 0.5f, 1.0f, send);
+    assert(!buttons.empty());
+    buttons.release_all(send); // Lost focus during a drag.
+    buttons.release_all(send); // Also lost capture.
+    buttons.update(1, false, 0, 0, send); // Delayed physical release.
+    assert(buttons.empty());
+    buttons.update(1, true, -1, -1, send);
+    buttons.update(1, false, -1, -1, send);
+    const std::vector<Event> expected{
+        {1, 1, 0.25f, 0.75f}, {2, 1, 0.25f, 0.75f}, {3, 1, 0.25f, 0.75f},
+        {4, 1, 0.25f, 0.75f}, {5, 1, 0.25f, 0.75f}, {3, 0, 0.5f, 1.0f},
+        {1, 0, -1, -1}, {2, 0, -1, -1}, {4, 0, -1, -1}, {5, 0, -1, -1},
+        {1, 1, -1, -1}, {1, 0, -1, -1}
+    };
+    assert(buttons.empty() && events == expected);
+    std::cout << "[PASS] Mouse buttons release once in place on focus or capture loss\n";
+}
+
 void test_stream_presets_all() {
     StreamConfig desk{};
     apply_stream_preset(desk, StreamPreset::DESKTOP_444);
@@ -264,7 +367,7 @@ void test_session_caps_negotiation() {
             SessionCipher hc;
             std::vector<RemoteDisplayInfo> disps{{0, 0, 0, 1920, 1080, 60, 1, "Disp0"}};
             host_res = perform_host_handshake(
-                cs, "123456", 47990, "CapHost", disps, hc, true, "hostid", nullptr, host_caps);
+                cs, "123456", 47990, "CapHost", [&] { return disps; }, hc, true, "hostid", nullptr, host_caps);
         });
         TcpSocket cli = TcpSocket::connect_to("127.0.0.1", lst.local_port(), 3000);
         assert(cli.valid());
@@ -275,6 +378,7 @@ void test_session_caps_negotiation() {
         srv.join();
         lst.close();
         assert(host_res.ok && cli_res.ok);
+        assert(cli_res.displays.size() == 1 && cli_res.displays.front().width == 1920);
         assert(host_res.peer_caps == cli_caps);
         assert(cli_res.peer_caps == host_caps);
     };
@@ -289,9 +393,12 @@ void test_session_caps_negotiation() {
 } // namespace
 
 int main() {
+    test_mouse_buttons();
     test_rs_fec_recovery();
     test_video_transport_fec_roundtrip();
+    test_multi_block_fec();
     test_adaptive_bitrate_controller();
+    test_sparse_bitrate_feedback();
     test_stun_rfc5389_vector();
     test_stream_config_v2_roundtrip();
     test_stream_presets_all();

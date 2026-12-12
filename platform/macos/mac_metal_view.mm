@@ -5,7 +5,6 @@
 #import <IOKit/hidsystem/IOLLEvent.h>
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -41,22 +40,26 @@ vertex VertexOut vertexMain(uint vid [[vertex_id]], constant float4& rect [[buff
     return out;
 }
 
-fragment float4 fragmentNV12(VertexOut in [[stage_in]],
-                             texture2d<float> texY  [[texture(0)]],
-                             texture2d<float> texUV [[texture(1)]]) {
+static float3 sampleYUV(VertexOut in, texture2d<float> texY, texture2d<float> texUV,
+                        float4 range, float4 coefficients) {
     constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float y = texY.sample(s, in.texCoord).r;
     float2 uv = texUV.sample(s, in.texCoord).rg;
 
-    // BT.709 video range (16..235 / 16..240) -> RGB
-    float yf = (y - (16.0 / 255.0)) * (255.0 / 219.0);
-    float u  = (uv.x - (128.0 / 255.0)) * (255.0 / 224.0);
-    float v  = (uv.y - (128.0 / 255.0)) * (255.0 / 224.0);
+    float yf = (y - range.x) * range.y;
+    float2 chroma = (uv - range.z) * range.w;
+    float r = yf + coefficients.x * chroma.y;
+    float g = yf + dot(coefficients.yz, chroma);
+    float b = yf + coefficients.w * chroma.x;
+    return clamp(float3(r, g, b), 0.0, 1.0);
+}
 
-    float r = yf + 1.5748 * v;
-    float g = yf - 0.1873 * u - 0.4681 * v;
-    float b = yf + 1.8556 * u;
-    return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
+fragment float4 fragmentSDR(VertexOut in [[stage_in]],
+                            texture2d<float> texY  [[texture(0)]],
+                            texture2d<float> texUV [[texture(1)]],
+                            constant float4& range [[buffer(0)]],
+                            constant float4& coefficients [[buffer(1)]]) {
+    return float4(sampleYUV(in, texY, texUV, range, coefficients), 1.0);
 }
 
 fragment float4 fragmentBGRA(VertexOut in [[stage_in]],
@@ -71,29 +74,18 @@ static float3 pq_eotf(float3 n) {
     const float c1 = 0.8359375;
     const float c2 = 18.8515625;
     const float c3 = 18.6875;
-    float3 p = pow(max(n, 0.0), 1.0 / m2);
+    float3 p = pow(max(n, 0.0), float3(1.0 / m2));
     float3 num = max(p - c1, 0.0);
     float3 den = max(c2 - c3 * p, 1e-5);
-    return pow(num / den, 1.0 / m1) * 100.0; // opticalOutputScale=100.0 -> 1.0 == 100 nits, 100.0 == 10000 nits
+    return pow(num / den, float3(1.0 / m1)) * 100.0; // opticalOutputScale=100.0 -> 1.0 == 100 nits, 100.0 == 10000 nits
 }
 
-fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
-                                texture2d<float> texY  [[texture(0)]],
-                                texture2d<float> texUV [[texture(1)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float y  = texY.sample(s, in.texCoord).r;
-    float2 uv = texUV.sample(s, in.texCoord).rg;
-
-    // BT.2020 10-bit narrow range scaled in 16-bit MSBs -> normalized PQ RGB
-    float yf = clamp((y - (16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
-    float u  = (uv.x - (128.0 / 255.0)) * (255.0 / 224.0);
-    float v  = (uv.y - (128.0 / 255.0)) * (255.0 / 224.0);
-
-    float r = yf + 1.4746 * v;
-    float g = yf - 0.16455 * u - 0.57135 * v;
-    float b = yf + 1.8814 * u;
-    float3 linear2020 = pq_eotf(clamp(float3(r, g, b), 0.0, 1.0));
-    return float4(linear2020, 1.0);
+fragment float4 fragmentHDR(VertexOut in [[stage_in]],
+                            texture2d<float> texY  [[texture(0)]],
+                            texture2d<float> texUV [[texture(1)]],
+                            constant float4& range [[buffer(0)]]) {
+    const float4 bt2020 = float4(1.4746, -0.16455, -0.57135, 1.8814);
+    return float4(pq_eotf(sampleYUV(in, texY, texUV, range, bt2020)), 1.0);
 }
 )MSL";
 
@@ -111,6 +103,7 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
     dispatch_queue_t _renderQueue;
     std::mutex _pbMutex;
     CVPixelBufferRef _pendingPB;
+    BOOL _pendingHdr10;
     std::atomic<bool> _renderScheduled;
     std::atomic<bool> _alive;
 
@@ -121,7 +114,6 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
     NSCursor* _remoteCursor;
     NSCursor* _invisibleCursor;
     BOOL _cursorHidden;
-    std::chrono::steady_clock::time_point _lastAbsMoveTs;
     std::unordered_set<uint16_t> _pressedKeys;
 }
 
@@ -133,9 +125,16 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
     CAMetalLayer* layer = [CAMetalLayer layer];
     layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     layer.framebufferOnly = YES;
-    layer.maximumDrawableCount = 3; // Triple-buffered: zero main-thread blocking
+    // Keep at most one pending presentation. The render worker (never the
+    // main thread) waits for a drawable, while newer decoded frames coalesce.
+    layer.maximumDrawableCount = 2;
+    CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (srgb) {
+        layer.colorspace = srgb;
+        CGColorSpaceRelease(srgb);
+    }
     if (@available(macOS 10.13, *)) {
-        layer.displaySyncEnabled = NO; // Immediate low-latency mailbox presentation
+        layer.displaySyncEnabled = YES; // Present complete images at vblank.
         layer.allowsNextDrawableTimeout = YES;
     }
     return layer;
@@ -168,7 +167,7 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
         dispatch_queue_set_specific(_renderQueue, kRenderQueueKey, const_cast<void*>(kRenderQueueKey), nullptr);
 
         if (!_device) {
-            NSLog(@"NovaDesk: Metal device unavailable on this Mac");
+            NSLog(@"RaguDesk: Metal device unavailable on this Mac");
             return self;
         }
         _metalLayer.device = _device;
@@ -177,21 +176,21 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
         NSError* err = nil;
         id<MTLLibrary> lib = [_device newLibraryWithSource:kMetalShaderSource options:nil error:&err];
         if (!lib) {
-            NSLog(@"NovaDesk: Failed to compile Metal shader library: %@", err);
+            NSLog(@"RaguDesk: Failed to compile Metal shader library: %@", err);
         } else {
             MTLRenderPipelineDescriptor* desc = [[MTLRenderPipelineDescriptor alloc] init];
             desc.vertexFunction = [lib newFunctionWithName:@"vertexMain"];
-            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentNV12"];
+            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentSDR"];
             desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
             _pipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
             if (!_pipeline) {
-                NSLog(@"NovaDesk: Failed to create Metal pipeline state: %@", err);
+                NSLog(@"RaguDesk: Failed to create Metal pipeline state: %@", err);
             }
 
             desc.fragmentFunction = [lib newFunctionWithName:@"fragmentBGRA"];
             _bgraPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
 
-            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentP010HDR"];
+            desc.fragmentFunction = [lib newFunctionWithName:@"fragmentHDR"];
             desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             _hdrPipeline = [_device newRenderPipelineStateWithDescriptor:desc error:&err];
         }
@@ -327,16 +326,21 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
     }
 }
 
-- (void)submitPixelBuffer:(CVPixelBufferRef)pixelBuffer {
+- (void)submitPixelBuffer:(CVPixelBufferRef)pixelBuffer hdr10:(BOOL)hdr10 {
     if (!pixelBuffer || !_alive) return;
     CVPixelBufferRetain(pixelBuffer);
     {
         std::lock_guard<std::mutex> lk(_pbMutex);
+        if (!_alive) {
+            CVPixelBufferRelease(pixelBuffer);
+            return;
+        }
         if (_pendingPB) {
             // Drop stale unrendered frame so latency never builds up
             CVPixelBufferRelease(_pendingPB);
         }
         _pendingPB = pixelBuffer;
+        _pendingHdr10 = hdr10;
     }
     if (!_renderScheduled.exchange(true)) {
         __weak NDMetalView* weakSelf = self;
@@ -353,23 +357,34 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
         if (!_alive || !_pipeline || !_texCache || !_cmdQueue) return;
 
         CVPixelBufferRef pb = nullptr;
+        BOOL hdr10 = NO;
         {
             std::lock_guard<std::mutex> lk(_pbMutex);
             pb = _pendingPB;
+            hdr10 = _pendingHdr10;
             _pendingPB = nullptr;
         }
         if (!pb) return;
-
-        CVMetalTextureCacheFlush(_texCache, 0);
 
         size_t w = CVPixelBufferGetWidth(pb);
         size_t h = CVPixelBufferGetHeight(pb);
         OSType pixFmt = CVPixelBufferGetPixelFormatType(pb);
         const bool isBGRA = (pixFmt == kCVPixelFormatType_32BGRA);
-        const bool isP010 = (pixFmt == (OSType)'x420' || pixFmt == (OSType)'xf20');
-        const bool wantHdr = (isP010 && _hdrPipeline != nil);
+        const bool isP010 = (pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
+        const bool isNV12 = (pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                             pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        // The decoded storage format and transfer are independent. A 10-bit
+        // SDR source stays SDR, and a PQ stream remains PQ on NV12 fallback.
+        const bool wantHdr = !isBGRA && hdr10;
+        if (!w || !h || (isBGRA && !_bgraPipeline) || (wantHdr && !_hdrPipeline) ||
+            (!isBGRA && ((!isNV12 && !isP010) || CVPixelBufferGetPlaneCount(pb) != 2))) {
+            CVPixelBufferRelease(pb);
+            return;
+        }
 
         if (wantHdr != _isHdrLayerActive) {
+            CVMetalTextureCacheFlush(_texCache, 0);
             if (wantHdr) {
                 _metalLayer.pixelFormat = MTLPixelFormatRGBA16Float;
                 if (@available(macOS 10.15, *)) {
@@ -427,8 +442,8 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
                 return;
             }
 
-            MTLPixelFormat yFmt = wantHdr ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
-            MTLPixelFormat uvFmt = wantHdr ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+            MTLPixelFormat yFmt = isP010 ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm;
+            MTLPixelFormat uvFmt = isP010 ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
             CVReturn r0 = CVMetalTextureCacheCreateTextureFromImage(
                 kCFAllocatorDefault, _texCache, pb, nullptr, yFmt, w, h, 0, &yTexRef);
             CVReturn r1 = CVMetalTextureCacheCreateTextureFromImage(
@@ -481,11 +496,38 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
 
         id<MTLCommandBuffer> cmd = [_cmdQueue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+        if (!enc) {
+            CFRelease(yTexRef);
+            if (uvTexRef) CFRelease(uvTexRef);
+            CVPixelBufferRelease(pb);
+            return;
+        }
         [enc setRenderPipelineState:activePipe];
         [enc setVertexBytes:rectUniform length:sizeof(rectUniform) atIndex:0];
         [enc setFragmentTexture:texY atIndex:0];
         if (!isBGRA && texUV) {
             [enc setFragmentTexture:texUV atIndex:1];
+            const bool full = pixFmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+                              pixFmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+            // Convert normalized samples to digital code values, then remove
+            // the exact black/neutral offsets (64/512 in narrow-range P010).
+            const float scale = isP010 ? 65535.0f / 64.0f : 255.0f;
+            const float unit = isP010 ? 4.0f : 1.0f;
+            const float fullMax = isP010 ? 1023.0f : 255.0f;
+            const float range[4] = {
+                full ? 0.0f : 16.0f * unit / scale,
+                scale / (full ? fullMax : 219.0f * unit),
+                128.0f * unit / scale,
+                scale / (full ? fullMax : 224.0f * unit)
+            };
+            [enc setFragmentBytes:range length:sizeof(range) atIndex:0];
+            if (!wantHdr) {
+                const float bt709[4] = {1.5748f, -0.187324f, -0.468124f, 1.8556f};
+                const float bt601[4] = {1.402f, -0.344136f, -0.714136f, 1.772f};
+                CFTypeRef matrix = CVBufferGetAttachment(pb, kCVImageBufferYCbCrMatrixKey, nullptr);
+                const bool use601 = matrix && CFEqual(matrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4);
+                [enc setFragmentBytes:(use601 ? bt601 : bt709) length:sizeof(bt709) atIndex:1];
+            }
         }
         [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [enc endEncoding];
@@ -602,9 +644,8 @@ fragment float4 fragmentP010HDR(VertexOut in [[stage_in]],
         if (event.deltaX == 0.0 && event.deltaY == 0.0) return;
         _onMouseMove(static_cast<float>(event.deltaX), static_cast<float>(event.deltaY), YES);
     } else {
-        auto now = std::chrono::steady_clock::now();
-        if (now - _lastAbsMoveTs < std::chrono::milliseconds(7)) return; // ~140Hz cap
-        _lastAbsMoveTs = now;
+        // The host coalesces absolute positions. A time gate here would
+        // drop the final event of a short movement or drag.
         NSPoint np = [self normalizedPointForEvent:event];
         _onMouseMove(static_cast<float>(np.x), static_cast<float>(np.y), NO);
     }

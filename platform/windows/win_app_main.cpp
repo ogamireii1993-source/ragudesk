@@ -33,6 +33,8 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include "win_style.hpp"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -57,6 +59,7 @@
 namespace {
 
 using Microsoft::WRL::ComPtr;
+namespace win_style = novadesk::win_style;
 
 // Custom Win32 messages & timer IDs
 constexpr UINT kMsgTrayIcon = WM_APP + 200;
@@ -83,12 +86,12 @@ enum class TextFieldId : int {
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 
 // Layout constants (in DIPs)
-constexpr float kTopBarH = 52.0f;
-constexpr float kHostSplitW = 420.0f;
+constexpr float kTopBarH = 64.0f;
+constexpr float kHostSplitW = 410.0f;
 constexpr float kDrawerW = 280.0f;
-constexpr float kBottomBarH = 28.0f;
+constexpr float kBottomBarH = 32.0f;
 
-// Obsidian-Coral palette
+// Midnight palette
 inline D2D1_COLOR_F col(uint32_t rgb, float a = 1.0f) {
     return D2D1::ColorF(rgb, a);
 }
@@ -321,18 +324,13 @@ enum class ActionId {
     NavTransfers,
     NavSettings,
     ToggleDrawer,
-    HubOpenStudio,
-    HubPresetGaming,
-    HubPresetDesktop,
-    HubPresetHdr,
-    HubPresetWan,
+    ApplyPreset,
     ScanLan,
     TopQuit,
     FilterAll,
     FilterOnline,
     FilterLan,
     FilterRemote,
-    ToggleQuickConnect,
     QuickConnectGo,
     CardConnect,
     CardFiles,
@@ -370,6 +368,35 @@ enum class ActionId {
     FocusField,
 };
 
+struct ProfileTile {
+    const wchar_t* title;
+    novadesk::StreamPreset preset;
+};
+
+// The Windows viewer negotiates an NV12 surface and an SDR swap chain.
+// Use the shared rates, control modes and FEC, without asking for PQ or 4:4:4.
+constexpr ProfileTile kProfiles[] = {
+    {L"Gaming 120", novadesk::StreamPreset::GAMING_ULL},
+    {L"Desktop", novadesk::StreamPreset::DESKTOP_444},
+    {L"4K SDR", novadesk::StreamPreset::CINEMA_4K_HDR},
+    {L"WAN Saver", novadesk::StreamPreset::WAN_SAVER},
+};
+
+novadesk::StreamConfig windows_profile(novadesk::StreamPreset preset) {
+    novadesk::StreamConfig config;
+    novadesk::apply_stream_preset(config, preset);
+    // Preserve the Windows GUI's default codec for all four profiles.
+    if (preset != novadesk::StreamPreset::CUSTOM) config.video_codec = novadesk::VideoCodec::HEVC;
+    config.chroma = novadesk::ChromaFormat::YUV420;
+    config.color_depth = novadesk::ColorDepth::BIT8_SDR;
+    return config;
+}
+
+std::wstring profile_summary(const novadesk::StreamConfig& config) {
+    return std::to_wstring(config.target_fps) + L" FPS \u00B7 " +
+           std::to_wstring(config.bitrate_kbps / 1000) + L" Mbps";
+}
+
 struct HitTarget {
     D2D1_RECT_F rect{};
     ActionId action = ActionId::None;
@@ -388,12 +415,11 @@ struct AppState {
     NavPage page = NavPage::Devices;
     DeviceFilter filter = DeviceFilter::All;
     bool drawer_open = false;
-    bool quick_connect_open = false;
-    int active_hub_preset = -1;
+    novadesk::StreamPreset active_hub_preset = novadesk::StreamPreset::CUSTOM;
     std::string search_query;
     float center_scroll_y = 0.0f;
     float center_content_h = 600.0f;
-    std::deque<double> host_enc_history{0.2, 0.22, 0.21, 0.23, 0.20, 0.21, 0.22, 0.20};
+    std::deque<double> host_enc_history;
 
     // PIN modal state
     bool pin_modal_open = false;
@@ -431,7 +457,6 @@ struct AppState {
     std::vector<UiTransferItem> transfers;
     std::mutex status_mu;
     std::string bottom_status = "Ready";
-    std::string copy_feedback;
     std::chrono::steady_clock::time_point copy_feedback_ts{};
     std::mutex send_threads_mu;
     std::vector<std::thread> send_threads;
@@ -459,6 +484,8 @@ struct AppState {
     ComPtr<IWICImagingFactory> wic;
 
     ComPtr<IDWriteTextFormat> fmt_title;
+    ComPtr<IDWriteTextFormat> fmt_empty_title;
+    ComPtr<IDWriteTextFormat> fmt_empty_hint;
     ComPtr<IDWriteTextFormat> fmt_card_title;
     ComPtr<IDWriteTextFormat> fmt_body;
     ComPtr<IDWriteTextFormat> fmt_small;
@@ -707,16 +734,14 @@ void start_client_connection(AppState* st, const std::string& host, uint16_t por
     opts.request_pair = true;
     opts.immersive_mode = st->pref_immersive;
     opts.send_file_path = send_file_path;
+    opts.stream = windows_profile(st->active_hub_preset);
     opts.stream.target_fps = st->pref_fps;
     opts.stream.bitrate_kbps = st->pref_bitrate_kbps;
     opts.stream.video_codec = st->pref_codec;
     opts.stream.audio_codec = novadesk::OpusAudioEncoder::is_compiled()
                                   ? novadesk::AudioCodec::OPUS
                                   : novadesk::AudioCodec::IMA_ADPCM;
-    opts.stream.fec_mode = novadesk::FecMode::AUTO;
-    opts.stream.abr_enabled = 1;
     opts.stream.audio_enabled = st->pref_audio ? 1 : 0;
-    opts.stream.low_latency_mode = 1;
     opts.stream.virtual_display_mode = 0;
     if (!relay_spec.empty() && !remote_id.empty()) {
         novadesk::parse_host_port(relay_spec, novadesk::kRelayTcpPort,
@@ -906,15 +931,17 @@ bool ensure_d2d_resources(AppState* st) {
                 out->SetTrimming(&trim, ell.Get());
             }
         };
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 21.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_title);
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 14.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_card_title);
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 12.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_body);
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_small);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 18.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_empty_title);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 13.5f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_empty_hint);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 22.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_title);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 15.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_card_title);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 13.5f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_body);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_MEDIUM, 12.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_small);
         mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_mono);
-        mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_BOLD, 20.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_pin);
+        mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_SEMI_BOLD, 23.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_pin);
         mk_fmt(L"Consolas", DWRITE_FONT_WEIGHT_BOLD, 17.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_modal_pin);
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 12.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_btn);
-        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_BOLD, 10.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_kicker);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 13.0f, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_btn);
+        mk_fmt(L"Segoe UI", DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0f, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, st->fmt_kicker);
     }
     if (!st->wic) {
         CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -939,7 +966,7 @@ bool ensure_d2d_resources(AppState* st) {
 }
 
 void draw_button(AppState* st, const D2D1_RECT_F& r, const std::wstring& text,
-                 ActionId action, int idx, int style /*0=sec,1=coral,2=danger,3=active_pill*/,
+                 ActionId action, int idx, int style /*0=secondary,1=primary,2=danger,3=selected,4=quiet*/,
                  bool enabled = true) {
     int hit_idx = static_cast<int>(st->hits.size());
     if (enabled && action != ActionId::None) {
@@ -948,24 +975,28 @@ void draw_button(AppState* st, const D2D1_RECT_F& r, const std::wstring& text,
     bool hovered = enabled && (st->hovered_hit == hit_idx);
 
     ComPtr<ID2D1SolidColorBrush> br_fill, br_bdr, br_txt;
-    D2D1_COLOR_F fill_c = col(0x1F2736, enabled ? 1.0f : 0.5f);
+    D2D1_COLOR_F fill_c = col(0x1C2C44, enabled ? 1.0f : 0.5f);
     D2D1_COLOR_F bdr_c = col(0xFFFFFF, 0.11f);
-    D2D1_COLOR_F txt_c = col(0xE2E8F0, enabled ? 1.0f : 0.45f);
+    D2D1_COLOR_F txt_c = col(0xDEE9FA, enabled ? 1.0f : 0.45f);
 
     if (style == 1) {
-        fill_c = col(hovered ? 0xF47A60 : 0xE9534F, enabled ? 1.0f : 0.5f);
-        bdr_c = col(0xF4A284, 0.45f);
-        txt_c = col(0xFFFFFF, 1.0f);
+        fill_c = col(hovered ? 0x7CEEDB : win_style::mint, enabled ? 1.0f : 0.5f);
+        bdr_c = col(0x93FFF0, 0.26f);
+        txt_c = col(0x071E26);
     } else if (style == 2) {
         fill_c = col(hovered ? 0x6B212A : 0x3D1820, 1.0f);
         bdr_c = col(0xF87171, 0.35f);
         txt_c = col(0xFCA5A5, 1.0f);
     } else if (style == 3) {
-        fill_c = col(0xE9534F, 0.22f);
-        bdr_c = col(0xF47A60, 0.55f);
-        txt_c = col(0xFFFFFF, 1.0f);
+        fill_c = col(win_style::mint, hovered ? 0.2f : 0.12f);
+        bdr_c = col(win_style::mint, 0.32f);
+        txt_c = col(0x74F1DD);
+    } else if (style == 4) {
+        fill_c = col(0x1C2C44, hovered ? 1.0f : 0.0f);
+        bdr_c = col(win_style::line, hovered ? 1.0f : 0.0f);
+        txt_c = col(hovered ? win_style::text : 0xAFC1DD);
     } else if (hovered) {
-        fill_c = col(0x293347, 1.0f);
+        fill_c = col(0x293D5D, 1.0f);
     }
 
     st->rt->CreateSolidColorBrush(fill_c, &br_fill);
@@ -992,14 +1023,14 @@ void draw_text_field(AppState* st, TextFieldId id, float x, float y, float w, fl
     bool hovered = (st->hovered_hit == hit_idx);
 
     ComPtr<ID2D1SolidColorBrush> br_bg, br_bdr, br_lbl, br_txt, br_ph, br_sel, br_caret;
-    st->rt->CreateSolidColorBrush(col(0x0E131C, 1.0f), &br_bg);
+    st->rt->CreateSolidColorBrush(col(win_style::field, 1.0f), &br_bg);
     st->rt->CreateSolidColorBrush(
-        focused ? col(0xF47A60, 0.92f) : col(0xFFFFFF, hovered ? 0.24f : 0.14f), &br_bdr);
-    st->rt->CreateSolidColorBrush(col(0x94A3B8, 1.0f), &br_lbl);
-    st->rt->CreateSolidColorBrush(col(0xF8FAFC, 1.0f), &br_txt);
-    st->rt->CreateSolidColorBrush(col(0x64748B, 1.0f), &br_ph);
-    st->rt->CreateSolidColorBrush(col(0xF47A60, 0.28f), &br_sel);
-    st->rt->CreateSolidColorBrush(col(0xF47A60, 1.0f), &br_caret);
+        focused ? col(win_style::mint, 0.92f) : col(0xFFFFFF, hovered ? 0.24f : 0.14f), &br_bdr);
+    st->rt->CreateSolidColorBrush(col(win_style::secondary, 1.0f), &br_lbl);
+    st->rt->CreateSolidColorBrush(col(win_style::text, 1.0f), &br_txt);
+    st->rt->CreateSolidColorBrush(col(0x899FBC, 1.0f), &br_ph);
+    st->rt->CreateSolidColorBrush(col(win_style::mint, 0.28f), &br_sel);
+    st->rt->CreateSolidColorBrush(col(win_style::mint, 1.0f), &br_caret);
 
     if (label && *label && st->fmt_small) {
         st->rt->DrawTextW(label, static_cast<UINT32>(std::wcslen(label)),
@@ -1072,6 +1103,85 @@ void draw_text_field(AppState* st, TextFieldId id, float x, float y, float w, fl
     st->rt->PopAxisAlignedClip();
 }
 
+// D2D clips do not constrain custom Win32 hit testing.
+void clip_hits(AppState* st, size_t first, float top, float bottom) {
+    for (size_t i = first; i < st->hits.size(); ++i) {
+        auto& r = st->hits[i].rect;
+        r.top = std::max(r.top, top);
+        r.bottom = std::min(r.bottom, bottom);
+    }
+}
+
+void draw_pin_keys(AppState* st, float x, float y, float width,
+                   ID2D1Brush* fill, ID2D1Brush* line, ID2D1Brush* text) {
+    std::string pin = st->host_engine && st->host_engine->is_running() ? st->host_engine->pin() : st->host_pin;
+    if (pin.size() < 6) pin.assign(6, '-');
+    constexpr float gap = 7, group_gap = 6;
+    const float key_w = (width - 5 * gap - group_gap) / 6;
+    for (int k = 0; k < 6; ++k) {
+        const float left = x + k * (key_w + gap) + (k >= 3 ? group_gap : 0);
+        const auto box = D2D1::RoundedRect(D2D1::RectF(left, y, left + key_w, y + 46), 8, 8);
+        st->rt->FillRoundedRectangle(box, fill);
+        st->rt->DrawRoundedRectangle(box, line, 1);
+        wchar_t digit = static_cast<wchar_t>(pin[static_cast<size_t>(k)]);
+        st->rt->DrawTextW(&digit, 1, st->fmt_pin.Get(), box.rect, text);
+    }
+}
+
+template <typename Samples>
+void draw_history(AppState* st, const Samples& samples, const D2D1_RECT_F& box, ID2D1Brush* brush) {
+    if (samples.size() < 2) return;
+    const double peak = std::max(1.0, *std::max_element(samples.begin(), samples.end()));
+    auto point = [&](size_t i) {
+        const float t = static_cast<float>(i) / static_cast<float>(samples.size() - 1);
+        const float value = static_cast<float>(std::clamp(samples[i] / peak, 0.0, 1.0));
+        return D2D1::Point2F(box.left + t * (box.right - box.left), box.bottom - value * (box.bottom - box.top));
+    };
+    for (size_t i = 1; i < samples.size(); ++i) {
+        st->rt->DrawLine(point(i - 1), point(i), brush, 1.6f);
+    }
+}
+
+// Cover the preview without stretching a captured desktop to fit a wide tile.
+void draw_preview(AppState* st, ID2D1Bitmap* image, const D2D1_RECT_F& box, float opacity) {
+    if (!image) return;
+    const auto size = image->GetSize();
+    if (size.width <= 0 || size.height <= 0) return;
+    const float width = box.right - box.left, height = box.bottom - box.top;
+    const float scale = std::max(width / size.width, height / size.height);
+    ComPtr<ID2D1BitmapBrush> brush;
+    if (FAILED(st->rt->CreateBitmapBrush(image, &brush))) return;
+    brush->SetOpacity(opacity);
+    brush->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                        D2D1::Matrix3x2F::Translation(box.left + (width - size.width * scale) / 2,
+                                                     box.top + (height - size.height * scale) / 2));
+    st->rt->FillRoundedRectangle(D2D1::RoundedRect(box, 10, 10), brush.Get());
+}
+
+float draw_quick_connect(AppState* st, float cx0, float y, float cw,
+                         ID2D1Brush* surface, ID2D1Brush* line, ID2D1Brush* text) {
+    const bool compact = cw < 564;
+    const auto qcr = D2D1::RectF(cx0, y, cx0 + cw, y + (compact ? 142 : 98));
+    const auto qc_panel = D2D1::RoundedRect(qcr, 15, 15);
+    st->rt->FillRoundedRectangle(qc_panel, surface);
+    st->rt->DrawRoundedRectangle(qc_panel, line, 1);
+    const float qx = qcr.left + 16, qy = qcr.top + 46;
+    draw_text_w(st, L"Quick connect", st->fmt_title.Get(),
+                D2D1::RectF(qx, y + 9, qcr.right - 16, y + 38), text);
+    constexpr float port_w = 72, pin_w = 88, btn_w = 108, field_h = 36, gap_x = 8;
+    const float host_w = cw - 32 - gap_x - port_w - (compact ? 0 : 2 * gap_x + pin_w + btn_w);
+    draw_text_field(st, TextFieldId::QcHost, qx, qy, host_w, field_h, L"Host IP or remote ID");
+    const float port_x = qx + host_w + gap_x;
+    draw_text_field(st, TextFieldId::QcPort, port_x, qy, port_w, field_h, L"Port");
+    const float pin_x = compact ? qx : port_x + port_w + gap_x;
+    const float pin_y = qy + (compact ? field_h + gap_x : 0);
+    const float conn_x = qcr.right - 16 - btn_w;
+    draw_text_field(st, TextFieldId::QcPin, pin_x, pin_y, conn_x - pin_x - gap_x, field_h, L"PIN");
+    draw_button(st, D2D1::RectF(conn_x, pin_y, conn_x + btn_w, pin_y + field_h),
+                L"Connect  \u2197", ActionId::QuickConnectGo, -1, 1);
+    return qcr.bottom;
+}
+
 void render_ui(AppState* st) {
     if (!ensure_d2d_resources(st)) return;
 
@@ -1086,60 +1196,51 @@ void render_ui(AppState* st) {
     const float drawer_x = W - kDrawerW;
 
     st->rt->BeginDraw();
-    st->rt->Clear(col(0x0D111A, 1.0f));
+    st->rt->Clear(col(win_style::canvas, 1.0f));
 
-    ComPtr<ID2D1SolidColorBrush> br_sidebar, br_surface, br_card_hi, br_hair, br_coral,
-        br_emerald, br_emerald_bg, br_cyan, br_cyan_bg, br_txt, br_sec, br_muted, br_pill, br_deep;
-    st->rt->CreateSolidColorBrush(col(0x10151F, 1.0f), &br_sidebar);
-    st->rt->CreateSolidColorBrush(col(0x151C28, 1.0f), &br_surface);
-    st->rt->CreateSolidColorBrush(col(0x1B2434, 1.0f), &br_card_hi);
-    st->rt->CreateSolidColorBrush(col(0xFFFFFF, 0.08f), &br_hair);
-    st->rt->CreateSolidColorBrush(col(0xE9534F, 1.0f), &br_coral);
-    st->rt->CreateSolidColorBrush(col(0x34D399, 1.0f), &br_emerald);
-    st->rt->CreateSolidColorBrush(col(0x133429, 0.95f), &br_emerald_bg);
-    st->rt->CreateSolidColorBrush(col(0x06B6D4, 1.0f), &br_cyan);
-    st->rt->CreateSolidColorBrush(col(0x06B6D4, 0.16f), &br_cyan_bg);
-    st->rt->CreateSolidColorBrush(col(0xF8FAFC, 1.0f), &br_txt);
-    st->rt->CreateSolidColorBrush(col(0x94A3B8, 1.0f), &br_sec);
-    st->rt->CreateSolidColorBrush(col(0x7D8B9D, 1.0f), &br_muted);
-    st->rt->CreateSolidColorBrush(col(0x1E2634, 1.0f), &br_pill);
-    st->rt->CreateSolidColorBrush(col(0x0B0F17, 1.0f), &br_deep);
+    ComPtr<ID2D1SolidColorBrush> br_sidebar, br_surface, br_card_hi, br_hair, br_error,
+        br_mint, br_mint_bg, br_iris, br_iris_bg, br_txt, br_sec, br_muted, br_pill, br_deep;
+    st->rt->CreateSolidColorBrush(col(win_style::panel, 1.0f), &br_sidebar);
+    st->rt->CreateSolidColorBrush(col(win_style::card, 1.0f), &br_surface);
+    st->rt->CreateSolidColorBrush(col(0x1A2B45, 1.0f), &br_card_hi);
+    st->rt->CreateSolidColorBrush(col(win_style::line), &br_hair);
+    st->rt->CreateSolidColorBrush(col(win_style::error, 1.0f), &br_error);
+    st->rt->CreateSolidColorBrush(col(win_style::mint, 1.0f), &br_mint);
+    st->rt->CreateSolidColorBrush(col(0x113C40, 0.95f), &br_mint_bg);
+    st->rt->CreateSolidColorBrush(col(win_style::iris, 1.0f), &br_iris);
+    st->rt->CreateSolidColorBrush(col(win_style::iris, 0.16f), &br_iris_bg);
+    st->rt->CreateSolidColorBrush(col(win_style::text, 1.0f), &br_txt);
+    st->rt->CreateSolidColorBrush(col(win_style::secondary, 1.0f), &br_sec);
+    st->rt->CreateSolidColorBrush(col(0x93A6C3, 1.0f), &br_muted);
+    st->rt->CreateSolidColorBrush(col(0x1B2A42, 1.0f), &br_pill);
+    st->rt->CreateSolidColorBrush(col(win_style::field, 1.0f), &br_deep);
 
     size_t tx_count = 0;
     {
         std::lock_guard<std::mutex> lk(st->tx_mu);
         tx_count = st->transfers.size();
     }
-    bool host_running = (st->host_engine && st->host_engine->is_running());
+    const auto online = std::count_if(st->visible_cards.begin(), st->visible_cards.end(),
+                                      [](const DeviceCardModel& c) { return c.online; });
+    const bool host_running = st->host_engine && st->host_engine->is_running();
+    const bool copied_recently = std::chrono::steady_clock::now() - st->copy_feedback_ts < std::chrono::seconds(2);
 
     // =========================================================================
-    // 1. TOP UTILITY BAR (52px)
+    // 1. TOP NAVIGATION
     // =========================================================================
     st->rt->FillRectangle(D2D1::RectF(0, 0, W, kTopBarH), br_sidebar.Get());
     st->rt->DrawLine(D2D1::Point2F(0, kTopBarH), D2D1::Point2F(W, kTopBarH), br_hair.Get(), 1.0f);
 
-    // Clickable Left Brand (returns to Split Hub)
-    D2D1_RECT_F brand_hit = D2D1::RectF(10.0f, 6.0f, 270.0f, kTopBarH - 6.0f);
-    st->hits.push_back({brand_hit, ActionId::NavDevices, -1});
-    std::wstring icon_path = resolve_asset_path(L"ragudesk-icon.png");
-    ComPtr<ID2D1Bitmap> app_bmp = load_bitmap_cached(st, icon_path);
-    D2D1_RECT_F logo_r = D2D1::RectF(14.0f, 9.0f, 48.0f, 43.0f);
-    if (app_bmp) {
-        st->rt->DrawBitmap(app_bmp.Get(), logo_r, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    // The brand is a second route back to Overview.
+    st->hits.push_back({D2D1::RectF(12, 8, 184, 56), ActionId::NavDevices, -1});
+    if (auto icon = load_bitmap_cached(st, resolve_asset_path(L"ragudesk-icon.png"))) {
+        st->rt->DrawBitmap(icon.Get(), D2D1::RectF(16, 10, 60, 54), 1.0f,
+                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     } else {
-        st->rt->FillRoundedRectangle(D2D1::RoundedRect(logo_r, 9.0f, 9.0f), br_coral.Get());
+        win_style::draw_mark(st->rt.Get(), D2D1::RectF(16, 10, 60, 54), br_iris.Get(),
+                             br_mint.Get(), br_sidebar.Get());
     }
-    st->rt->DrawTextW(L"RaguDesk", 8, st->fmt_card_title.Get(),
-                      D2D1::RectF(56.0f, 8.0f, 134.0f, 28.0f), br_txt.Get());
-    D2D1_ROUNDED_RECT ver_rr = D2D1::RoundedRect(D2D1::RectF(136.0f, 10.0f, 168.0f, 26.0f), 5.0f, 5.0f);
-    st->rt->FillRoundedRectangle(ver_rr, br_pill.Get());
-    ComPtr<ID2D1SolidColorBrush> br_ver_bdr;
-    st->rt->CreateSolidColorBrush(col(0xF47A60, 0.48f), &br_ver_bdr);
-    st->rt->DrawRoundedRectangle(ver_rr, br_ver_bdr.Get(), 1.0f);
-    st->rt->DrawTextW(L"2.0", 3, st->fmt_mono.Get(),
-                      D2D1::RectF(142.0f, 10.0f, 168.0f, 26.0f), br_coral.Get());
-    st->rt->DrawTextW(L"DXGI \u00B7 Zero-Copy Engine", 23, st->fmt_small.Get(),
-                      D2D1::RectF(56.0f, 27.0f, 268.0f, 44.0f), br_muted.Get());
+    draw_text_w(st, L"RaguDesk", st->fmt_title.Get(), D2D1::RectF(68, 0, 182, kTopBarH), br_txt.Get());
 
     struct TopNavDef {
         NavPage p;
@@ -1150,24 +1251,24 @@ void render_ui(AppState* st) {
     };
     std::wstring tx_lbl = tx_count > 0 ? (L"Transfers (" + std::to_wstring(tx_count) + L")") : L"Transfers";
     const std::array<TopNavDef, 5> top_navs = {{
-        {NavPage::Devices, ActionId::NavDevices, L"Split Hub", 94.0f, false},
+        {NavPage::Devices, ActionId::NavDevices, L"Overview", 96.0f, false},
         {NavPage::Host, ActionId::NavHost, L"Host Studio", 104.0f, false},
         {NavPage::Relay, ActionId::NavRelay, L"WAN Relay", 96.0f, false},
         {NavPage::Transfers, ActionId::ToggleDrawer, tx_lbl, tx_count > 0 ? 112.0f : 92.0f, true},
         {NavPage::Settings, ActionId::NavSettings, L"Settings", 86.0f, false},
     }};
-    float quit_w = 32.0f;
+    float quit_w = 36.0f;
     float nx = W - 14.0f - quit_w;
-    draw_button(st, D2D1::RectF(nx, 11.0f, nx + quit_w, 41.0f), L"\u00D7", ActionId::TopQuit, -1, 2);
+    draw_button(st, D2D1::RectF(nx, 14.0f, nx + quit_w, 50.0f), L"\u00D7", ActionId::TopQuit, -1, 0);
     for (int i = static_cast<int>(top_navs.size()) - 1; i >= 0; --i) {
         const auto& nv = top_navs[static_cast<size_t>(i)];
         nx -= (nv.w + 6.0f);
-        D2D1_RECT_F nr = D2D1::RectF(nx, 11.0f, nx + nv.w, 41.0f);
-        bool active = nv.is_drawer ? st->drawer_open : (st->page == nv.p);
-        draw_button(st, nr, nv.title, nv.act, -1, active ? 3 : 0);
+        D2D1_RECT_F nr = D2D1::RectF(nx, 14.0f, nx + nv.w, 50.0f);
+        const bool active = st->page == nv.p || (nv.is_drawer && st->drawer_open);
+        draw_button(st, nr, nv.title, nv.act, -1, active ? 3 : 4);
         if (nv.p == NavPage::Host) {
             st->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(nr.right - 9.0f, nr.top + 8.0f), 3.2f, 3.2f),
-                                host_running ? br_emerald.Get() : br_muted.Get());
+                                host_running ? br_mint.Get() : br_muted.Get());
         }
     }
 
@@ -1177,8 +1278,10 @@ void render_ui(AppState* st) {
     if (st->drawer_open) {
         st->rt->FillRectangle(D2D1::RectF(drawer_x, body_top, W, body_top + body_h), br_sidebar.Get());
         st->rt->DrawLine(D2D1::Point2F(drawer_x, body_top), D2D1::Point2F(drawer_x, body_top + body_h), br_hair.Get(), 1.0f);
-        st->rt->DrawTextW(L"File Transfers", 14, st->fmt_card_title.Get(),
+        draw_text_w(st, L"File Transfers", st->fmt_card_title.Get(),
                           D2D1::RectF(drawer_x + 16.0f, body_top + 14.0f, W - 48.0f, body_top + 38.0f), br_txt.Get());
+        draw_button(st, D2D1::RectF(W - 116, body_top + 14, W - 48, body_top + 38),
+                    L"View all", ActionId::NavTransfers, -1, 4);
         draw_button(st, D2D1::RectF(W - 40.0f, body_top + 14.0f, W - 14.0f, body_top + 38.0f),
                     L"\u00D7", ActionId::ToggleDrawer, -1, 0);
 
@@ -1215,7 +1318,7 @@ void render_ui(AppState* st) {
                     std::wstring wmeta = utf8_to_wide(meta);
                     st->rt->DrawTextW(wmeta.c_str(), static_cast<UINT32>(wmeta.size()), st->fmt_mono.Get(),
                                       D2D1::RectF(tr.left + 10.0f, tr.top + 24.0f, tr.right - 64.0f, tr.top + 40.0f),
-                                      t.failed ? br_coral.Get() : (t.completed ? br_emerald.Get() : br_sec.Get()));
+                                      t.failed ? br_error.Get() : (t.completed ? br_mint.Get() : br_sec.Get()));
 
                     if (t.completed && !t.full_path.empty()) {
                         draw_button(st, D2D1::RectF(tr.right - 56.0f, tr.top + 22.0f, tr.right - 8.0f, tr.top + 42.0f),
@@ -1229,7 +1332,7 @@ void render_ui(AppState* st) {
                                                          bar_bg.left + static_cast<float>((bar_bg.right - bar_bg.left) * frac),
                                                          bar_bg.bottom);
                         st->rt->FillRoundedRectangle(D2D1::RoundedRect(bar_fg, 2.0f, 2.0f),
-                                                     t.failed ? br_coral.Get() : br_emerald.Get());
+                                                     t.failed ? br_error.Get() : br_mint.Get());
                     }
                     ty += 64.0f;
                 }
@@ -1239,8 +1342,8 @@ void render_ui(AppState* st) {
         st->drop_zone_rect = D2D1::RectF(drawer_x + 14.0f, drop_y, W - 14.0f, drop_y + drop_h);
         {
             ComPtr<ID2D1SolidColorBrush> br_dz_bg, br_dz_bdr;
-            st->rt->CreateSolidColorBrush(col(0x141B27, 1.0f), &br_dz_bg);
-            st->rt->CreateSolidColorBrush(col(0xF47A60, 0.55f), &br_dz_bdr);
+            st->rt->CreateSolidColorBrush(col(win_style::field, 1.0f), &br_dz_bg);
+            st->rt->CreateSolidColorBrush(col(win_style::mint, 0.55f), &br_dz_bdr);
             D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties();
             ssp.dashStyle = D2D1_DASH_STYLE_DASH;
             ComPtr<ID2D1StrokeStyle> dash_style;
@@ -1256,14 +1359,13 @@ void render_ui(AppState* st) {
         D2D1_RECT_F rid_r = D2D1::RectF(drawer_x + 14.0f, rid_card_y, W - 14.0f, rid_card_y + rid_card_h);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(rid_r, 11.0f, 11.0f), br_surface.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(rid_r, 11.0f, 11.0f), br_hair.Get(), 1.0f);
-        st->rt->DrawTextW(L"YOUR REMOTE ID", 14, st->fmt_kicker.Get(),
+        draw_text_w(st, L"YOUR REMOTE ID", st->fmt_kicker.Get(),
                           D2D1::RectF(rid_r.left + 12.0f, rid_r.top + 8.0f, rid_r.right - 12.0f, rid_r.top + 24.0f),
                           br_muted.Get());
         std::wstring wrid = utf8_to_wide(st->local_rid);
         st->rt->DrawTextW(wrid.c_str(), static_cast<UINT32>(wrid.size()), st->fmt_mono.Get(),
                           D2D1::RectF(rid_r.left + 12.0f, rid_r.top + 24.0f, rid_r.right - 12.0f, rid_r.top + 44.0f),
                           br_txt.Get());
-        bool copied_recently = (std::chrono::steady_clock::now() - st->copy_feedback_ts < std::chrono::seconds(2));
         draw_button(st, D2D1::RectF(rid_r.left + 12.0f, rid_r.bottom - 34.0f, rid_r.right - 12.0f, rid_r.bottom - 10.0f),
                     copied_recently ? L"Copied!" : L"Copy Remote ID", ActionId::DrawerCopyId, -1, 0);
     }
@@ -1271,63 +1373,58 @@ void render_ui(AppState* st) {
     // =========================================================================
     // 3. MAIN WORKSPACE
     // =========================================================================
-    bool copied_recently = (std::chrono::steady_clock::now() - st->copy_feedback_ts < std::chrono::seconds(2));
 
     if (st->page == NavPage::Devices) {
-        // --- LEFT SPLIT PANE (420px): THIS PC · HOST ---
-        const float lw = kHostSplitW;
+        // Keep Quick connect usable even with the transfer drawer open.
+        const float lw = std::clamp(main_w * 0.36f, 352.0f, kHostSplitW);
         st->rt->PushAxisAlignedClip(D2D1::RectF(0, body_top, lw, body_top + body_h),
                                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         st->rt->FillRectangle(D2D1::RectF(0, body_top, lw, body_top + body_h), br_sidebar.Get());
         st->rt->DrawLine(D2D1::Point2F(lw - 0.5f, body_top), D2D1::Point2F(lw - 0.5f, body_top + body_h), br_hair.Get(), 1.0f);
 
-        const float lx = 16.0f;
-        const float lcw = lw - 32.0f;
-        float ly = body_top + 12.0f;
-
-        st->rt->DrawTextW(L"THIS PC \u00B7 HOST", 14, st->fmt_card_title.Get(),
-                          D2D1::RectF(lx, ly, lx + 148.0f, ly + 26.0f), br_txt.Get());
-
-        D2D1_RECT_F sw_r = D2D1::RectF(lx + lcw - 178.0f, ly + 2.0f, lx + lcw - 134.0f, ly + 24.0f);
+        const float lx = 20.0f;
+        const float lcw = lw - 2.0f * lx;
+        float ly = body_top + 18.0f;
+        draw_text_w(st, L"This computer", st->fmt_title.Get(),
+                    D2D1::RectF(lx, ly, lw - lx - 145, ly + 30), br_txt.Get());
+        D2D1_RECT_F sw_r = D2D1::RectF(lw - lx - 44, ly + 4, lw - lx, ly + 26);
         st->hits.push_back({sw_r, ActionId::HostToggleStart, -1});
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(sw_r, 11.0f, 11.0f),
-                                     host_running ? br_emerald.Get() : br_pill.Get());
+                                     host_running ? br_mint.Get() : br_pill.Get());
         float knob_x = host_running ? (sw_r.right - 11.0f) : (sw_r.left + 11.0f);
         st->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knob_x, (sw_r.top + sw_r.bottom) * 0.5f), 8.0f, 8.0f),
-                            br_txt.Get());
+                            host_running ? br_deep.Get() : br_txt.Get());
 
-        D2D1_RECT_F hp_r = D2D1::RectF(lx + lcw - 126.0f, ly + 1.0f, lx + lcw, ly + 25.0f);
+        D2D1_RECT_F hp_r = D2D1::RectF(sw_r.left - 94, ly + 3, sw_r.left - 10, ly + 27);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(hp_r, 11.0f, 11.0f),
-                                     host_running ? br_emerald_bg.Get() : br_pill.Get());
+                                     host_running ? br_mint_bg.Get() : br_pill.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(hp_r, 11.0f, 11.0f),
-                                     host_running ? br_emerald.Get() : br_hair.Get(), 1.0f);
-        std::wstring hpill_txt = host_running ? L"\u25CF Host Live :47989" : L"\u25CF Offline";
+                                     host_running ? br_mint.Get() : br_hair.Get(), 1.0f);
+        std::wstring hpill_txt = host_running ? L"Host live" : L"Offline";
         st->rt->DrawTextW(hpill_txt.c_str(), static_cast<UINT32>(hpill_txt.size()), st->fmt_btn.Get(),
-                          hp_r, host_running ? br_emerald.Get() : br_sec.Get());
-        ly += 34.0f;
+                          hp_r, host_running ? br_mint.Get() : br_sec.Get());
+        ly += 42.0f;
 
-        D2D1_RECT_F pvw = D2D1::RectF(lx, ly, lx + lcw, ly + 88.0f);
+        const float preview_h = std::clamp(body_h - 472.0f, 44.0f, 146.0f);
+        D2D1_RECT_F pvw = D2D1::RectF(lx, ly, lx + lcw, ly + preview_h);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(pvw, 10.0f, 10.0f), br_deep.Get());
         ComPtr<ID2D1Bitmap> win_prev = load_bitmap_cached(st, resolve_asset_path(L"devices\\preview-windows.png"));
-        if (win_prev) {
-            D2D1_RECT_F inner_pvw = D2D1::RectF(pvw.left + 1.0f, pvw.top + 1.0f, pvw.right - 1.0f, pvw.bottom - 1.0f);
-            st->rt->DrawBitmap(win_prev.Get(), inner_pvw, 0.90f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-        }
+        draw_preview(st, win_prev.Get(), pvw, 1.0f);
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(pvw, 10.0f, 10.0f), br_hair.Get(), 1.0f);
         D2D1_RECT_F b_os = D2D1::RectF(pvw.left + 8.0f, pvw.top + 8.0f, pvw.left + 124.0f, pvw.top + 28.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(b_os, 7.0f, 7.0f), br_deep.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(b_os, 7.0f, 7.0f), br_hair.Get(), 1.0f);
-        st->rt->DrawTextW(L"Windows \u00B7 DXGI", 14, st->fmt_small.Get(),
+        draw_text_w(st, L"Windows \u00B7 DXGI", st->fmt_small.Get(),
                           D2D1::RectF(b_os.left + 8.0f, b_os.top, b_os.right - 4.0f, b_os.bottom), br_txt.Get());
         D2D1_RECT_F b_hw = D2D1::RectF(pvw.right - 104.0f, pvw.bottom - 28.0f, pvw.right - 8.0f, pvw.bottom - 8.0f);
-        st->rt->FillRoundedRectangle(D2D1::RoundedRect(b_hw, 9.0f, 9.0f), br_emerald_bg.Get());
-        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(b_hw, 9.0f, 9.0f), br_emerald.Get(), 1.0f);
-        st->rt->DrawTextW(L"GPU HW Enc", 10, st->fmt_btn.Get(), b_hw, br_emerald.Get());
-        ly += 96.0f;
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(b_hw, 9.0f, 9.0f), br_mint_bg.Get());
+        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(b_hw, 9.0f, 9.0f), br_mint.Get(), 1.0f);
+        draw_text_w(st, L"MF encoder", st->fmt_btn.Get(), b_hw, br_mint.Get());
+        ly += preview_h + 12.0f;
 
         auto ips = novadesk::get_local_lan_ips();
         std::string lan_ip = ips.empty() ? "127.0.0.1" : ips[0];
-        D2D1_RECT_F lrid_r = D2D1::RectF(lx, ly, lx + lcw, ly + 50.0f);
+        D2D1_RECT_F lrid_r = D2D1::RectF(lx, ly, lx + lcw, ly + 60.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(lrid_r, 10.0f, 10.0f), br_surface.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(lrid_r, 10.0f, 10.0f), br_hair.Get(), 1.0f);
         std::wstring lrid_k = utf8_to_wide("REMOTE ID \u00B7 " + lan_ip);
@@ -1335,19 +1432,19 @@ void render_ui(AppState* st) {
                           D2D1::RectF(lrid_r.left + 12.0f, lrid_r.top + 6.0f, lrid_r.right - 82.0f, lrid_r.top + 22.0f),
                           br_muted.Get());
         std::wstring lrid_v = utf8_to_wide(st->local_rid);
-        st->rt->DrawTextW(lrid_v.c_str(), static_cast<UINT32>(lrid_v.size()), st->fmt_card_title.Get(),
+        st->rt->DrawTextW(lrid_v.c_str(), static_cast<UINT32>(lrid_v.size()), st->fmt_modal_pin.Get(),
                           D2D1::RectF(lrid_r.left + 12.0f, lrid_r.top + 22.0f, lrid_r.right - 82.0f, lrid_r.bottom - 6.0f),
                           br_txt.Get());
         draw_button(st, D2D1::RectF(lrid_r.right - 74.0f, lrid_r.top + 11.0f, lrid_r.right - 10.0f, lrid_r.bottom - 11.0f),
                     copied_recently ? L"Copied!" : L"Copy", ActionId::DrawerCopyId, -1, 0);
-        ly += 58.0f;
+        ly += 70.0f;
 
         D2D1_RECT_F hpin_r = D2D1::RectF(lx, ly, lx + lcw, ly + 100.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(hpin_r, 12.0f, 12.0f), br_surface.Get());
         ComPtr<ID2D1SolidColorBrush> br_pin_bdr;
-        st->rt->CreateSolidColorBrush(col(0xF47A60, 0.50f), &br_pin_bdr);
+        st->rt->CreateSolidColorBrush(col(win_style::iris, 0.36f), &br_pin_bdr);
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(hpin_r, 12.0f, 12.0f), br_pin_bdr.Get(), 1.0f);
-        st->rt->DrawTextW(L"ACCESS PIN", 10, st->fmt_kicker.Get(),
+        draw_text_w(st, L"ACCESS PIN", st->fmt_kicker.Get(),
                           D2D1::RectF(hpin_r.left + 12.0f, hpin_r.top + 9.0f, hpin_r.left + 130.0f, hpin_r.top + 26.0f),
                           br_muted.Get());
         draw_button(st, D2D1::RectF(hpin_r.right - 146.0f, hpin_r.top + 7.0f, hpin_r.right - 86.0f, hpin_r.top + 31.0f),
@@ -1355,18 +1452,8 @@ void render_ui(AppState* st) {
         draw_button(st, D2D1::RectF(hpin_r.right - 80.0f, hpin_r.top + 7.0f, hpin_r.right - 10.0f, hpin_r.top + 31.0f),
                     L"New PIN", ActionId::HostRegenPin, -1, 0);
 
-        std::string pin_str = host_running ? st->host_engine->pin() : st->host_pin;
-        if (pin_str.size() < 6) pin_str = "000000";
-        float total_kc_w = 6.0f * 40.0f + 5.0f * 6.0f;
-        float k_start = hpin_r.left + (lcw - total_kc_w) * 0.5f;
-        for (int k = 0; k < 6; ++k) {
-            float kx = k_start + static_cast<float>(k) * 46.0f;
-            D2D1_RECT_F kr = D2D1::RectF(kx, hpin_r.top + 42.0f, kx + 40.0f, hpin_r.top + 84.0f);
-            st->rt->FillRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_pill.Get());
-            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_hair.Get(), 1.0f);
-            wchar_t ch[2]{static_cast<wchar_t>(pin_str[static_cast<size_t>(k)]), L'\0'};
-            st->rt->DrawTextW(ch, 1, st->fmt_pin.Get(), kr, br_txt.Get());
-        }
+        draw_pin_keys(st, hpin_r.left + 12, hpin_r.top + 42, lcw - 24,
+                      br_deep.Get(), br_hair.Get(), br_txt.Get());
         ly += 108.0f;
 
         D2D1_RECT_F wv_r = D2D1::RectF(lx, ly, lx + lcw, ly + 88.0f);
@@ -1375,25 +1462,13 @@ void render_ui(AppState* st) {
         D2D1_RECT_F pp_r = D2D1::RectF(wv_r.left + 10.0f, wv_r.top + 8.0f, wv_r.right - 10.0f, wv_r.top + 32.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(pp_r, 7.0f, 7.0f), br_deep.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(pp_r, 7.0f, 7.0f), br_hair.Get(), 1.0f);
-        st->rt->DrawTextW(L"DXGI Dupl -> GPU HW Enc -> Opus 48k", 36, st->fmt_mono.Get(),
-                          D2D1::RectF(pp_r.left + 8.0f, pp_r.top, pp_r.right - 8.0f, pp_r.bottom), br_sec.Get());
+        std::wstring path = L"DXGI  \u2192  Media Foundation";
+        if (st->pref_audio) path += novadesk::OpusAudioEncoder::is_compiled() ? L"  \u00B7  Opus" : L"  \u00B7  ADPCM";
+        draw_text_w(st, path, st->fmt_mono.Get(),
+                    D2D1::RectF(pp_r.left + 8, pp_r.top, pp_r.right - 8, pp_r.bottom), br_sec.Get());
 
-        if (st->host_enc_history.size() >= 2) {
-            float wx0 = wv_r.left + 12.0f;
-            float wx1 = wv_r.right - 12.0f;
-            float wy0 = wv_r.top + 38.0f;
-            float wy1 = wv_r.top + 60.0f;
-            double mx = 1.0;
-            for (double v : st->host_enc_history) mx = std::max(mx, v);
-            size_t hn = st->host_enc_history.size();
-            for (size_t k = 1; k < hn; ++k) {
-                float x0 = wx0 + (wx1 - wx0) * static_cast<float>(k - 1) / static_cast<float>(hn - 1);
-                float x1 = wx0 + (wx1 - wx0) * static_cast<float>(k) / static_cast<float>(hn - 1);
-                float y0 = wy1 - static_cast<float>(std::clamp(st->host_enc_history[k - 1] / mx, 0.05, 1.0)) * (wy1 - wy0);
-                float y1 = wy1 - static_cast<float>(std::clamp(st->host_enc_history[k] / mx, 0.05, 1.0)) * (wy1 - wy0);
-                st->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), br_emerald.Get(), 1.6f);
-            }
-        }
+        draw_history(st, st->host_enc_history, D2D1::RectF(wv_r.left + 12, wv_r.top + 39,
+                     wv_r.right - 12, wv_r.top + 58), br_mint.Get());
         std::string tel_txt = "Standby \u00B7 DXGI Ready";
         if (host_running) {
             auto hst = st->host_engine->stats();
@@ -1411,35 +1486,24 @@ void render_ui(AppState* st) {
                           D2D1::RectF(wv_r.left + 10.0f, wv_r.bottom - 24.0f, wv_r.right - 88.0f, wv_r.bottom - 4.0f),
                           br_sec.Get());
         draw_button(st, D2D1::RectF(wv_r.right - 82.0f, wv_r.bottom - 25.0f, wv_r.right - 10.0f, wv_r.bottom - 5.0f),
-                    L"Studio ->", ActionId::HubOpenStudio, -1, 0);
+                    L"Studio \u2192", ActionId::NavHost, -1, 0);
         ly += 96.0f;
 
-        struct HubTileDef {
-            const wchar_t* title;
-            const wchar_t* sub;
-            ActionId act;
-            int id;
-        };
-        const std::array<HubTileDef, 4> hub_tiles = {{
-            {L"Gaming 120",    L"120 FPS \u00B7 50 Mbps", ActionId::HubPresetGaming,  2},
-            {L"Desktop 4:4:4", L"Crisp Text \u00B7 25M",  ActionId::HubPresetDesktop, 1},
-            {L"4K HDR",        L"10-bit P010 \u00B7 60M", ActionId::HubPresetHdr,     3},
-            {L"WAN Saver",     L"HEVC \u00B7 10 Mbps",    ActionId::HubPresetWan,     4},
-        }};
         float tw = (lcw - 8.0f) * 0.5f;
-        float th = 46.0f;
-        for (int ti = 0; ti < 4; ++ti) {
+        float th = std::clamp((body_h - (ly - body_top) - 28.0f) * 0.5f, 43.0f, 58.0f);
+        for (int ti = 0; ti < static_cast<int>(std::size(kProfiles)); ++ti) {
             float tx = lx + static_cast<float>(ti % 2) * (tw + 8.0f);
             float ty = ly + static_cast<float>(ti / 2) * (th + 7.0f);
             D2D1_RECT_F tr = D2D1::RectF(tx, ty, tx + tw, ty + th);
             int hidx = static_cast<int>(st->hits.size());
-            st->hits.push_back({tr, hub_tiles[static_cast<size_t>(ti)].act, ti});
-            bool active = (st->active_hub_preset == hub_tiles[static_cast<size_t>(ti)].id);
+            st->hits.push_back({tr, ActionId::ApplyPreset, ti});
+            const auto& tile = kProfiles[ti];
+            const bool active = st->active_hub_preset == tile.preset;
             bool hovered = (st->hovered_hit == hidx);
             if (active) {
                 ComPtr<ID2D1SolidColorBrush> br_tbg, br_tbdr;
-                st->rt->CreateSolidColorBrush(col(0xE9534F, 0.16f), &br_tbg);
-                st->rt->CreateSolidColorBrush(col(0xF47A60, 0.52f), &br_tbdr);
+                st->rt->CreateSolidColorBrush(col(win_style::mint, 0.16f), &br_tbg);
+                st->rt->CreateSolidColorBrush(col(win_style::mint, 0.52f), &br_tbdr);
                 st->rt->FillRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), br_tbg.Get());
                 st->rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), br_tbdr.Get(), 1.0f);
             } else {
@@ -1447,97 +1511,90 @@ void render_ui(AppState* st) {
                                              hovered ? br_card_hi.Get() : br_surface.Get());
                 st->rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 9.0f, 9.0f), br_hair.Get(), 1.0f);
             }
-            const auto& td = hub_tiles[static_cast<size_t>(ti)];
-            st->rt->DrawTextW(td.title, static_cast<UINT32>(std::wcslen(td.title)), st->fmt_btn.Get(),
-                              D2D1::RectF(tr.left + 10.0f, tr.top + 6.0f, tr.right - 8.0f, tr.top + 23.0f),
-                              br_txt.Get());
-            st->rt->DrawTextW(td.sub, static_cast<UINT32>(std::wcslen(td.sub)), st->fmt_small.Get(),
-                              D2D1::RectF(tr.left + 10.0f, tr.top + 23.0f, tr.right - 8.0f, tr.bottom - 5.0f),
-                              br_sec.Get());
+            const float mid = (tr.top + tr.bottom) * 0.5f;
+            draw_text_w(st, tile.title, st->fmt_card_title.Get(),
+                        D2D1::RectF(tr.left + 12, mid - 19, tr.right - 8, mid + 1),
+                        active ? br_mint.Get() : br_txt.Get());
+            draw_text_w(st, profile_summary(windows_profile(tile.preset)), st->fmt_small.Get(),
+                        D2D1::RectF(tr.left + 12, mid + 1, tr.right - 8, mid + 19), br_sec.Get());
         }
         st->rt->PopAxisAlignedClip();
 
-        // --- RIGHT SPLIT PANE (62%+): REMOTE MACHINES ---
-        st->rt->PushAxisAlignedClip(D2D1::RectF(lw, body_top, main_w, body_top + body_h),
-                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        const float pad_x = 20.0f;
+        // Quick connect and discovery tools stay visible while the device grid scrolls.
+        const float pad_x = main_w < 900 ? 16.0f : 24.0f;
         const float cx0 = lw + pad_x;
-        const float cw = std::max(260.0f, main_w - lw - pad_x * 2.0f);
-        float y = body_top + 14.0f - st->center_scroll_y;
+        const float cw = main_w - lw - pad_x * 2.0f;
+        float y = draw_quick_connect(st, cx0, body_top + 20, cw, br_surface.Get(),
+                                     br_hair.Get(), br_txt.Get()) + 22;
+        draw_text_w(st, L"Remote devices", st->fmt_title.Get(),
+                    D2D1::RectF(cx0, y, cx0 + 172, y + 34), br_txt.Get());
+        const auto count_box = D2D1::RectF(cx0 + 176, y + 5, cx0 + 260, y + 29);
+        st->rt->FillRoundedRectangle(D2D1::RoundedRect(count_box, 12, 12),
+                                     online ? br_mint_bg.Get() : br_pill.Get());
+        draw_text_w(st, std::to_wstring(online) + L" online", st->fmt_btn.Get(), count_box,
+                    online ? br_mint.Get() : br_sec.Get());
+        draw_button(st, D2D1::RectF(cx0 + cw - 74, y, cx0 + cw, y + 34), L"Scan", ActionId::ScanLan, -1, 0);
+        y += 46;
 
-        st->rt->DrawTextW(L"REMOTE MACHINES", 15, st->fmt_card_title.Get(),
-                          D2D1::RectF(cx0, y, cx0 + 152.0f, y + 28.0f), br_txt.Get());
-
-        size_t online_cnt = 0;
-        for (const auto& c : st->visible_cards) {
-            if (c.online) ++online_cnt;
-        }
-        D2D1_RECT_F ppill = D2D1::RectF(cx0 + 154.0f, y + 3.0f, cx0 + 230.0f, y + 25.0f);
-        st->rt->FillRoundedRectangle(D2D1::RoundedRect(ppill, 11.0f, 11.0f),
-                                     online_cnt > 0 ? br_emerald_bg.Get() : br_pill.Get());
-        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(ppill, 11.0f, 11.0f),
-                                     online_cnt > 0 ? br_emerald.Get() : br_hair.Get(), 1.0f);
-        std::wstring wp_cnt = L"\u25CF " + std::to_wstring(online_cnt) + L" online";
-        st->rt->DrawTextW(wp_cnt.c_str(), static_cast<UINT32>(wp_cnt.size()), st->fmt_btn.Get(),
-                          ppill, online_cnt > 0 ? br_emerald.Get() : br_sec.Get());
-
-        draw_button(st, D2D1::RectF(cx0 + cw - 66.0f, y, cx0 + cw, y + 28.0f), L"Scan", ActionId::ScanLan, -1, 0);
-        float srch_w = 136.0f;
-        float srch_x = cx0 + cw - 66.0f - 8.0f - srch_w;
-        draw_text_field(st, TextFieldId::Search, srch_x, y, srch_w, 28.0f, L"Search");
-
-        const std::array<std::pair<DeviceFilter, std::pair<ActionId, const wchar_t*>>, 4> filters = {{
-            {DeviceFilter::All, {ActionId::FilterAll, L"All"}},
-            {DeviceFilter::Online, {ActionId::FilterOnline, L"Online"}},
-            {DeviceFilter::Lan, {ActionId::FilterLan, L"LAN"}},
-            {DeviceFilter::Remote, {ActionId::FilterRemote, L"Remote"}},
-        }};
-        float f_total = 4.0f * 54.0f + 3.0f * 4.0f;
-        float fx = srch_x - 8.0f - f_total;
+        struct FilterDef { DeviceFilter filter; ActionId action; const wchar_t* title; float width; };
+        constexpr FilterDef filters[] = {
+            {DeviceFilter::All, ActionId::FilterAll, L"All", 46},
+            {DeviceFilter::Online, ActionId::FilterOnline, L"Online", 66},
+            {DeviceFilter::Lan, ActionId::FilterLan, L"LAN", 54},
+            {DeviceFilter::Remote, ActionId::FilterRemote, L"Remote", 74},
+        };
+        float fx = cx0;
         for (const auto& f : filters) {
-            draw_button(st, D2D1::RectF(fx, y, fx + 54.0f, y + 28.0f), f.second.second,
-                        f.second.first, -1, st->filter == f.first ? 3 : 0);
-            fx += 58.0f;
+            draw_button(st, D2D1::RectF(fx, y, fx + f.width, y + 32), f.title,
+                        f.action, -1, st->filter == f.filter ? 3 : 4);
+            fx += f.width + 4;
         }
-        y += 38.0f;
+        const float srch_w = std::min(220.0f, cx0 + cw - fx - 8);
+        draw_text_field(st, TextFieldId::Search, cx0 + cw - srch_w, y, srch_w, 32, L"Search devices");
+        y += 48;
 
-        D2D1_RECT_F qcr = D2D1::RectF(cx0, y, cx0 + cw, y + 48.0f);
-        st->rt->FillRoundedRectangle(D2D1::RoundedRect(qcr, 10.0f, 10.0f), br_surface.Get());
-        st->rt->DrawRoundedRectangle(D2D1::RoundedRect(qcr, 10.0f, 10.0f), br_hair.Get(), 1.0f);
-
-        float qx = qcr.left + 10.0f;
-        float qy = qcr.top + 9.0f;
-        float port_w = 68.0f;
-        float pin_w = 88.0f;
-        float btn_w = 96.0f;
-        float host_w = std::max(120.0f, cw - 20.0f - port_w - pin_w - btn_w - 24.0f);
-        draw_text_field(st, TextFieldId::QcHost, qx, qy, host_w, 30.0f, L"Host IP or RD-XXXX-XXXX");
-        float px2 = qx + host_w + 8.0f;
-        draw_text_field(st, TextFieldId::QcPort, px2, qy, port_w, 30.0f, L"47989");
-        float px3 = px2 + port_w + 8.0f;
-        draw_text_field(st, TextFieldId::QcPin, px3, qy, pin_w, 30.0f, L"PIN");
-        draw_button(st, D2D1::RectF(px3 + pin_w + 8.0f, qy, px3 + pin_w + 8.0f + btn_w, qy + 30.0f),
-                    L"Connect", ActionId::QuickConnectGo, -1, 1);
-        y += 60.0f;
-
+        const float grid_top = y;
+        const float grid_h = body_top + body_h - grid_top;
+        const float gap = 16, card_h = 248;
+        const size_t columns = cw >= 1064 ? 3 : (cw >= 616 ? 2 : 1);
+        const size_t rows = (st->visible_cards.size() + columns - 1) / columns;
+        const float grid_content = static_cast<float>(rows) * (card_h + gap);
+        const float scroll_max = std::max(0.0f, grid_content - grid_h);
+        st->center_content_h = body_h + scroll_max;
+        st->center_scroll_y = std::clamp(st->center_scroll_y, 0.0f, scroll_max);
+        y -= st->center_scroll_y;
+        st->rt->PushAxisAlignedClip(D2D1::RectF(lw, grid_top, main_w, body_top + body_h),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        const size_t first_card_hit = st->hits.size();
         if (st->visible_cards.empty()) {
-            D2D1_RECT_F er = D2D1::RectF(cx0, y, cx0 + cw, y + 104.0f);
-            st->rt->FillRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_surface.Get());
-            st->rt->DrawRoundedRectangle(D2D1::RoundedRect(er, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-            st->rt->DrawTextW(L"Scanning LAN for RaguDesk hosts...\nStart RaguDesk Host on another PC or pair above with IP + PIN.",
-                              94, st->fmt_btn.Get(), er, br_sec.Get());
-            y += 120.0f;
+            const bool filtered = st->filter != DeviceFilter::All || !st->search_query.empty();
+            auto illustration = load_bitmap_cached(st, resolve_asset_path(L"devices\\discovery.png"));
+            const float art_h = illustration ? std::clamp(grid_h - 94.0f, 0.0f, 124.0f) : 0.0f;
+            const float art_w = art_h * 320.0f / 124.0f;
+            const float mid_x = cx0 + cw * 0.5f;
+            const float art_y = grid_top + std::max(0.0f, (grid_h - art_h - 92) * 0.42f);
+            if (art_h > 0) {
+                st->rt->DrawBitmap(illustration.Get(), D2D1::RectF(mid_x - art_w / 2, art_y,
+                    mid_x + art_w / 2, art_y + art_h), 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+            const float title_y = art_y + art_h + 12;
+            draw_text_w(st, filtered ? L"No matching devices" : L"No devices yet", st->fmt_empty_title.Get(),
+                        D2D1::RectF(cx0, title_y, cx0 + cw, title_y + 26), br_txt.Get());
+            draw_text_w(st, filtered ? L"Try another search or select All."
+                                     : L"Turn on hosting on another computer or use Quick connect above.",
+                        st->fmt_empty_hint.Get(), D2D1::RectF(cx0 + 12, title_y + 26, cx0 + cw - 12, title_y + 68),
+                        br_sec.Get());
         } else {
-            const float gap = 12.0f;
-            const float card_w = (cw - gap) * 0.5f;
-            const float card_h = 248.0f;
+            const float card_w = (cw + gap) / static_cast<float>(columns) - gap;
             for (size_t i = 0; i < st->visible_cards.size(); ++i) {
                 const auto& c = st->visible_cards[i];
-                size_t col_i = i % 2;
-                size_t row_i = i / 2;
+                size_t col_i = i % columns;
+                size_t row_i = i / columns;
                 float card_x = cx0 + static_cast<float>(col_i) * (card_w + gap);
                 float card_y = y + static_cast<float>(row_i) * (card_h + gap);
 
+                if (card_y + card_h <= grid_top) continue;
+                if (card_y >= body_top + body_h) break;
                 D2D1_RECT_F cr = D2D1::RectF(card_x, card_y, card_x + card_w, card_y + card_h);
                 st->rt->FillRoundedRectangle(D2D1::RoundedRect(cr, 13.0f, 13.0f), br_surface.Get());
                 st->rt->DrawRoundedRectangle(D2D1::RoundedRect(cr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
@@ -1553,26 +1610,21 @@ void render_ui(AppState* st) {
                 }
                 ComPtr<ID2D1Bitmap> preview_bmp = load_bitmap_cached(st, thumb_path);
                 D2D1_RECT_F prev_r = D2D1::RectF(cr.left + 1.0f, cr.top + 1.0f, cr.right - 1.0f, cr.top + 108.0f);
-                if (preview_bmp) {
-                    st->rt->DrawBitmap(preview_bmp.Get(), prev_r, c.online ? 1.0f : 0.45f,
-                                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                } else {
-                    st->rt->FillRectangle(prev_r, br_card_hi.Get());
-                }
+                draw_preview(st, preview_bmp.Get(), prev_r, c.online ? 1.0f : 0.45f);
 
                 D2D1_RECT_F badge_r = D2D1::RectF(cr.left + 10.0f, cr.top + 10.0f, cr.left + 106.0f, cr.top + 30.0f);
                 if (c.online && c.route_mode == "remote") {
-                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_cyan_bg.Get());
-                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_cyan.Get(), 1.0f);
-                    st->rt->DrawTextW(L"Remote P2P", 10, st->fmt_btn.Get(), badge_r, br_cyan.Get());
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_iris_bg.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_iris.Get(), 1.0f);
+                    draw_text_w(st, L"Remote P2P", st->fmt_btn.Get(), badge_r, br_iris.Get());
                 } else if (c.online) {
-                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_emerald_bg.Get());
-                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_emerald.Get(), 1.0f);
-                    st->rt->DrawTextW(L"LAN \u00B7 Direct", 12, st->fmt_btn.Get(), badge_r, br_emerald.Get());
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_mint_bg.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_mint.Get(), 1.0f);
+                    draw_text_w(st, L"LAN \u00B7 Direct", st->fmt_btn.Get(), badge_r, br_mint.Get());
                 } else {
                     st->rt->FillRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_pill.Get());
                     st->rt->DrawRoundedRectangle(D2D1::RoundedRect(badge_r, 10.0f, 10.0f), br_hair.Get(), 1.0f);
-                    st->rt->DrawTextW(L"Offline", 7, st->fmt_btn.Get(), badge_r, br_sec.Get());
+                    draw_text_w(st, L"Offline", st->fmt_btn.Get(), badge_r, br_sec.Get());
                 }
 
                 std::wstring os_ico_path = resolve_asset_path(L"devices\\os-" + os_key + L".png");
@@ -1600,24 +1652,10 @@ void render_ui(AppState* st) {
                     wchar_t rtt_buf[48]{};
                     std::swprintf(rtt_buf, std::size(rtt_buf), L"RTT %.1f ms", c.rtt_ms);
                     st->rt->DrawTextW(rtt_buf, static_cast<UINT32>(std::wcslen(rtt_buf)), st->fmt_mono.Get(),
-                                      D2D1::RectF(cr.left + 12.0f, sp_y, cr.left + 110.0f, sp_y + 24.0f), br_emerald.Get());
+                                      D2D1::RectF(cr.left + 12.0f, sp_y, cr.left + 110.0f, sp_y + 24.0f), br_mint.Get());
 
-                    if (c.rtt_history.size() >= 2) {
-                        float gx0 = cr.left + 112.0f;
-                        float gx1 = cr.right - 14.0f;
-                        float gy0 = sp_y + 2.0f;
-                        float gy1 = sp_y + 22.0f;
-                        double mx = 1.0;
-                        for (double v : c.rtt_history) mx = std::max(mx, v);
-                        size_t n = c.rtt_history.size();
-                        for (size_t k = 1; k < n; ++k) {
-                            float x0 = gx0 + (gx1 - gx0) * static_cast<float>(k - 1) / static_cast<float>(n - 1);
-                            float x1 = gx0 + (gx1 - gx0) * static_cast<float>(k) / static_cast<float>(n - 1);
-                            float y0 = gy1 - static_cast<float>(c.rtt_history[k - 1] / mx) * (gy1 - gy0);
-                            float y1 = gy1 - static_cast<float>(c.rtt_history[k] / mx) * (gy1 - gy0);
-                            st->rt->DrawLine(D2D1::Point2F(x0, y0), D2D1::Point2F(x1, y1), br_emerald.Get(), 1.5f);
-                        }
-                    }
+                    draw_history(st, c.rtt_history, D2D1::RectF(cr.left + 112, sp_y + 2,
+                                 cr.right - 14, sp_y + 22), br_mint.Get());
                 } else {
                     std::wstring mac_w = utf8_to_wide(c.mac_address.empty()
                         ? "Saved device"
@@ -1643,22 +1681,27 @@ void render_ui(AppState* st) {
                                 L"\u00D7", ActionId::CardRemove, static_cast<int>(i), 2, c.saved);
                 }
             }
-            size_t rows = (st->visible_cards.size() + 1) / 2;
-            y += static_cast<float>(rows) * (card_h + gap);
         }
-        st->center_content_h = std::max(body_h, (y - body_top + st->center_scroll_y) + 20.0f);
+        clip_hits(st, first_card_hit, grid_top, body_top + body_h);
+        if (scroll_max > 0 && grid_h > 0) {
+            const float bar_h = std::max(24.0f, grid_h * grid_h / grid_content);
+            const float top = grid_top + (grid_h - bar_h) * st->center_scroll_y / scroll_max;
+            const auto bar = D2D1::RectF(main_w - 9, top, main_w - 5, top + bar_h);
+            st->rt->FillRoundedRectangle(D2D1::RoundedRect(bar, 2, 2), br_hair.Get());
+        }
         st->rt->PopAxisAlignedClip();
     } else {
         st->rt->PushAxisAlignedClip(D2D1::RectF(0, body_top, main_w, body_top + body_h),
                                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
+        const size_t first_page_hit = st->hits.size();
         const float pad_x = 24.0f;
         const float cx0 = pad_x;
         const float cw = std::max(320.0f, main_w - pad_x * 2.0f);
         float y = body_top + 18.0f - st->center_scroll_y;
 
         if (st->page == NavPage::Host) {
-            st->rt->DrawTextW(L"Host Studio", 11, st->fmt_title.Get(),
+            draw_text_w(st, L"Host Studio", st->fmt_title.Get(),
                               D2D1::RectF(cx0, y, cx0 + 240.0f, y + 32.0f), br_txt.Get());
             draw_button(st, D2D1::RectF(cx0 + cw - 132.0f, y, cx0 + cw, y + 32.0f),
                         host_running ? L"Stop Host" : L"Start Host",
@@ -1671,10 +1714,11 @@ void render_ui(AppState* st) {
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(pl_r, 12.0f, 12.0f), br_hair.Get(), 1.0f);
             struct PipeStageDef { const wchar_t* k; const wchar_t* v; int tone; };
             const std::array<PipeStageDef, 4> stages = {{
-                {L"CAPTURE",     L"DXGI Desktop Dupl",  0},
-                {L"MEMORY PATH", L"GPU Texture Copy",   0},
-                {L"GPU ENCODER", L"NVENC / AMF / QSV",  1},
-                {L"TRANSPORT",   L"Opus 48k \u00B7 RS-FEC", 2},
+                {L"CAPTURE",     L"DXGI",  0},
+                {L"PIXELS",   L"BT.709",            0},
+                {L"ENCODER",  L"Media Foundation",  1},
+                {L"AUDIO",    !st->pref_audio ? L"Off" :
+                              (novadesk::OpusAudioEncoder::is_compiled() ? L"Opus" : L"ADPCM"), 2},
             }};
             float gap_arr = 22.0f;
             float sw = (cw - 24.0f - 3.0f * gap_arr) * 0.25f;
@@ -1683,13 +1727,13 @@ void render_ui(AppState* st) {
                 D2D1_RECT_F sr = D2D1::RectF(sx, pl_r.top + 10.0f, sx + sw, pl_r.bottom - 10.0f);
                 if (stages[static_cast<size_t>(si)].tone == 1) {
                     ComPtr<ID2D1SolidColorBrush> br_sc, br_scb;
-                    st->rt->CreateSolidColorBrush(col(0xF26652, 0.10f), &br_sc);
-                    st->rt->CreateSolidColorBrush(col(0xF47A60, 0.50f), &br_scb);
+                    st->rt->CreateSolidColorBrush(col(win_style::iris, 0.10f), &br_sc);
+                    st->rt->CreateSolidColorBrush(col(win_style::mint, 0.50f), &br_scb);
                     st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_sc.Get());
                     st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_scb.Get(), 1.0f);
                 } else if (stages[static_cast<size_t>(si)].tone == 2) {
-                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_emerald_bg.Get());
-                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_emerald.Get(), 1.0f);
+                    st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_mint_bg.Get());
+                    st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_mint.Get(), 1.0f);
                 } else {
                     st->rt->FillRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_card_hi.Get());
                     st->rt->DrawRoundedRectangle(D2D1::RoundedRect(sr, 8.0f, 8.0f), br_hair.Get(), 1.0f);
@@ -1700,11 +1744,11 @@ void render_ui(AppState* st) {
                                   br_muted.Get());
                 st->rt->DrawTextW(stg.v, static_cast<UINT32>(std::wcslen(stg.v)), st->fmt_mono.Get(),
                                   D2D1::RectF(sr.left + 10.0f, sr.top + 21.0f, sr.right - 8.0f, sr.bottom - 5.0f),
-                                  stg.tone == 2 ? br_emerald.Get() : br_txt.Get());
+                                  stg.tone == 2 ? br_mint.Get() : br_txt.Get());
                 if (si < 3) {
-                    st->rt->DrawTextW(L"->", 2, st->fmt_card_title.Get(),
+                    draw_text_w(st, L"\u2192", st->fmt_card_title.Get(),
                                       D2D1::RectF(sr.right + 2.0f, sr.top, sr.right + gap_arr - 2.0f, sr.bottom),
-                                      br_cyan.Get());
+                                      br_iris.Get());
                 }
             }
             y += 78.0f;
@@ -1712,22 +1756,14 @@ void render_ui(AppState* st) {
             D2D1_RECT_F pin_r = D2D1::RectF(cx0, y, cx0 + cw, y + 108.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(pin_r, 13.0f, 13.0f), br_surface.Get());
             ComPtr<ID2D1SolidColorBrush> br_pin_bdr;
-            st->rt->CreateSolidColorBrush(col(0xF4A284, 0.45f), &br_pin_bdr);
+            st->rt->CreateSolidColorBrush(col(win_style::iris, 0.45f), &br_pin_bdr);
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(pin_r, 13.0f, 13.0f), br_pin_bdr.Get(), 1.0f);
-            st->rt->DrawTextW(L"SESSION ACCESS PIN", 18, st->fmt_kicker.Get(),
+            draw_text_w(st, L"SESSION ACCESS PIN", st->fmt_kicker.Get(),
                               D2D1::RectF(pin_r.left + 16.0f, pin_r.top + 10.0f, pin_r.right - 16.0f, pin_r.top + 26.0f),
                               br_muted.Get());
 
-            std::string pin_str = host_running ? st->host_engine->pin() : st->host_pin;
-            if (pin_str.size() < 6) pin_str = "000000";
-            for (int k = 0; k < 6; ++k) {
-                float kx = pin_r.left + 16.0f + static_cast<float>(k) * 44.0f;
-                D2D1_RECT_F kr = D2D1::RectF(kx, pin_r.top + 36.0f, kx + 38.0f, pin_r.top + 82.0f);
-                st->rt->FillRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_card_hi.Get());
-                st->rt->DrawRoundedRectangle(D2D1::RoundedRect(kr, 8.0f, 8.0f), br_hair.Get(), 1.0f);
-                wchar_t ch[2]{static_cast<wchar_t>(pin_str[static_cast<size_t>(k)]), L'\0'};
-                st->rt->DrawTextW(ch, 1, st->fmt_pin.Get(), kr, br_txt.Get());
-            }
+            draw_pin_keys(st, pin_r.left + 16, pin_r.top + 36, 320,
+                          br_deep.Get(), br_hair.Get(), br_txt.Get());
             draw_button(st, D2D1::RectF(pin_r.right - 210.0f, pin_r.top + 44.0f, pin_r.right - 116.0f, pin_r.top + 76.0f),
                         L"Copy PIN", ActionId::HostCopyPin, -1, 0);
             draw_button(st, D2D1::RectF(pin_r.right - 108.0f, pin_r.top + 44.0f, pin_r.right - 16.0f, pin_r.top + 76.0f),
@@ -1748,7 +1784,7 @@ void render_ui(AppState* st) {
             }
             ip_line += "   |   Remote ID: " + st->local_rid;
             std::wstring wip = utf8_to_wide(ip_line);
-            st->rt->DrawTextW(L"NETWORK & TELEMETRY", 19, st->fmt_kicker.Get(),
+            draw_text_w(st, L"NETWORK & TELEMETRY", st->fmt_kicker.Get(),
                               D2D1::RectF(net_r.left + 16.0f, net_r.top + 10.0f, net_r.right - 16.0f, net_r.top + 26.0f),
                               br_muted.Get());
             st->rt->DrawTextW(wip.c_str(), static_cast<UINT32>(wip.size()), st->fmt_mono.Get(),
@@ -1772,25 +1808,25 @@ void render_ui(AppState* st) {
             std::wstring wst = utf8_to_wide(stats_line);
             st->rt->DrawTextW(wst.c_str(), static_cast<UINT32>(wst.size()), st->fmt_small.Get(),
                               D2D1::RectF(net_r.left + 16.0f, net_r.top + 62.0f, net_r.right - 16.0f, net_r.bottom - 12.0f),
-                              host_running ? br_emerald.Get() : br_sec.Get());
+                              host_running ? br_mint.Get() : br_sec.Get());
             y += 128.0f;
 
             D2D1_RECT_F drv_r = D2D1::RectF(cx0, y, cx0 + cw, y + 140.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(drv_r, 13.0f, 13.0f), br_surface.Get());
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(drv_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-            st->rt->DrawTextW(L"GAMEPAD & USB DRIVERS", 21, st->fmt_kicker.Get(),
+            draw_text_w(st, L"GAMEPAD & USB DRIVERS", st->fmt_kicker.Get(),
                               D2D1::RectF(drv_r.left + 16.0f, drv_r.top + 10.0f, drv_r.right - 16.0f, drv_r.top + 26.0f),
                               br_muted.Get());
 
             float r1y = drv_r.top + 36.0f;
-            st->rt->DrawTextW(L"usbip-win2 (DualSense Full Features)", 36, st->fmt_body.Get(),
+            draw_text_w(st, L"usbip-win2 (DualSense Full Features)", st->fmt_body.Get(),
                               D2D1::RectF(drv_r.left + 16.0f, r1y, drv_r.right - 250.0f, r1y + 28.0f), br_txt.Get());
             D2D1_RECT_F b1r = D2D1::RectF(drv_r.right - 240.0f, r1y + 2.0f, drv_r.right - 140.0f, r1y + 26.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(b1r, 10.0f, 10.0f),
-                                         st->drv_status.usbip_win2_installed ? br_emerald_bg.Get() : br_pill.Get());
+                                         st->drv_status.usbip_win2_installed ? br_mint_bg.Get() : br_pill.Get());
             st->rt->DrawTextW(st->drv_status.usbip_win2_installed ? L"Installed" : L"Not Installed",
                               st->drv_status.usbip_win2_installed ? 9 : 13, st->fmt_btn.Get(), b1r,
-                              st->drv_status.usbip_win2_installed ? br_emerald.Get() : br_sec.Get());
+                              st->drv_status.usbip_win2_installed ? br_mint.Get() : br_sec.Get());
             const wchar_t* usbip_btn_lbl = !st->bundled_usbip_installer.empty()
                 ? (st->drv_status.usbip_win2_installed ? L"Reinstall" : L"Install")
                 : L"Get Driver";
@@ -1803,10 +1839,10 @@ void render_ui(AppState* st) {
                         D2D1::RectF(drv_r.left + 16.0f, r2y, drv_r.right - 250.0f, r2y + 28.0f), br_txt.Get());
             D2D1_RECT_F b2r = D2D1::RectF(drv_r.right - 240.0f, r2y + 2.0f, drv_r.right - 140.0f, r2y + 26.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(b2r, 10.0f, 10.0f),
-                                         st->drv_status.vigem_installed ? br_emerald_bg.Get() : br_pill.Get());
+                                         st->drv_status.vigem_installed ? br_mint_bg.Get() : br_pill.Get());
             draw_text_w(st, st->drv_status.vigem_installed ? L"Installed" : L"Not Installed",
                         st->fmt_btn.Get(), b2r,
-                        st->drv_status.vigem_installed ? br_emerald.Get() : br_sec.Get());
+                        st->drv_status.vigem_installed ? br_mint.Get() : br_sec.Get());
             const wchar_t* vigem_btn_lbl = !st->bundled_vigem_installer.empty()
                 ? (st->drv_status.vigem_installed ? L"Reinstall" : L"Install")
                 : L"Get Driver";
@@ -1837,14 +1873,14 @@ void render_ui(AppState* st) {
                               br_sec.Get());
             y += 110.0f;
         } else if (st->page == NavPage::Relay) {
-            st->rt->DrawTextW(L"Remote Relay & USB/IP", 21, st->fmt_title.Get(),
+            draw_text_w(st, L"Remote Relay & USB/IP", st->fmt_title.Get(),
                               D2D1::RectF(cx0, y, cx0 + cw, y + 32.0f), br_txt.Get());
             y += 46.0f;
 
             D2D1_RECT_F id_r = D2D1::RectF(cx0, y, cx0 + cw, y + 86.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(id_r, 13.0f, 13.0f), br_surface.Get());
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(id_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-            st->rt->DrawTextW(L"LOCAL REMOTE ID", 15, st->fmt_kicker.Get(),
+            draw_text_w(st, L"LOCAL REMOTE ID", st->fmt_kicker.Get(),
                               D2D1::RectF(id_r.left + 16.0f, id_r.top + 10.0f, id_r.right - 130.0f, id_r.top + 26.0f),
                               br_muted.Get());
             std::wstring relay_rid = utf8_to_wide(st->local_rid);
@@ -1858,7 +1894,7 @@ void render_ui(AppState* st) {
             D2D1_RECT_F rc_r = D2D1::RectF(cx0, y, cx0 + cw, y + 112.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(rc_r, 13.0f, 13.0f), br_surface.Get());
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(rc_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-            st->rt->DrawTextW(L"WAN / RELAY DIRECT CONNECT", 26, st->fmt_kicker.Get(),
+            draw_text_w(st, L"WAN / RELAY DIRECT CONNECT", st->fmt_kicker.Get(),
                               D2D1::RectF(rc_r.left + 16.0f, rc_r.top + 10.0f, rc_r.right - 16.0f, rc_r.top + 26.0f),
                               br_muted.Get());
             float rx0 = rc_r.left + 16.0f;
@@ -1883,7 +1919,7 @@ void render_ui(AppState* st) {
             D2D1_RECT_F ur_r = D2D1::RectF(cx0, y, cx0 + cw, y + 102.0f);
             st->rt->FillRoundedRectangle(D2D1::RoundedRect(ur_r, 13.0f, 13.0f), br_surface.Get());
             st->rt->DrawRoundedRectangle(D2D1::RoundedRect(ur_r, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-            st->rt->DrawTextW(L"ENCRYPTED USB/IP TUNNEL BRIDGE", 30, st->fmt_kicker.Get(),
+            draw_text_w(st, L"ENCRYPTED USB/IP TUNNEL BRIDGE", st->fmt_kicker.Get(),
                               D2D1::RectF(ur_r.left + 16.0f, ur_r.top + 10.0f, ur_r.right - 16.0f, ur_r.top + 26.0f),
                               br_muted.Get());
             std::wstring uinfo = st->relay_usbip_listening
@@ -1892,13 +1928,13 @@ void render_ui(AppState* st) {
                 : L"Tunnel idle. Start Host to expose encrypted USB/IP forwarding on 127.0.0.1:3240.";
             st->rt->DrawTextW(uinfo.c_str(), static_cast<UINT32>(uinfo.size()), st->fmt_small.Get(),
                               D2D1::RectF(ur_r.left + 16.0f, ur_r.top + 38.0f, ur_r.right - 170.0f, ur_r.bottom - 14.0f),
-                              st->relay_usbip_listening ? br_emerald.Get() : br_sec.Get());
+                              st->relay_usbip_listening ? br_mint.Get() : br_sec.Get());
             draw_button(st, D2D1::RectF(ur_r.right - 156.0f, ur_r.top + 42.0f, ur_r.right - 16.0f, ur_r.top + 74.0f),
                         st->relay_usbip_listening ? L"Stop Tunnel" : L"Start Listener",
                         ActionId::RelayToggleUsbip, -1, st->relay_usbip_listening ? 2 : 0, host_running);
             y += 116.0f;
         } else if (st->page == NavPage::Transfers) {
-            st->rt->DrawTextW(L"File Transfers", 14, st->fmt_title.Get(),
+            draw_text_w(st, L"File Transfers", st->fmt_title.Get(),
                               D2D1::RectF(cx0, y, cx0 + 220.0f, y + 32.0f), br_txt.Get());
             draw_button(st, D2D1::RectF(cx0 + cw - 252.0f, y, cx0 + cw - 122.0f, y + 32.0f),
                         L"Open Downloads", ActionId::TransfersOpenDir, -1, 0);
@@ -1928,7 +1964,7 @@ void render_ui(AppState* st) {
                     std::wstring wm = utf8_to_wide(meta);
                     st->rt->DrawTextW(wm.c_str(), static_cast<UINT32>(wm.size()), st->fmt_mono.Get(),
                                       D2D1::RectF(tr.left + 14.0f, tr.top + 30.0f, tr.right - 120.0f, tr.bottom - 8.0f),
-                                      t.completed ? br_emerald.Get() : br_sec.Get());
+                                      t.completed ? br_mint.Get() : br_sec.Get());
                     if (t.completed && !t.full_path.empty()) {
                         draw_button(st, D2D1::RectF(tr.right - 96.0f, tr.top + 14.0f, tr.right - 14.0f, tr.bottom - 14.0f),
                                     L"Show File", ActionId::TransferOpen, static_cast<int>(i), 0);
@@ -1937,7 +1973,7 @@ void render_ui(AppState* st) {
                 }
             }
         } else if (st->page == NavPage::Settings) {
-            st->rt->DrawTextW(L"Settings", 8, st->fmt_title.Get(),
+            draw_text_w(st, L"Settings", st->fmt_title.Get(),
                               D2D1::RectF(cx0, y, cx0 + 200.0f, y + 32.0f), br_txt.Get());
             y += 46.0f;
 
@@ -2005,7 +2041,7 @@ void render_ui(AppState* st) {
         D2D1_RECT_F scr = D2D1::RectF(cx0, y, cx0 + cw, y + 197.0f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_surface.Get());
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(scr, 13.0f, 13.0f), br_hair.Get(), 1.0f);
-        st->rt->DrawTextW(L"SESSION SHORTCUTS & FLOATING HUD", 32, st->fmt_kicker.Get(),
+        draw_text_w(st, L"SESSION SHORTCUTS & FLOATING HUD", st->fmt_kicker.Get(),
                           D2D1::RectF(scr.left + 18.0f, scr.top + 12.0f, scr.right - 18.0f, scr.top + 30.0f),
                           br_muted.Get());
 
@@ -2025,7 +2061,7 @@ void render_ui(AppState* st) {
             for (const auto& sc : kShortcuts) {
                 st->rt->DrawTextW(sc.keys, static_cast<UINT32>(std::wcslen(sc.keys)), st->fmt_mono.Get(),
                                   D2D1::RectF(scr.left + 18.0f, sy, scr.left + 266.0f, sy + 22.0f),
-                                  br_coral.Get());
+                                  br_iris.Get());
                 st->rt->DrawTextW(sc.desc, static_cast<UINT32>(std::wcslen(sc.desc)), st->fmt_small.Get(),
                                   D2D1::RectF(scr.left + 274.0f, sy, scr.right - 18.0f, sy + 22.0f),
                                   br_sec.Get());
@@ -2035,6 +2071,7 @@ void render_ui(AppState* st) {
         }
 
         st->center_content_h = std::max(body_h, (y - body_top + st->center_scroll_y) + 24.0f);
+        clip_hits(st, first_page_hit, body_top, body_top + body_h);
         st->rt->PopAxisAlignedClip();
     }
 
@@ -2053,7 +2090,7 @@ void render_ui(AppState* st) {
                                      (W + 360.0f) * 0.5f, (H + 204.0f) * 0.5f);
         st->rt->FillRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_surface.Get());
         ComPtr<ID2D1SolidColorBrush> br_mbdr, br_err;
-        st->rt->CreateSolidColorBrush(col(0xF47A60, 0.55f), &br_mbdr);
+        st->rt->CreateSolidColorBrush(col(win_style::mint, 0.55f), &br_mbdr);
         st->rt->CreateSolidColorBrush(col(0xF87171, 1.0f), &br_err);
         st->rt->DrawRoundedRectangle(D2D1::RoundedRect(mr, 14.0f, 14.0f), br_mbdr.Get(), 1.2f);
 
@@ -2075,7 +2112,7 @@ void render_ui(AppState* st) {
                               D2D1::RectF(mr.left + 20.0f, mr.top + 118.0f, mr.right - 20.0f, mr.top + 140.0f),
                               br_err.Get());
         } else {
-            st->rt->DrawTextW(L"Type the 6-digit code shown on the remote host", 46, st->fmt_small.Get(),
+            draw_text_w(st, L"Type the 6-digit code shown on the remote host", st->fmt_small.Get(),
                               D2D1::RectF(mr.left + 20.0f, mr.top + 118.0f, mr.right - 20.0f, mr.top + 140.0f),
                               br_muted.Get());
         }
@@ -2087,24 +2124,21 @@ void render_ui(AppState* st) {
     }
 
     // =========================================================================
-    // 5. BOTTOM 3-ZONE TELEMETRY BAR (28px)
+    // 5. BOTTOM TELEMETRY BAR
     // =========================================================================
     D2D1_RECT_F bbar = D2D1::RectF(0, H - kBottomBarH, W, H);
     st->rt->FillRectangle(bbar, br_sidebar.Get());
     st->rt->DrawLine(D2D1::Point2F(0, H - kBottomBarH), D2D1::Point2F(W, H - kBottomBarH), br_hair.Get(), 1.0f);
     st->rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(18.0f, H - kBottomBarH * 0.5f), 3.5f, 3.5f),
-                        host_running ? br_emerald.Get() : br_muted.Get());
-    std::string bar_left = "DXGI + MF HW \u00B7 " + get_bottom_status(st);
+                        host_running ? br_mint.Get() : br_muted.Get());
+    std::string bar_left = get_bottom_status(st);
     std::wstring wleft = utf8_to_wide(bar_left);
     st->rt->DrawTextW(wleft.c_str(), static_cast<UINT32>(wleft.size()), st->fmt_mono.Get(),
                       D2D1::RectF(28.0f, H - kBottomBarH, W * 0.45f, H), br_sec.Get());
-    st->rt->DrawTextW(L"X25519 + ChaCha20 \u00B7 Opus \u00B7 RS-FEC", 33, st->fmt_btn.Get(),
-                      D2D1::RectF(W * 0.30f, H - kBottomBarH, W * 0.70f, H), br_muted.Get());
-    size_t on_cnt = 0;
-    for (const auto& vc : st->visible_cards) {
-        if (vc.online) ++on_cnt;
-    }
-    std::wstring wright = std::to_wstring(on_cnt) + L" online \u00B7 v2.0";
+    draw_text_w(st, st->pref_encrypt ? L"Encryption enabled" : L"Encryption off",
+                st->fmt_btn.Get(), D2D1::RectF(W * 0.46f, H - kBottomBarH, W * 0.70f, H),
+                st->pref_encrypt ? br_sec.Get() : br_error.Get());
+    std::wstring wright = std::to_wstring(online) + L" online \u00B7 v2.0";
     ComPtr<IDWriteTextLayout> rlay;
     if (st->dwrite && SUCCEEDED(st->dwrite->CreateTextLayout(
             wright.c_str(), static_cast<UINT32>(wright.size()), st->fmt_mono.Get(), 200.0f, kBottomBarH, &rlay))) {
@@ -2143,7 +2177,11 @@ void trigger_card_connect(AppState* st, const DeviceCardModel& card, const std::
 }
 
 void execute_hit(AppState* st, const HitTarget& hit) {
+    const auto previous_fps = st->pref_fps;
+    const auto previous_rate = st->pref_bitrate_kbps;
+    const auto previous_codec = st->pref_codec;
     switch (hit.action) {
+        case ActionId::FocusField: focus_text_field(st, static_cast<TextFieldId>(hit.index)); break;
         case ActionId::NavDevices: st->page = NavPage::Devices; st->center_scroll_y = 0.0f; break;
         case ActionId::NavHost:
             st->page = NavPage::Host;
@@ -2152,43 +2190,28 @@ void execute_hit(AppState* st, const HitTarget& hit) {
             st->last_drv_query_ts = std::chrono::steady_clock::now();
             break;
         case ActionId::NavRelay: st->page = NavPage::Relay; st->center_scroll_y = 0.0f; break;
-        case ActionId::NavTransfers: st->page = NavPage::Transfers; st->center_scroll_y = 0.0f; break;
+        case ActionId::NavTransfers:
+            st->page = NavPage::Transfers;
+            st->drawer_open = false;
+            st->center_scroll_y = 0;
+            break;
         case ActionId::NavSettings: st->page = NavPage::Settings; st->center_scroll_y = 0.0f; break;
-        case ActionId::ToggleDrawer: st->drawer_open = !st->drawer_open; break;
-        case ActionId::HubOpenStudio:
-            st->page = NavPage::Host;
-            st->center_scroll_y = 0.0f;
-            st->drv_status = novadesk::WinGamepadHost::query_driver_status();
-            st->last_drv_query_ts = std::chrono::steady_clock::now();
+        case ActionId::ToggleDrawer:
+            st->drawer_open = !st->drawer_open;
+            st->center_scroll_y = 0;
             break;
-        case ActionId::HubPresetGaming:
-            st->active_hub_preset = 2;
-            st->pref_fps = 120;
-            st->pref_bitrate_kbps = 50000;
-            st->pref_codec = novadesk::VideoCodec::HEVC;
-            set_bottom_status(st, "Preset: Gaming 120 FPS \xC2\xB7 50 Mbps");
+        case ActionId::ApplyPreset: {
+            if (hit.index < 0 || hit.index >= static_cast<int>(std::size(kProfiles))) break;
+            const auto& tile = kProfiles[hit.index];
+            const auto config = windows_profile(tile.preset);
+            st->active_hub_preset = tile.preset;
+            st->pref_fps = config.target_fps;
+            st->pref_bitrate_kbps = config.bitrate_kbps;
+            st->pref_codec = config.video_codec;
+            const auto summary = std::wstring(tile.title) + L"  \u00B7  " + profile_summary(config);
+            set_bottom_status(st, wide_to_utf8(summary + L"  \u00B7  SDR 4:2:0"));
             break;
-        case ActionId::HubPresetDesktop:
-            st->active_hub_preset = 1;
-            st->pref_fps = 60;
-            st->pref_bitrate_kbps = 25000;
-            st->pref_codec = novadesk::VideoCodec::HEVC;
-            set_bottom_status(st, "Preset: Desktop 4:4:4 \xC2\xB7 25 Mbps");
-            break;
-        case ActionId::HubPresetHdr:
-            st->active_hub_preset = 3;
-            st->pref_fps = 60;
-            st->pref_bitrate_kbps = 60000;
-            st->pref_codec = novadesk::VideoCodec::HEVC;
-            set_bottom_status(st, "Preset: 4K HDR P010 \xC2\xB7 60 Mbps");
-            break;
-        case ActionId::HubPresetWan:
-            st->active_hub_preset = 4;
-            st->pref_fps = 60;
-            st->pref_bitrate_kbps = 10000;
-            st->pref_codec = novadesk::VideoCodec::HEVC;
-            set_bottom_status(st, "Preset: WAN Saver HEVC \xC2\xB7 10 Mbps");
-            break;
+        }
         case ActionId::ScanLan:
             st->scanner.send_probe();
             set_bottom_status(st, "Scanning LAN for RaguDesk hosts...");
@@ -2203,16 +2226,23 @@ void execute_hit(AppState* st, const HitTarget& hit) {
         case ActionId::FilterLan: st->filter = DeviceFilter::Lan; st->center_scroll_y = 0.0f; break;
         case ActionId::FilterRemote: st->filter = DeviceFilter::Remote; st->center_scroll_y = 0.0f; break;
 
-        case ActionId::ToggleQuickConnect:
-            st->quick_connect_open = !st->quick_connect_open;
-            break;
         case ActionId::QuickConnectGo: {
             std::string h = get_field_utf8(st, TextFieldId::QcHost);
             std::string p_str = get_field_utf8(st, TextFieldId::QcPort);
             std::string pin = get_field_utf8(st, TextFieldId::QcPin);
             uint16_t port = static_cast<uint16_t>(p_str.empty() ? novadesk::kControlPort : std::atoi(p_str.c_str()));
             if (h.empty()) {
-                set_bottom_status(st, "Enter host IP address to connect");
+                set_bottom_status(st, "Enter a host address or remote ID");
+                break;
+            }
+            if (lower_ascii(h).rfind("rd-", 0) == 0) {
+                auto relay = get_field_utf8(st, TextFieldId::RelayHost);
+                if (auto slash = relay.find('/'); slash != std::string::npos) relay.resize(slash);
+                if (relay.empty() || lower_ascii(relay).rfind("rd-", 0) == 0) {
+                    set_bottom_status(st, "Enter a relay server in WAN Relay to use a remote ID");
+                    break;
+                }
+                start_client_connection(st, relay, port, pin, "", h, h, "", relay, h);
                 break;
             }
             std::string tok;
@@ -2408,6 +2438,10 @@ void execute_hit(AppState* st, const HitTarget& hit) {
         case ActionId::None:
             break;
     }
+    if (hit.action != ActionId::ApplyPreset &&
+        (st->pref_fps != previous_fps || st->pref_bitrate_kbps != previous_rate || st->pref_codec != previous_codec)) {
+        st->active_hub_preset = novadesk::StreamPreset::CUSTOM;
+    }
     InvalidateRect(st->hwnd, nullptr, FALSE);
 }
 
@@ -2552,16 +2586,10 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 const auto& hit = st->hits[static_cast<size_t>(i)];
                 if (dx >= hit.rect.left && dx <= hit.rect.right &&
                     dy >= hit.rect.top && dy <= hit.rect.bottom) {
-                    if (hit.action == ActionId::FocusField) {
-                        focus_text_field(st, static_cast<TextFieldId>(hit.index));
-                        InvalidateRect(hwnd, nullptr, FALSE);
-                    } else {
-                        if (hit.action != ActionId::PinModalCancel &&
-                            hit.action != ActionId::PinModalConnect) {
-                            st->focused_field = TextFieldId::None;
-                        }
-                        execute_hit(st, hit);
+                    if (hit.action != ActionId::PinModalCancel && hit.action != ActionId::PinModalConnect) {
+                        st->focused_field = TextFieldId::None;
                     }
+                    execute_hit(st, hit);
                     return 0;
                 }
             }
@@ -2751,6 +2779,7 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_MOUSEWHEEL: {
+            if (st->pin_modal_open) return 0;
             float delta = static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / static_cast<float>(WHEEL_DELTA);
             float body_h = std::max(200.0f, st->win_dip_h - kTopBarH - kBottomBarH);
             float max_scroll = std::max(0.0f, st->center_content_h - body_h);
@@ -2804,9 +2833,14 @@ LRESULT CALLBACK main_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 if (st->host_engine && st->host_engine->is_running()) {
                     auto hst = st->host_engine->stats();
-                    double sample = hst.client_connected ? std::max(0.2, hst.encode_us / 1000.0) : 0.25;
-                    st->host_enc_history.push_back(sample);
-                    while (st->host_enc_history.size() > 28) st->host_enc_history.pop_front();
+                    if (hst.client_connected) {
+                        st->host_enc_history.push_back(hst.encode_us / 1000.0);
+                        while (st->host_enc_history.size() > 28) st->host_enc_history.pop_front();
+                    } else {
+                        st->host_enc_history.clear();
+                    }
+                } else {
+                    st->host_enc_history.clear();
                 }
                 if (st->active_client && st->active_client->is_running() && GetForegroundWindow() != hwnd) {
                     return 0;
@@ -2901,7 +2935,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR lpCmdLin
     wc.hIcon = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
     wc.hIconSm = LoadIconW(hInstance, MAKEINTRESOURCEW(IDI_APPICON));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = CreateSolidBrush(RGB(0x0D, 0x11, 0x1A));
+    wc.hbrBackground = CreateSolidBrush(RGB(0x09, 0x0E, 0x19));
     wc.lpszClassName = kWndClass;
     RegisterClassExW(&wc);
 

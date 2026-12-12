@@ -1,9 +1,11 @@
 #include "host_engine.hpp"
+#include "mouse_input.hpp"
 #include "stun.hpp"
 #include "trust_store.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #ifdef _WIN32
@@ -348,11 +350,9 @@ void HostEngine::stop() {
 
 void HostEngine::accept_loop() {
     while (running_) {
-        if (!session_active_ &&
-            (video_thread_.joinable() || audio_thread_.joinable() ||
-             udp_rx_thread_.joinable() || tcp_rx_thread_.joinable())) {
+        if (!session_active_) {
             std::lock_guard<std::mutex> slk(session_ctrl_mu_);
-            if (!session_active_) {
+            if (!session_active_ && tcp_rx_thread_.joinable()) {
                 stop_active_session();
                 log("Session ended");
             }
@@ -362,9 +362,6 @@ void HostEngine::accept_loop() {
 
         std::string ip = client.peer_ip();
         log("Incoming connection from " + ip);
-        // Cleanly kick previous session if a new client connects
-        std::lock_guard<std::mutex> slk(session_ctrl_mu_);
-        stop_active_session();
         run_session(std::move(client));
     }
 }
@@ -499,16 +496,9 @@ void HostEngine::relay_loop() {
                                 std::vector<uint8_t> bpl;
                                 if (recv_relay_frame(bridge, bt, bpl, 5000) &&
                                     bt == RelayMsgType::TCP_BRIDGE_READY) {
-                                    log("Relay TCP bridge ready (token=" + std::to_string(btok) + ")");
-                                    std::lock_guard<std::mutex> slk(session_ctrl_mu_);
-                                    stop_active_session();
-                                    {
-                                        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
-                                        relay_udp_ep_ = r_udp;
-                                    }
-                                    active_relay_token_.store(btok, std::memory_order_release);
+                                    log("Relay TCP bridge ready");
                                     fire_punch_burst(2);
-                                    run_session(std::move(bridge));
+                                    run_session(std::move(bridge), btok, r_udp);
                                 }
                             }
                         }
@@ -601,14 +591,13 @@ void HostEngine::stop_active_session() {
     }
     {
         std::lock_guard<std::mutex> lk(stats_mu_);
-        stats_.client_connected = false;
-        stats_.client_addr.clear();
-        stats_.current_fps = 0;
+        stats_ = {};
     }
 }
 
-void HostEngine::run_session(TcpSocket client_sock) {
-    auto disps = capture_ ? capture_->list_displays() : std::vector<RemoteDisplayInfo>{};
+void HostEngine::run_session(TcpSocket client_sock, uint64_t relay_token, Endpoint relay_endpoint) {
+    std::lock_guard<std::mutex> slk(session_ctrl_mu_);
+    if (!running_) return;
     SessionCipher tcp_cipher;
     std::string expected_pin = pin();
     uint32_t host_caps = kCapHevc | kCapChroma444 | kCapHdr10 | kCapFec;
@@ -617,9 +606,15 @@ void HostEngine::run_session(TcpSocket client_sock) {
     if (opts_.default_codec == VideoCodec::AV1 || encoder_) host_caps |= kCapAv1;
     if (encoder_) host_caps |= kCapVulkanZeroCopy;
 
+    // A candidate must not disturb the live stream or enumerate a display
+    // while the current capture thread is switching modes.
+    auto on_authenticated = [this] {
+        if (tcp_rx_thread_.joinable()) stop_active_session();
+        return displays();
+    };
     HandshakeResult hs = perform_host_handshake(
         client_sock, expected_pin, udp_sock_.local_port(),
-        get_local_hostname(), disps, tcp_cipher, opts_.encrypt,
+        get_local_hostname(), on_authenticated, tcp_cipher, opts_.encrypt,
         host_id_, [](const std::string& cid) { return find_trusted_token(cid); }, host_caps);
 
     if (!hs.ok) {
@@ -627,6 +622,12 @@ void HostEngine::run_session(TcpSocket client_sock) {
         return;
     }
 
+    if (!running_) return;
+    if (relay_token != 0) {
+        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+        relay_udp_ep_ = relay_endpoint;
+        active_relay_token_.store(relay_token, std::memory_order_release);
+    }
     session_id_ = hs.session_id;
     udp_tx_cipher_ = tcp_cipher;
     udp_rx_cipher_ = tcp_cipher;
@@ -665,10 +666,6 @@ void HostEngine::run_session(TcpSocket client_sock) {
         std::lock_guard<std::mutex> lk(stats_mu_);
         stats_.client_connected = true;
         stats_.client_addr = peer_ip + " (" + hs.peer_name + ")";
-        stats_.frames_captured = 0;
-        stats_.frames_encoded = 0;
-        stats_.packets_sent = 0;
-        stats_.packet_retransmits = 0;
     }
 
     log("Authenticated client " + hs.peer_name + " (" + peer_ip + ") session=" +
@@ -695,6 +692,9 @@ void HostEngine::run_session(TcpSocket client_sock) {
         log("Paired trusted client: " + hs.peer_name + " (" + hs.client_id.substr(0, 8) + "...)");
     }
 
+    // Frame IDs restart at one, so retransmissions must never cross sessions.
+    fragmenter_.reset();
+    pending_rtt_us_.store(0, std::memory_order_relaxed);
     if (input_) input_->begin_session();
     session_active_ = true;
     udp_rx_thread_ = std::thread(&HostEngine::udp_rx_loop, this);
@@ -758,6 +758,15 @@ void HostEngine::send_display_list(uint16_t active_idx) {
 void HostEngine::video_loop() {
     WinHighResTimerGuard win_timer_guard;
     (void)win_timer_guard;
+#ifdef __linux__
+    // Reserve only the final fraction of the frame for precise scheduling.
+    // A 1.5 ms yield loop consumes nearly 18% of a core at 120 FPS.
+    constexpr auto wake_margin = std::chrono::microseconds(200);
+    constexpr auto sleep_threshold = wake_margin;
+#else
+    constexpr auto wake_margin = std::chrono::microseconds(1500);
+    constexpr auto sleep_threshold = std::chrono::microseconds(2000);
+#endif
 
     uint32_t cur_w = 0, cur_h = 0, cur_fps = 0, cur_kbps = 0;
     uint16_t cur_disp = 0xFFFF;
@@ -786,6 +795,7 @@ void HostEngine::video_loop() {
     uint32_t consecutive_enc_fails = 0;
 
     while (session_active_ && running_) {
+        abr_.on_rtt_sample(pending_rtt_us_.exchange(0, std::memory_order_relaxed));
         StreamConfig cfg;
         uint16_t ov_w = 0, ov_h = 0;
         bool reconfigure = cfg_dirty_.exchange(false);
@@ -795,6 +805,14 @@ void HostEngine::video_loop() {
             ov_w = override_width_;
             ov_h = override_height_;
         }
+
+        // Apply local policy to both the handshake and live reconfiguration.
+        // A peer that disabled FEC must not receive unsolicited parity.
+        if (opts_.rc_mode != RateControlMode::CBR) cfg.rc_mode = opts_.rc_mode;
+        if (opts_.intra_refresh) cfg.intra_refresh = 1;
+        cfg.abr_enabled = opts_.abr_enabled && cfg.abr_enabled && cfg.rc_mode != RateControlMode::CQP;
+        if (cfg.fec_mode != FecMode::OFF && opts_.fec_mode != FecMode::AUTO)
+            cfg.fec_mode = opts_.fec_mode;
 
         uint16_t eff_req_w = (ov_w > 0 && ov_h > 0) ? ov_w : cfg.desired_width;
         uint16_t eff_req_h = (ov_w > 0 && ov_h > 0) ? ov_h : cfg.desired_height;
@@ -873,7 +891,14 @@ void HostEngine::video_loop() {
         }
 
         if (cfg.display_index != cur_disp && capture_) {
-            capture_->select_display(cfg.display_index);
+            if (!capture_->select_display(cfg.display_index)) {
+                // A display can disappear during a mode change. Avoid sending
+                // stale pictures or applying input bounds to the wrong screen.
+                cur_disp = 0xFFFF;
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                next_frame_due = std::chrono::steady_clock::now();
+                continue;
+            }
             auto disps = capture_->list_displays();
             for (const auto& d : disps) {
                 if (d.index == cfg.display_index && input_) {
@@ -1031,7 +1056,7 @@ void HostEngine::video_loop() {
                         }
                     }
 
-                    uint8_t fec_parity = abr_.recommended_fec_parity(frags.size(), cfg.fec_mode);
+                    const uint8_t fec_parity = abr_.recommended_fec_parity(frags.size(), cfg.fec_mode);
                     if (fec_parity > 0) {
                         auto fec_pkts = fragmenter_.generate_fec_packets(
                             this_fid, vflags, cf.capture_ts_us, frags, fec_parity);
@@ -1059,7 +1084,7 @@ void HostEngine::video_loop() {
                         stats_.zero_copy_active = encoder_->is_zero_copy();
                         stats_.jitter_us = abr_.jitter_us();
                         stats_.packet_loss_permille = abr_.loss_permille();
-                        stats_.abr_target_kbps = abr_.target_kbps();
+                        stats_.abr_target_kbps = cfg.abr_enabled ? abr_.target_kbps() : 0;
                         tot_pkts = stats_.packets_sent;
                         tot_retr = stats_.packet_retransmits;
                     }
@@ -1109,8 +1134,8 @@ void HostEngine::video_loop() {
         auto after_frame = std::chrono::steady_clock::now();
         if (next_frame_due > after_frame) {
             auto rem = next_frame_due - after_frame;
-            if (rem > std::chrono::microseconds(2000)) {
-                std::this_thread::sleep_until(next_frame_due - std::chrono::microseconds(1500));
+            if (rem > sleep_threshold) {
+                std::this_thread::sleep_until(next_frame_due - wake_margin);
             }
             while (std::chrono::steady_clock::now() < next_frame_due) {
                 std::this_thread::yield();
@@ -1211,6 +1236,8 @@ void HostEngine::audio_loop() {
 void HostEngine::udp_rx_loop() {
     uint8_t buf[2048];
     std::vector<uint8_t> payload;
+    MouseMotionOrder motion;
+    auto last_pli = std::chrono::steady_clock::time_point{};
 
     while (session_active_ && running_) {
         Endpoint src;
@@ -1225,6 +1252,7 @@ void HostEngine::udp_rx_loop() {
         do {
             const uint8_t* raw_ptr = buf;
             size_t raw_len = static_cast<size_t>(n);
+            uint64_t relay_token = 0;
 
             // Handle hole-punch probes or blind relay envelopes transparently
             if (raw_len >= 12) {
@@ -1236,16 +1264,10 @@ void HostEngine::udp_rx_loop() {
                     udp_sock_.send_to(raw_ptr, 12, src);
                     continue;
                 }
-                uint64_t rtok = 0;
                 const uint8_t* inner = nullptr;
                 size_t inner_len = 0;
-                if (unpack_relay_udp(raw_ptr, raw_len, rtok, inner, inner_len)) {
-                    if (inner_len == 0) continue;
-                    active_relay_token_.store(rtok, std::memory_order_release);
-                    {
-                        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
-                        relay_udp_ep_ = src;
-                    }
+                if (unpack_relay_udp(raw_ptr, raw_len, relay_token, inner, inner_len)) {
+                    if (inner_len == 0 || relay_token != active_relay_token_.load(std::memory_order_acquire)) continue;
                     raw_ptr = inner;
                     raw_len = inner_len;
                 }
@@ -1262,6 +1284,12 @@ void HostEngine::udp_rx_loop() {
 
             switch (mtype) {
                 case UdpMsgType::UDP_BIND: {
+                    // Delayed packets from an old bridge cannot change the
+                    // current route. Update it only on a valid session bind.
+                    if (relay_token != 0) {
+                        std::lock_guard<std::mutex> rlk(relay_ep_mu_);
+                        relay_udp_ep_ = src;
+                    }
                     bool first = false;
                     {
                         std::lock_guard<std::mutex> lk(client_ep_mu_);
@@ -1277,13 +1305,14 @@ void HostEngine::udp_rx_loop() {
                     break;
                 }
                 case UdpMsgType::UDP_MOUSE_MOVE: {
-                    (void)r.read_u32(); // seq
-                    uint8_t mflags = r.read_u8();
+                    const uint32_t seq = r.read_u32();
+                    const bool relative = (r.read_u8() & kMouseFlagRelative) != 0;
                     float x = r.read_f32();
                     float y = r.read_f32();
-                    if (r.ok() && input_ &&
-                        (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0) {
-                        if ((mflags & kMouseFlagRelative) != 0) {
+                    if (r.ok() && input_ && std::isfinite(x) && std::isfinite(y) &&
+                        (client_perms_.load(std::memory_order_relaxed) & kPermInput) != 0 &&
+                        motion.accept(seq, relative)) {
+                        if (relative) {
                             if (has_abs_move) {
                                 input_->inject_mouse_move(abs_x, abs_y, false);
                                 has_abs_move = false;
@@ -1321,9 +1350,8 @@ void HostEngine::udp_rx_loop() {
                 }
                 case UdpMsgType::UDP_PLI: {
                     auto now = std::chrono::steady_clock::now();
-                    std::lock_guard<std::mutex> lk(pli_mu_);
-                    if (encoder_ && now - last_pli_ts_ >= std::chrono::milliseconds(150)) {
-                        last_pli_ts_ = now;
+                    if (encoder_ && now - last_pli >= std::chrono::milliseconds(150)) {
+                        last_pli = now;
                         encoder_->force_keyframe();
                     }
                     break;
@@ -1496,7 +1524,7 @@ void HostEngine::tcp_rx_loop() {
                 uint64_t client_ts = r.read_u64();
                 if (r.remaining() >= 4) {
                     uint32_t reported_rtt = r.read_u32();
-                    if (reported_rtt > 0) abr_.on_rtt_sample(reported_rtt);
+                    if (reported_rtt > 0) pending_rtt_us_.store(reported_rtt, std::memory_order_relaxed);
                 }
                 HostStats st = stats();
                 ByteWriter pw;

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 124" width="640" height="248">
+ <defs>
+  <linearGradient id="screen" x2="0.88" y2="1">
+   <stop stop-color="#235666"/><stop offset="1" stop-color="#14223a"/>
+  </linearGradient>
+  <linearGradient id="laptop" x2=".65" y2="1">
+   <stop stop-color="#453c79"/><stop offset="1" stop-color="#1e2547"/>
+  </linearGradient>
+  <linearGradient id="link">
+   <stop stop-color="#51e4cc"/><stop offset="1" stop-color="#a49aff"/>
+  </linearGradient>
+ </defs>
+ <g fill="none" stroke="#345479" opacity=".62">
+  <ellipse cx="160" cy="61" rx="132" ry="45" transform="rotate(-9 160 61)" stroke-dasharray="2 4"/>
+  <ellipse cx="160" cy="61" rx="151" ry="49" transform="rotate(8 160 61)" opacity=".5"/>
+ </g>
+ <g stroke-linecap="round" stroke-linejoin="round">
+  <g stroke="#51e4cc">
+   <path d="M85 84v12m-13 0h26" stroke-width="3"/>
+   <rect x="42" y="29" width="86" height="55" rx="6" fill="#142435" stroke-width="1.7"/>
+   <rect x="47" y="34" width="76" height="44" rx="3" fill="url(#screen)" stroke="none"/>
+   <path d="M47 63Q66 36 87 57T123 48V78H47Z" fill="#51e4cc" opacity=".23" stroke="none"/>
+   <path d="M47 63Q66 36 87 57T123 48" opacity=".8" fill="none"/>
+   <path d="M47 55Q69 80 86 61T123 59" opacity=".5" fill="none"/>
+   <path d="M25 47h7m-3.5-3.5v7m119 50h6m-3-3v6"/>
+   <circle cx="199" cy="20" r="2" fill="#51e4cc"/>
+  </g>
+  <g stroke="#afa4ff">
+   <rect x="198" y="43" width="73" height="48" rx="5" fill="#1a2440" stroke-width="1.7"/>
+   <rect x="203" y="48" width="63" height="40" rx="2" fill="url(#laptop)" stroke="none"/>
+   <path d="M203 71q13 17 33-4t30-7v28h-63Z" fill="#a49aff" opacity=".17" stroke="none"/>
+   <path d="M203 71q13 17 33-4t30-7m-63 5q17-9 34 6t29-5" opacity=".8" fill="none"/>
+   <path d="M190 91h89q-2 6-8 6h-73q-6 0-8-6Z" fill="#312e55" stroke-width="1.7"/>
+   <path d="M279 27h8m-4-4v8m-145-16h6m-3-3v6"/>
+   <circle cx="40" cy="98" r="2" fill="#afa4ff"/>
+  </g>
+  <path d="M128 61h70" stroke="url(#link)" stroke-dasharray="2 4" stroke-width="2"/>
+  <circle cx="163" cy="61" r="14" stroke="url(#link)" fill="#172b40"/>
+  <path d="M156 58h13l-3-3m4 9h-13l3 3" stroke="#c0f7fa" stroke-width="1.7" fill="none"/>
+ </g>
+</svg>

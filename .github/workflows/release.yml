@@ -194,16 +194,20 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           make check-core-portable
-          make -j"$(nproc)" build/test_crypto build/test_transport build/test_v2_core build/test_v2_audio build/test_v2_relay build/test_gamepad build/test_usbip_dualsense build/test_encoder_cascade build/test_wayland_backend
+          make -j"$(nproc)" build/test_crypto build/test_transport build/test_decode_queue build/test_win_pixels build/test_v2_core build/test_v2_audio build/test_v2_relay build/test_gamepad build/test_usbip_dualsense build/test_encoder_cascade build/test_video_motion build/test_wayland_backend build/test_pipewire_frames
           ./build/test_crypto
           ./build/test_transport
+          ./build/test_decode_queue
+          ./build/test_win_pixels
           ./build/test_v2_core
           ./build/test_v2_audio
           ./build/test_v2_relay
           ./build/test_gamepad
           ./build/test_usbip_dualsense
           ./build/test_encoder_cascade
+          ./build/test_video_motion
           ./build/test_wayland_backend
+          ./build/test_pipewire_frames
 
       - name: Package Arch .pkg.tar.zst & portable .tar.gz
         run: |

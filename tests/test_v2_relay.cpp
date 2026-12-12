@@ -149,7 +149,7 @@ void test_end_to_end_wan_relay_session() {
     host.set_mic_sink(std::move(mock_mic));
 
     HostOptions hopts{};
-    hopts.pin = "654321";
+    hopts.pin = generate_random_pin();
     hopts.enable_audio = false;
     hopts.encrypt = true;
     hopts.relay_server = "127.0.0.1";
@@ -174,6 +174,28 @@ void test_end_to_end_wan_relay_session() {
 
     std::string target_rid = format_remote_id(load_or_create_host_id());
 
+    // Count new audio samples for each check. Frames from a previous
+    // connection must never satisfy the current media assertion.
+    auto check_mic = [&](auto&& send, uint32_t first_seq) {
+        const auto before = mic_ptr->frames();
+        const std::vector<int16_t> pcm(480, 1000);
+        for (uint32_t i = 0; i < 3; ++i) {
+            ByteWriter mw;
+            mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MIC_AUDIO));
+            mw.write_u32(first_seq + i);
+            mw.write_u8(static_cast<uint8_t>(AudioCodec::PCM16));
+            mw.write_u16(480);
+            mw.write_u64(steady_now_us());
+            mw.write_bytes(pcm.data(), pcm.size() * sizeof(int16_t));
+            send(mw.data());
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        for (int i = 0; i < 60 && mic_ptr->frames() == before; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        assert(mic_ptr->frames() >= before + pcm.size());
+    };
+
     // 1. Direct P2P UDP Hole-Punching (force_relay = false)
     {
         UdpSocket cli_udp;
@@ -187,7 +209,7 @@ void test_end_to_end_wan_relay_session() {
         scfg.audio_enabled = 0;
         scfg.mic_enabled = 1;
         SessionCipher cli_cipher;
-        HandshakeResult hs = perform_client_handshake(rres.tcp_sock, "654321", scfg, "RelayClientP2P", cli_cipher, true);
+        HandshakeResult hs = perform_client_handshake(rres.tcp_sock, hopts.pin, scfg, "RelayClientP2P", cli_cipher, true);
         assert(hs.ok);
 
         SecureTcpChannel cli_ch;
@@ -197,27 +219,12 @@ void test_end_to_end_wan_relay_session() {
         uint64_t seq = 1;
         auto send_p2p_udp = [&](const std::vector<uint8_t>& inner) {
             auto enc = build_udp_packet(hs.session_id, seq++, udp_tx, true, inner.data(), inner.size());
-            assert(cli_udp.send_to(enc.data(), enc.size(), rres.udp_ep));
+            const bool sent = cli_udp.send_to(enc.data(), enc.size(), rres.udp_ep);
+            assert(sent);
         };
 
         send_p2p_udp({static_cast<uint8_t>(UdpMsgType::UDP_BIND)});
-        for (uint32_t m = 1; m <= 3; ++m) {
-            std::vector<int16_t> mpcm(480, 1000);
-            ByteWriter mw;
-            mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MIC_AUDIO));
-            mw.write_u32(m);
-            mw.write_u8(static_cast<uint8_t>(AudioCodec::PCM16));
-            mw.write_u16(480);
-            mw.write_u64(steady_now_us());
-            mw.write_bytes(mpcm.data(), mpcm.size() * sizeof(int16_t));
-            send_p2p_udp(mw.data());
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-
-        for (int i = 0; i < 60 && mic_ptr->frames() < 480; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        assert(mic_ptr->frames() >= 480);
+        check_mic(send_p2p_udp, 1);
         assert(relay.stats().udp_packets_relayed == 0);
         cli_ch.close();
         std::this_thread::sleep_for(std::chrono::milliseconds(40));
@@ -235,20 +242,55 @@ void test_end_to_end_wan_relay_session() {
         scfg.audio_enabled = 0;
         scfg.mic_enabled = 1;
         SessionCipher cli_cipher;
-        HandshakeResult hs = perform_client_handshake(rres2.tcp_sock, "654321", scfg, "RelayClientCGNAT", cli_cipher, true);
+        HandshakeResult hs = perform_client_handshake(rres2.tcp_sock, hopts.pin, scfg, "RelayClientCGNAT", cli_cipher, true);
         assert(hs.ok);
 
         SecureTcpChannel cli_ch;
         cli_ch.attach(std::move(rres2.tcp_sock), cli_cipher, true);
 
-        // Send DIAGNOSTICS_REQ over encrypted bridged TCP and verify JSON response
-        assert(cli_ch.send_msg(TcpMsgType::DIAGNOSTICS_REQ, {}));
+        Endpoint relay_udp_ep = UdpSocket::resolve("127.0.0.1", relay.udp_port());
+        assert(relay_udp_ep.valid);
+        SessionCipher udp_tx = cli_cipher;
+        uint64_t seq = 1;
+        auto send_via_relay_udp = [&](const std::vector<uint8_t>& inner) {
+            auto enc = build_udp_packet(hs.session_id, seq++, udp_tx, true, inner.data(), inner.size());
+            auto wrapped = pack_relay_udp(rres2.bridge_token, enc.data(), enc.size());
+            const bool sent = cli_udp2.send_to(wrapped.data(), wrapped.size(), relay_udp_ep);
+            assert(sent);
+        };
+
+        send_via_relay_udp({static_cast<uint8_t>(UdpMsgType::UDP_BIND)});
+        check_mic(send_via_relay_udp, 1);
+
+        // A failed connection must leave the original TCP and media channels intact.
+        auto expect_rejection = [&](TcpSocket candidate) {
+            assert(candidate.valid());
+            SessionCipher unused;
+            std::string other_pin = hopts.pin;
+            other_pin[0] = other_pin[0] == '0' ? '1' : '0';
+            auto result = perform_client_handshake(candidate, other_pin, scfg, "Other", unused);
+            assert(!result.ok && result.error == "Invalid PIN");
+            assert(host.stats().client_connected);
+        };
+        expect_rejection(TcpSocket::connect_to("127.0.0.1", hopts.tcp_port, 2000));
+        UdpSocket other_udp;
+        const bool bound = other_udp.bind_any(0);
+        assert(bound);
+        auto other = relay_connect_client("127.0.0.1", relay.tcp_port(), target_rid,
+                                          ropts.auth_token, other_udp, 4000, true);
+        assert(other.ok);
+        expect_rejection(std::move(other.tcp_sock));
+
+        // Verify the previously connected client still receives a reply.
+        const bool sent = cli_ch.send_msg(TcpMsgType::DIAGNOSTICS_REQ);
+        assert(sent);
         bool got_diag = false;
         for (int tries = 0; tries < 20 && !got_diag; ++tries) {
             TcpMsgType mtype{};
             std::vector<uint8_t> pl;
             uint8_t fl = 0;
-            assert(cli_ch.recv_msg(mtype, pl, fl, 2000));
+            const bool received = cli_ch.recv_msg(mtype, pl, fl, 2000);
+            assert(received);
             if (mtype == TcpMsgType::DIAGNOSTICS_RESP) {
                 ByteReader dr(pl);
                 std::string json = dr.read_str32();
@@ -260,36 +302,25 @@ void test_end_to_end_wan_relay_session() {
         }
         assert(got_diag);
 
-        Endpoint relay_udp_ep = UdpSocket::resolve("127.0.0.1", relay.udp_port());
-        assert(relay_udp_ep.valid);
-        SessionCipher udp_tx = cli_cipher;
-        uint64_t seq = 1;
-        auto send_via_relay_udp = [&](const std::vector<uint8_t>& inner) {
-            auto enc = build_udp_packet(hs.session_id, seq++, udp_tx, true, inner.data(), inner.size());
-            auto wrapped = pack_relay_udp(rres2.bridge_token, enc.data(), enc.size());
-            assert(cli_udp2.send_to(wrapped.data(), wrapped.size(), relay_udp_ep));
-        };
-
-        send_via_relay_udp({static_cast<uint8_t>(UdpMsgType::UDP_BIND)});
-        for (uint32_t m = 1; m <= 3; ++m) {
-            std::vector<int16_t> mpcm(480, 1000);
-            ByteWriter mw;
-            mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MIC_AUDIO));
-            mw.write_u32(m);
-            mw.write_u8(static_cast<uint8_t>(AudioCodec::PCM16));
-            mw.write_u16(480);
-            mw.write_u64(steady_now_us());
-            mw.write_bytes(mpcm.data(), mpcm.size() * sizeof(int16_t));
-            send_via_relay_udp(mw.data());
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-
-        for (int i = 0; i < 60 && (relay.stats().udp_packets_relayed == 0 || mic_ptr->frames() < 960); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        check_mic(send_via_relay_udp, 4);
         assert(relay.stats().tcp_bridges >= 2);
         assert(relay.stats().udp_packets_relayed >= 1);
-        assert(mic_ptr->frames() >= 960);
+
+        // A valid LAN connection can still replace the relayed session.
+        auto next = TcpSocket::connect_to("127.0.0.1", hopts.tcp_port, 2000);
+        SessionCipher next_cipher;
+        auto accepted = perform_client_handshake(next, hopts.pin, scfg, "Next", next_cipher);
+        assert(accepted.ok);
+        SecureTcpChannel next_channel;
+        next_channel.attach(std::move(next), next_cipher, true);
+        const bool queried = next_channel.send_msg(TcpMsgType::DIAGNOSTICS_REQ);
+        TcpMsgType reply{};
+        std::vector<uint8_t> data;
+        uint8_t flags = 0;
+        const bool answered = next_channel.recv_msg(reply, data, flags, 2000);
+        assert(queried && answered && reply == TcpMsgType::DIAGNOSTICS_RESP);
+        assert(host.stats().client_addr.find("Next") != std::string::npos);
+        std::cout << "[PASS] LAN and relay rejections preserve the session until a valid handoff\n";
         cli_ch.close();
     }
 

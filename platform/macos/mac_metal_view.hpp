@@ -20,7 +20,7 @@
 @property(nonatomic, copy) void (^onHotkey)(NSString* action);
 
 // Thread-safe non-blocking frame submission (retains + swaps into latest-frame slot)
-- (void)submitPixelBuffer:(CVPixelBufferRef)pixelBuffer;
+- (void)submitPixelBuffer:(CVPixelBufferRef)pixelBuffer hdr10:(BOOL)hdr10;
 
 - (void)updateRemoteCursorRGBA:(const uint8_t*)rgba
                          width:(uint16_t)width

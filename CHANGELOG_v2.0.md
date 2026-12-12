@@ -1,5 +1,20 @@
 # RaguDesk v2.0.0 Changelog
 
+## Post-v2.0.0 Refinements (`main`)
+- **Ink-Blue / Mint / Lavender UI & Dual-Display Brand Identity (`gtk_theme.hpp`, `mac_theme.hpp`, `mac_controls.*`, `win_style.hpp`, `assets/ragudesk-icon.*`)**:
+  - Redesigned Overview, Host Studio, WAN Relay, Transfers, and Settings across Linux (GTK4), macOS (Cocoa/Metal), and Windows (Direct2D Beta), surfacing local sharing, Quick Connect, and device latency sparklines on the first screen alongside the dual-screen vector icon and discovery artwork (`assets/devices/discovery.*`).
+- **Multi-Block Reed-Solomon FEC, Ordered `DecodeQueue` & Clean Handover**:
+  - `VideoReassembler` and `AdaptiveBitrateController` (`core/video_transport.*`, `core/congestion.*`) split >64-fragment frames across balanced FEC blocks, buffer up to 6 out-of-order frames, bound burst NACK retries, smooth sparse-traffic ABR feedback (16-packet minimum window), and add `DecodeQueue` (`core/decode_queue.hpp`) for macOS & Windows.
+  - `HostEngine` (`core/host_engine.*`, `core/session.*`) performs authenticated display handover (`AuthenticatedDisplays`) so rejected attempts never disrupt active LAN/WAN sessions.
+- **PipeWire 6-Buffer Instant Start & Linux 200 µs Video Pacing**:
+  - `WaylandScreenCapture` negotiates a 6-surface DMA-BUF pool from frame 1, eliminates GPU->CPU readback stalling on the PipeWire thread, and pairs with `200 µs` host video-loop wakeup margin (~9× lower spin CPU usage).
+  - Updated libx264 GOP/AQ/deblocking tuning (`2s` GOP, `superfast` at `<=60 FPS` / `ultrafast` >60 FPS), aligned SDR color reporting in `FFmpegVideoEncoder`, and unified SDL3/FFmpeg decoder recovery (`platform/linux/ffmpeg_decoder.*`, `platform/linux/sdl3_client.cpp`).
+- **macOS, Windows & Ordered Mouse Input Hardening**:
+  - Direct zero-copy `CVPixelBuffer` capture forwarding + per-frame Metal HDR10/SDR tagging (`mac_host.mm`, `mac_videotoolbox.mm`, `mac_metal_view.mm`) and reliable AppKit disconnect teardown (`mac_client_window.mm`).
+  - Shared BT.709 NV12/P010 converter (`platform/windows/win_video_pixels.hpp`), safe D3D11 plane uploads (`win_d3d11_client.cpp`), and `MouseMotionOrder` (`core/mouse_input.hpp`) with focus-loss mouse button release across Linux, macOS, and Windows.
+- **Expanded Verification Suite**:
+  - Added `test_decode_queue`, `test_pipewire_frames`, `test_video_motion`, and `test_win_pixels` to `Makefile`, `CMakeLists.txt`, `.github/workflows/ci.yml`, and `.github/workflows/release.yml`.
+
 ## Highlights
 - **Dual-Mode Split Hub 2.0 UI (Linux GTK4, macOS Cocoa/Metal & Windows Direct2D Beta)**:
   - Complete Obsidian-Coral 2.0 interface redesign across all three desktop platforms with top navigation (`Split Hub`, `Host Studio`, `WAN Relay`, `Transfers`, `Settings`), unified Split Hub showing live Host card + Remote Machines side-by-side, 1-click quality presets (`Gaming 120`, `Desktop 4:4:4`, `4K HDR`, `WAN Saver`), individual PIN keycaps, and live telemetry sparklines.

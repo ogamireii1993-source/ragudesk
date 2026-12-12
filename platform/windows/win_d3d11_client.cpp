@@ -8,8 +8,10 @@
 #include "win_d3d11_client.hpp"
 
 #include "../../core/audio_codec.hpp"
+#include "../../core/decode_queue.hpp"
 #include "../../core/gamepad_protocol.hpp"
 #include "../../core/keycodes.hpp"
+#include "../../core/mouse_input.hpp"
 #include "../../core/net_socket.hpp"
 #include "../../core/relay.hpp"
 #include "../../core/session.hpp"
@@ -35,6 +37,8 @@
 #include <shellapi.h>
 #include <wincodec.h>
 #include <wrl/client.h>
+
+#include "win_style.hpp"
 
 #include <algorithm>
 #include <array>
@@ -146,12 +150,13 @@ float4 main(PSIn input) : SV_TARGET {
         uv = float2(texU.Sample(sampLinear, input.uv).r,
                     texV.Sample(sampLinear, input.uv).r);
     }
-    float c = (y - (16.0 / 255.0)) * 1.16438356;
-    float u = uv.x - 0.5;
-    float v = uv.y - 0.5;
-    float r = saturate(c + 1.59602678 * v);
-    float g = saturate(c - 0.39176229 * u - 0.81296765 * v);
-    float b = saturate(c + 2.01723214 * u);
+    // Limited-range BT.709, matching the SDR encoders and thumbnail path.
+    float c = (255.0 * y - 16.0) / 219.0;
+    float u = (255.0 * uv.x - 128.0) / 224.0;
+    float v = (255.0 * uv.y - 128.0) / 224.0;
+    float r = saturate(c + 1.5748 * v);
+    float g = saturate(c - 0.18732427 * u - 0.46812427 * v);
+    float b = saturate(c + 1.8556 * u);
     return float4(r, g, b, 1.0);
 }
 )HLSL";
@@ -329,7 +334,7 @@ struct WinD3D11ClientSession::Impl {
     // 2-slot Video Decode Queue (separates UDP rx from WinMfDecoder decode)
     std::mutex dec_mu;
     std::condition_variable dec_cv;
-    std::deque<ReassembledFrame> dec_queue;
+    DecodeQueue dec_queue;
 
     // Non-blocking outbound TCP priority queue
     std::mutex tx_mu;
@@ -371,9 +376,8 @@ struct WinD3D11ClientSession::Impl {
     HudMode hud_mode = HudMode::Expanded;
     bool is_fullscreen = false;
     bool os_cursor_hidden = false;
-    uint8_t held_buttons_mask = 0;
-    std::chrono::steady_clock::time_point last_abs_move_ts{};
-    WINDOWPLACEMENT saved_placement{sizeof(WINDOWPLACEMENT)};
+    MouseButtons mouse_buttons;
+    WINDOWPLACEMENT saved_placement{};
     DWORD saved_style = 0;
     DWORD saved_exstyle = 0;
 
@@ -444,9 +448,9 @@ struct WinD3D11ClientSession::Impl {
     ComPtr<ID2D1SolidColorBrush> br_bg;
     ComPtr<ID2D1SolidColorBrush> br_bg_dark;
     ComPtr<ID2D1SolidColorBrush> br_border;
-    ComPtr<ID2D1SolidColorBrush> br_emerald;
-    ComPtr<ID2D1SolidColorBrush> br_coral;
-    ComPtr<ID2D1SolidColorBrush> br_coral_glow;
+    ComPtr<ID2D1SolidColorBrush> br_mint;
+    ComPtr<ID2D1SolidColorBrush> br_accent;
+    ComPtr<ID2D1SolidColorBrush> br_focus;
     ComPtr<ID2D1SolidColorBrush> br_btn;
     ComPtr<ID2D1SolidColorBrush> br_btn_hover;
     ComPtr<ID2D1SolidColorBrush> br_danger;
@@ -632,7 +636,8 @@ struct WinD3D11ClientSession::Impl {
             saved_exstyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
             saved_placement.length = sizeof(WINDOWPLACEMENT);
             GetWindowPlacement(hwnd, &saved_placement);
-            MONITORINFO mi{sizeof(MONITORINFO)};
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(MONITORINFO);
             if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
                 DWORD fs_style = (saved_style & ~(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE | WS_MINIMIZE)) | WS_POPUP;
                 DWORD fs_exstyle = saved_exstyle & ~(WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
@@ -973,9 +978,9 @@ struct WinD3D11ClientSession::Impl {
         br_bg.Reset();
         br_bg_dark.Reset();
         br_border.Reset();
-        br_emerald.Reset();
-        br_coral.Reset();
-        br_coral_glow.Reset();
+        br_mint.Reset();
+        br_accent.Reset();
+        br_focus.Reset();
         br_btn.Reset();
         br_btn_hover.Reset();
         br_danger.Reset();
@@ -986,19 +991,19 @@ struct WinD3D11ClientSession::Impl {
     bool create_hud_brushes() {
         if (!d2d_ctx) return false;
         reset_hud_brushes();
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x111722, 0.92f), &br_bg);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x0A0C12, 0.96f), &br_bg_dark);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::panel, 0.92f), &br_bg);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::canvas, 0.96f), &br_bg_dark);
         d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.14f), &br_border);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x34D399, 1.0f), &br_emerald);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xE9534F, 0.95f), &br_coral);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF47A60, 0.85f), &br_coral_glow);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x1F2736, 0.95f), &br_btn);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x2B3549, 0.98f), &br_btn_hover);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x521C22, 0.95f), &br_danger);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0xF8FAFC, 1.0f), &br_txt);
-        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x94A3B8, 1.0f), &br_muted);
-        return br_bg && br_bg_dark && br_border && br_emerald && br_coral &&
-               br_coral_glow && br_btn && br_btn_hover && br_danger && br_txt && br_muted;
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::mint, 1.0f), &br_mint);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::iris, 0.95f), &br_accent);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::mint, 0.85f), &br_focus);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x192941, 0.95f), &br_btn);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x293D5D, 0.98f), &br_btn_hover);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(0x6B2638, 0.95f), &br_danger);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::text, 1.0f), &br_txt);
+        d2d_ctx->CreateSolidColorBrush(D2D1::ColorF(win_style::secondary, 1.0f), &br_muted);
+        return br_bg && br_bg_dark && br_border && br_mint && br_accent &&
+               br_focus && br_btn && br_btn_hover && br_danger && br_txt && br_muted;
     }
 
     bool create_swapchain_targets() {
@@ -1040,6 +1045,7 @@ struct WinD3D11ClientSession::Impl {
         if (tex_y && video_tex_w == w && video_tex_h == h && video_tex_nv12 == is_nv12) {
             return true;
         }
+        video_tex_w = video_tex_h = 0;
         tex_y.Reset(); srv_y.Reset();
         tex_uv.Reset(); srv_uv.Reset();
         tex_u.Reset(); srv_u.Reset();
@@ -1079,38 +1085,38 @@ struct WinD3D11ClientSession::Impl {
         return true;
     }
 
-    void upload_plane(ID3D11Texture2D* tex, const uint8_t* src, uint32_t row_bytes,
-                      uint32_t src_stride, uint32_t rows, size_t src_buf_size) {
-        if (!tex || !src || src_stride < row_bytes || rows == 0) return;
+    bool upload_plane(ID3D11Texture2D* tex, const std::vector<uint8_t>& pixels,
+                      uint32_t row_bytes, uint32_t src_stride, uint32_t rows) {
+        if (!tex || !row_bytes || !rows || src_stride < row_bytes ||
+            static_cast<size_t>(rows - 1) * src_stride + row_bytes > pixels.size()) return false;
+        const uint8_t* src = pixels.data();
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (FAILED(d3d_ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+        if (FAILED(d3d_ctx->Map(tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
         auto* dst = static_cast<uint8_t*>(mapped.pData);
-        if (mapped.RowPitch == src_stride && src_stride == row_bytes &&
-            static_cast<size_t>(rows) * row_bytes <= src_buf_size) {
+        if (mapped.RowPitch == src_stride && src_stride == row_bytes) {
             std::memcpy(dst, src, static_cast<size_t>(row_bytes) * rows);
         } else {
             for (uint32_t r = 0; r < rows; ++r) {
                 size_t soff = static_cast<size_t>(r) * src_stride;
-                if (soff + row_bytes > src_buf_size) break;
                 std::memcpy(dst + static_cast<size_t>(r) * mapped.RowPitch, src + soff, row_bytes);
             }
         }
         d3d_ctx->Unmap(tex, 0);
+        return true;
     }
 
     void upload_video_frame(const DecodedFrame& df) {
-        if (df.width == 0 || df.height == 0 || df.y.empty() || df.u.empty()) return;
+        if (df.width < 2 || df.height < 2 || ((df.width | df.height) & 1u)) return;
         if (!ensure_video_textures(df.width, df.height, df.is_nv12)) return;
-
-        upload_plane(tex_y.Get(), df.y.data(), df.width, df.y_stride, df.height, df.y.size());
-        uint32_t ch = std::max<uint32_t>(1, df.height / 2);
-        if (df.is_nv12) {
-            uint32_t uv_row_bytes = (df.width / 2) * 2;
-            upload_plane(tex_uv.Get(), df.u.data(), uv_row_bytes, df.u_stride, ch, df.u.size());
-        } else if (!df.v.empty()) {
-            uint32_t cw = std::max<uint32_t>(1, df.width / 2);
-            upload_plane(tex_u.Get(), df.u.data(), cw, df.u_stride, ch, df.u.size());
-            upload_plane(tex_v.Get(), df.v.data(), cw, df.v_stride, ch, df.v.size());
+        const uint32_t cw = df.width / 2, ch = df.height / 2;
+        const bool y_ok = upload_plane(tex_y.Get(), df.y, df.width, df.y_stride, df.height);
+        const bool uv_ok = df.is_nv12
+            ? upload_plane(tex_uv.Get(), df.u, df.width, df.u_stride, ch)
+            : upload_plane(tex_u.Get(), df.u, cw, df.u_stride, ch) &&
+              upload_plane(tex_v.Get(), df.v, cw, df.v_stride, ch);
+        if (!y_ok || !uv_ok) {
+            // Never composite fresh luma with chroma from an older frame.
+            video_tex_w = video_tex_h = 0;
         }
     }
 
@@ -1192,12 +1198,7 @@ struct WinD3D11ClientSession::Impl {
             d2d_ctx->DrawBitmap(app_icon_bitmap.Get(), &dst, opacity,
                                 D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, nullptr, nullptr);
         } else {
-            float rx = std::max(4.0f, (dst.right - dst.left) * 0.25f);
-            D2D1_ROUNDED_RECT frr = D2D1::RoundedRect(dst, rx, rx);
-            d2d_ctx->FillRoundedRectangle(frr, br_coral.Get());
-            if (hud_btn_font) {
-                d2d_ctx->DrawTextW(L"RD", 2, hud_btn_font.Get(), dst, br_txt.Get());
-            }
+            win_style::draw_mark(d2d_ctx.Get(), dst, br_accent.Get(), br_mint.Get(), br_bg_dark.Get());
         }
     }
 
@@ -1347,8 +1348,8 @@ struct WinD3D11ClientSession::Impl {
             update_cursor_bitmap(ci);
         }
 
-        // 2. Clear backbuffer to Obsidian #0A0C12
-        const float clear_col[4] = {10.0f / 255.0f, 12.0f / 255.0f, 18.0f / 255.0f, 1.0f};
+        // 2. Clear backbuffer to midnight
+        const float clear_col[4] = {9.0f / 255.0f, 14.0f / 255.0f, 25.0f / 255.0f, 1.0f};
         ID3D11RenderTargetView* rtvs[1] = {rtv.Get()};
         d3d_ctx->OMSetRenderTargets(1, rtvs, nullptr);
         d3d_ctx->ClearRenderTargetView(rtv.Get(), clear_col);
@@ -1402,7 +1403,7 @@ struct WinD3D11ClientSession::Impl {
             video_dst_rect = D2D1::RectF(0.0f, 0.0f, cw, ch);
         }
 
-        // 4. Direct2D overlay (Cursor + Movable/Collapsible Obsidian-Coral HUD)
+        // 4. Direct2D overlay (Cursor + Movable/Collapsible session HUD)
         if (d2d_ctx && d2d_target_bitmap) {
             compute_hud_layout(cw, ch);
             load_app_icon_bitmap();
@@ -1446,7 +1447,7 @@ struct WinD3D11ClientSession::Impl {
                     float op = hi ? 1.0f : 0.88f;
                     D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(hud_rect, 11.0f, 11.0f);
                     d2d_ctx->FillRoundedRectangle(brr, br_bg.Get());
-                    d2d_ctx->DrawRoundedRectangle(brr, hi ? br_coral_glow.Get() : br_border.Get(),
+                    d2d_ctx->DrawRoundedRectangle(brr, hi ? br_focus.Get() : br_border.Get(),
                                                   hi ? 1.75f : 1.1f);
 
                     D2D1_RECT_F ir = D2D1::RectF(hud_rect.left + 3.0f, hud_rect.top + 3.0f,
@@ -1456,8 +1457,8 @@ struct WinD3D11ClientSession::Impl {
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 5.2f, 5.2f), br_bg_dark.Get());
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.6f, 3.6f),
                                          (relative_mouse || immersive_mode.load(std::memory_order_relaxed))
-                                             ? br_coral.Get()
-                                             : br_emerald.Get());
+                                             ? br_accent.Get()
+                                             : br_mint.Get());
 
                     if (hovered_hud_area && !hud_dragging && !toast_active && !relative_mouse) {
                         wchar_t tip_buf[128]{};
@@ -1480,9 +1481,9 @@ struct WinD3D11ClientSession::Impl {
                         }
                     }
                 } else {
-                    D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_rect, kHudPillH * 0.5f, kHudPillH * 0.5f);
+                    D2D1_ROUNDED_RECT pill_rr = D2D1::RoundedRect(hud_rect, 13.0f, 13.0f);
                     d2d_ctx->FillRoundedRectangle(pill_rr, br_bg.Get());
-                    d2d_ctx->DrawRoundedRectangle(pill_rr, hud_dragging ? br_coral_glow.Get() : br_border.Get(),
+                    d2d_ctx->DrawRoundedRectangle(pill_rr, hud_dragging ? br_focus.Get() : br_border.Get(),
                                                   hud_dragging ? 1.5f : 1.0f);
 
                     // 6-dot vertical drag grip
@@ -1498,8 +1499,8 @@ struct WinD3D11ClientSession::Impl {
                     // Live status dot
                     d2d_ctx->FillEllipse(D2D1::Ellipse(hud_dot_pt, 3.5f, 3.5f),
                                          (relative_mouse || immersive_mode.load(std::memory_order_relaxed))
-                                             ? br_coral.Get()
-                                             : br_emerald.Get());
+                                             ? br_accent.Get()
+                                             : br_mint.Get());
 
                     if (hud_telem_rect.right > hud_telem_rect.left + 20.0f && hud_font) {
                         wchar_t telem_buf[128]{};
@@ -1518,22 +1519,22 @@ struct WinD3D11ClientSession::Impl {
                             draw_app_icon_or_fallback(ir, 1.0f);
                             if (hovered_hud_btn == kHudBtnFavicon) {
                                 d2d_ctx->DrawRoundedRectangle(D2D1::RoundedRect(b.rect, 8.0f, 8.0f),
-                                                              br_coral_glow.Get(), 1.4f);
+                                                              br_focus.Get(), 1.4f);
                             }
                             continue;
                         }
 
                         ID2D1SolidColorBrush* fill = br_btn.Get();
-                        if (b.active) fill = br_coral.Get();
-                        else if (b.danger) fill = (hovered_hud_btn == b.id) ? br_coral.Get() : br_danger.Get();
+                        if (b.active) fill = br_mint.Get();
+                        else if (b.danger) fill = br_danger.Get();
                         else if (hovered_hud_btn == b.id) fill = br_btn_hover.Get();
 
-                        D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 11.0f, 11.0f);
+                        D2D1_ROUNDED_RECT brr = D2D1::RoundedRect(b.rect, 8.0f, 8.0f);
                         d2d_ctx->FillRoundedRectangle(brr, fill);
-                        d2d_ctx->DrawRoundedRectangle(brr, br_border.Get(), 0.75f);
+                        d2d_ctx->DrawRoundedRectangle(brr, hovered_hud_btn == b.id ? br_txt.Get() : br_border.Get(), 0.75f);
                         if (hud_btn_font) {
                             d2d_ctx->DrawTextW(b.label.c_str(), static_cast<UINT32>(b.label.size()),
-                                               hud_btn_font.Get(), b.rect, br_txt.Get());
+                                               hud_btn_font.Get(), b.rect, b.active ? br_bg_dark.Get() : br_txt.Get());
                         }
                     }
                 }
@@ -1553,7 +1554,7 @@ struct WinD3D11ClientSession::Impl {
                     d2d_ctx->DrawRoundedRectangle(trr, br_border.Get(), 0.75f);
                     if (toast_font) {
                         d2d_ctx->DrawTextW(wst.c_str(), static_cast<UINT32>(wst.size()),
-                                           toast_font.Get(), tr, br_emerald.Get());
+                                           toast_font.Get(), tr, br_mint.Get());
                     }
                 }
             }
@@ -1573,6 +1574,16 @@ struct WinD3D11ClientSession::Impl {
     }
 
     LRESULT handle_msg(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+        auto send_button = [this](TcpMsgType type, std::vector<uint8_t> payload) {
+            enqueue_tcp_high(type, std::move(payload));
+        };
+        auto cancel_drag = [&] {
+            mouse_buttons.release_all(send_button);
+            hud_pointer_down = false;
+            hud_dragging = false;
+            hud_down_btn = kHudBtnNone;
+            if (msg != WM_CAPTURECHANGED && GetCapture() == w) ReleaseCapture();
+        };
         switch (msg) {
             case WM_CREATE: {
                 hwnd = w;
@@ -1593,9 +1604,7 @@ struct WinD3D11ClientSession::Impl {
             }
             case WM_ACTIVATE: {
                 if (LOWORD(wp) == WA_INACTIVE) {
-                    hud_pointer_down = false;
-                    hud_dragging = false;
-                    hud_down_btn = kHudBtnNone;
+                    cancel_drag();
                     release_swallowed_ll_keys();
                     if (relative_mouse) {
                         set_relative_mouse(false);
@@ -1604,10 +1613,7 @@ struct WinD3D11ClientSession::Impl {
                 return 0;
             }
             case WM_KILLFOCUS: {
-                held_buttons_mask = 0;
-                hud_pointer_down = false;
-                hud_dragging = false;
-                hud_down_btn = kHudBtnNone;
+                cancel_drag();
                 swallowed_hids.fill(false);
                 release_swallowed_ll_keys();
                 if (relative_mouse) {
@@ -1623,10 +1629,7 @@ struct WinD3D11ClientSession::Impl {
             }
             case WM_CAPTURECHANGED: {
                 if (reinterpret_cast<HWND>(lp) != w) {
-                    held_buttons_mask = 0;
-                    hud_pointer_down = false;
-                    hud_dragging = false;
-                    hud_down_btn = kHudBtnNone;
+                    cancel_drag();
                 }
                 return 0;
             }
@@ -1668,13 +1671,8 @@ struct WinD3D11ClientSession::Impl {
                             LONG dx = raw->data.mouse.lLastX;
                             LONG dy = raw->data.mouse.lLastY;
                             if (dx != 0 || dy != 0) {
-                                ByteWriter mw;
-                                mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
-                                mw.write_u32(mouse_seq++);
-                                mw.write_u8(kMouseFlagRelative);
-                                mw.write_f32(static_cast<float>(dx));
-                                mw.write_f32(static_cast<float>(dy));
-                                send_udp(mw.data());
+                                send_udp(mouse_motion_packet(mouse_seq++, static_cast<float>(dx),
+                                                            static_cast<float>(dy), true));
                             }
                         }
                     }
@@ -1714,22 +1712,12 @@ struct WinD3D11ClientSession::Impl {
 
                 bool prev_hover_area = hovered_hud_area;
                 int prev_hover = hovered_hud_btn;
-                hovered_hud_area = (!relative_mouse && point_in_hud(mouse_client_x, mouse_client_y));
+                hovered_hud_area = (!relative_mouse && mouse_buttons.empty() && point_in_hud(mouse_client_x, mouse_client_y));
                 hovered_hud_btn = hovered_hud_area ? hit_test_hud_button(mouse_client_x, mouse_client_y) : kHudBtnNone;
                 if (!relative_mouse && running.load() && !hovered_hud_area) {
-                    auto now = std::chrono::steady_clock::now();
-                    if (now - last_abs_move_ts >= std::chrono::milliseconds(3)) {
-                        last_abs_move_ts = now;
-                        float nx = 0.0f, ny = 0.0f;
-                        map_client_to_norm(mouse_client_x, mouse_client_y, nx, ny);
-                        ByteWriter mw;
-                        mw.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_MOUSE_MOVE));
-                        mw.write_u32(mouse_seq++);
-                        mw.write_u8(0);
-                        mw.write_f32(nx);
-                        mw.write_f32(ny);
-                        send_udp(mw.data());
-                    }
+                    float nx = 0.0f, ny = 0.0f;
+                    map_client_to_norm(mouse_client_x, mouse_client_y, nx, ny);
+                    send_udp(mouse_motion_packet(mouse_seq++, nx, ny, false));
                 }
                 if (hovered_hud_area != prev_hover_area || hovered_hud_btn != prev_hover ||
                     (!relative_mouse && cursor_bitmap && active_cursor.visible)) {
@@ -1747,7 +1735,7 @@ struct WinD3D11ClientSession::Impl {
             case WM_XBUTTONUP: {
                 float mx = static_cast<float>(GET_X_LPARAM(lp));
                 float my = static_cast<float>(GET_Y_LPARAM(lp));
-                if (msg == WM_LBUTTONDOWN && !relative_mouse && held_buttons_mask == 0 && point_in_hud(mx, my)) {
+                if (msg == WM_LBUTTONDOWN && !relative_mouse && mouse_buttons.empty() && point_in_hud(mx, my)) {
                     if (GetFocus() != w) SetFocus(w);
                     hud_pointer_down = true;
                     hud_dragging = false;
@@ -1766,7 +1754,7 @@ struct WinD3D11ClientSession::Impl {
                     hud_pointer_down = false;
                     hud_dragging = false;
                     hud_down_btn = kHudBtnNone;
-                    if (held_buttons_mask == 0 && GetCapture() == w) {
+                    if (mouse_buttons.empty() && GetCapture() == w) {
                         ReleaseCapture();
                     }
                     float cw = static_cast<float>(std::max<uint32_t>(1, client_w));
@@ -1811,7 +1799,7 @@ struct WinD3D11ClientSession::Impl {
                 }
                 if ((msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP ||
                      msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) &&
-                    !relative_mouse && held_buttons_mask == 0 && point_in_hud(mx, my)) {
+                    !relative_mouse && mouse_buttons.empty() && point_in_hud(mx, my)) {
                     return 0;
                 }
                 if (!running.load()) return 0;
@@ -1837,26 +1825,15 @@ struct WinD3D11ClientSession::Impl {
                 if (down && GetFocus() != w) {
                     SetFocus(w);
                 }
-                uint8_t bit = static_cast<uint8_t>(1u << (btn - 1u));
-                if (down) {
-                    if (held_buttons_mask == 0) SetCapture(w);
-                    held_buttons_mask |= bit;
-                } else {
-                    held_buttons_mask &= static_cast<uint8_t>(~bit);
-                    if (held_buttons_mask == 0 && GetCapture() == w) {
-                        ReleaseCapture();
-                    }
-                }
+                if (down && mouse_buttons.empty()) SetCapture(w);
                 float nx = -1.0f, ny = -1.0f;
                 if (!relative_mouse) {
                     map_client_to_norm(mx, my, nx, ny);
                 }
-                ByteWriter bw;
-                bw.write_u8(btn);
-                bw.write_u8(down ? 1 : 0);
-                bw.write_f32(nx);
-                bw.write_f32(ny);
-                enqueue_tcp_high(TcpMsgType::INPUT_MOUSE_BUTTON, std::move(bw.data()));
+                mouse_buttons.update(btn, down, nx, ny, send_button);
+                if (!down && mouse_buttons.empty() && !hud_pointer_down && GetCapture() == w) {
+                    ReleaseCapture();
+                }
                 return 0;
             }
             case WM_MOUSEWHEEL:
@@ -1990,20 +1967,13 @@ struct WinD3D11ClientSession::Impl {
             }
             case WM_CLOSE:
                 running = false;
-                held_buttons_mask = 0;
-                hud_pointer_down = false;
-                hud_dragging = false;
-                hud_down_btn = kHudBtnNone;
-                if (GetCapture() == w) ReleaseCapture();
+                cancel_drag();
                 set_immersive_mode(false, false);
                 set_relative_mouse(false);
                 DestroyWindow(w);
                 return 0;
             case WM_DESTROY:
-                held_buttons_mask = 0;
-                hud_pointer_down = false;
-                hud_dragging = false;
-                hud_down_btn = kHudBtnNone;
+                cancel_drag();
                 set_immersive_mode(false, false);
                 set_relative_mouse(false);
                 running = false;
@@ -2231,6 +2201,7 @@ struct WinD3D11ClientSession::Impl {
 
             if (ok_init) {
                 VideoCodec active_codec = opts.stream.video_codec;
+                bool decoder_ready = true;
                 auto connect_ts = std::chrono::steady_clock::now();
                 auto last_thumb = connect_ts;
                 auto fps_start = connect_ts;
@@ -2248,13 +2219,17 @@ struct WinD3D11ClientSession::Impl {
                             return !running.load() || !dec_queue.empty();
                         });
                         if (!running.load()) break;
-                        rf = std::move(dec_queue.front());
-                        dec_queue.pop_front();
+                        rf = dec_queue.pop();
                     }
 
                     VideoCodec fcodec = video_codec_from_flags(rf.video_flags);
-                    if (fcodec != active_codec) {
-                        decoder.init(fcodec);
+                    if (!decoder_ready || fcodec != active_codec) {
+                        decoder_ready = decoder.init(fcodec);
+                        if (!decoder_ready) {
+                            std::lock_guard<std::mutex> lk(dec_mu);
+                            dec_queue.on_decode_error();
+                            continue;
+                        }
                         active_codec = fcodec;
                     }
 
@@ -2285,10 +2260,14 @@ struct WinD3D11ClientSession::Impl {
                         ++consecutive_no_output;
                         bool need_more = decoder.last_decode_needed_more_input();
                         auto pli_now = std::chrono::steady_clock::now();
-                        bool send_pli = (!need_more && (pli_now - last_decode_pli >= std::chrono::milliseconds(400))) ||
-                                        (need_more && consecutive_no_output >= 8u &&
-                                         (pli_now - last_decode_pli >= std::chrono::milliseconds(800)));
-                        if (send_pli) {
+                        if (!need_more) {
+                            // A hard decode failure breaks prediction. The UDP thread
+                            // requests a new reference until one reaches the queue.
+                            decoder_ready = false;
+                            std::lock_guard<std::mutex> lk(dec_mu);
+                            dec_queue.on_decode_error();
+                        } else if (consecutive_no_output >= 8u &&
+                                   pli_now - last_decode_pli >= std::chrono::milliseconds(800)) {
                             last_decode_pli = pli_now;
                             std::vector<uint8_t> pli = {static_cast<uint8_t>(UdpMsgType::UDP_PLI)};
                             send_udp(pli);
@@ -2461,18 +2440,9 @@ struct WinD3D11ClientSession::Impl {
                 auto mtype = static_cast<UdpMsgType>(payload[0]);
                 auto push_completed = [&]() {
                     for (auto& rf : completed) {
-                        bool is_key = (rf.video_flags & kVideoFlagKeyframe) != 0;
-                        if (reassembler.waiting_for_idr() && !is_key) {
-                            continue;
-                        }
                         {
                             std::lock_guard<std::mutex> lk(dec_mu);
-                            if (dec_queue.size() >= 2 && is_key) {
-                                dec_queue.clear();
-                            } else if (dec_queue.size() >= 2) {
-                                dec_queue.pop_front();
-                            }
-                            dec_queue.push_back(std::move(rf));
+                            if (!dec_queue.push(std::move(rf))) continue;
                         }
                         dec_cv.notify_one();
                     }
@@ -2565,6 +2535,10 @@ struct WinD3D11ClientSession::Impl {
                     std::vector<NackRequest> nacks;
                     bool pli = false;
                     reassembler.poll_maintenance(nacks, pli);
+                    {
+                        std::lock_guard<std::mutex> lk(dec_mu);
+                        pli = dec_queue.poll_pli(now) || pli;
+                    }
                     for (const auto& nk : nacks) {
                         ByteWriter w;
                         w.write_u8(static_cast<uint8_t>(UdpMsgType::UDP_VIDEO_NACK));
@@ -2626,15 +2600,14 @@ struct WinD3D11ClientSession::Impl {
                         uint64_t ts = r.read_u64();
                         uint32_t hfps = r.read_u32();
                         uint32_t henc = r.read_u32();
-                        uint32_t hkbps = r.read_u32();
+                        const uint32_t hkbps = r.read_u32();
                         if (r.remaining() >= 19 && r.read_u16() == 0x5632) {
                             (void)r.read_u32(); // capture_us
                             (void)r.read_u32(); // jitter_us
                             (void)r.read_u32(); // loss_permille
-                            uint32_t abr_kbps = r.read_u32();
+                            (void)r.read_u32(); // ABR target, distinct from measured bitrate
                             (void)r.read_u8();  // zero_copy
                             (void)r.read_str16();
-                            if (abr_kbps > 0) hkbps = abr_kbps;
                         }
                         if (r.ok()) {
                             uint64_t now_us = steady_now_us();

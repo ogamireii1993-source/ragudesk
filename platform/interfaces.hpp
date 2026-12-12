@@ -24,6 +24,9 @@ struct CapturedFrame {
     uint32_t dmabuf_offset = 0;
     uint32_t dmabuf_stride = 0;
     uint32_t dmabuf_size = 0;
+    // Optional native image (CVPixelBufferRef on macOS). The capture backend
+    // owns it until the next capture_frame(), just like bgra_data.
+    void* native_pixel_buffer = nullptr;
 };
 
 struct VideoEncodeConfig {

@@ -103,7 +103,7 @@ private:
     void accept_loop();
     void relay_loop();
     void stop_active_session();
-    void run_session(TcpSocket client_sock);
+    void run_session(TcpSocket client_sock, uint64_t relay_token = 0, Endpoint relay_endpoint = {});
 
     void video_loop();
     void audio_loop();
@@ -157,13 +157,13 @@ private:
     std::atomic<uint64_t> udp_tx_seq_{1};
     std::atomic<bool> cancel_transfers_{false};
     std::atomic<int> active_transfers_{0};
-    std::mutex pli_mu_;
-    std::chrono::steady_clock::time_point last_pli_ts_{};
 
     std::mutex client_ep_mu_;
     Endpoint client_udp_ep_{};
 
     VideoFragmenter fragmenter_;
+    // Only the video thread updates ABR. TCP publishes the latest RTT here.
+    std::atomic<uint32_t> pending_rtt_us_{0};
     AdaptiveBitrateController abr_;
     std::atomic<uint32_t> client_perms_{kPermAll};
     std::atomic<uint64_t> fec_recovered_{0};

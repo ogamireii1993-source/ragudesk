@@ -189,11 +189,19 @@ $(BUILD)/test_transport: $(CORE_OBJS) tests/test_transport.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
+$(BUILD)/test_decode_queue: tests/test_decode_queue.cpp core/decode_queue.hpp core/video_transport.hpp core/protocol.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
+$(BUILD)/test_win_pixels: tests/test_win_pixels.cpp platform/windows/win_video_pixels.hpp platform/interfaces.hpp
+	@mkdir -p $(BUILD)
+	$(CXX) $(CXXFLAGS) $< -o $@
+
 $(BUILD)/test_gamepad: $(CORE_OBJS) tests/test_gamepad.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BUILD)/test_wayland_backend: $(CORE_OBJS) $(LINUX_HOST_OBJS) tests/test_wayland_backend.cpp
+$(BUILD)/test_wayland_backend $(BUILD)/test_pipewire_frames: $(BUILD)/%: $(CORE_OBJS) $(LINUX_HOST_OBJS) tests/%.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(WAYLAND_CFLAGS) $^ -o $@ $(FFMPEG_LIBS) $(X11_LIBS) $(WAYLAND_LIBS) $(PULSE_LIBS) $(OPUS_LIBS)
 
@@ -213,7 +221,7 @@ $(BUILD)/test_v2_core: $(CORE_OBJS) tests/test_v2_core.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-$(BUILD)/test_encoder_cascade: $(CORE_OBJS) $(OBJ)/platform/linux/vulkan_dmabuf.o $(OBJ)/platform/linux/ffmpeg_encoder.o $(OBJ)/platform/linux/ffmpeg_decoder.o tests/test_encoder_cascade.cpp
+$(BUILD)/test_encoder_cascade $(BUILD)/test_video_motion: $(BUILD)/%: $(CORE_OBJS) $(OBJ)/platform/linux/vulkan_dmabuf.o $(OBJ)/platform/linux/ffmpeg_encoder.o $(OBJ)/platform/linux/ffmpeg_decoder.o tests/%.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $(FFMPEG_CFLAGS) $^ -o $@ $(FFMPEG_LIBS)
 
@@ -225,25 +233,16 @@ $(BUILD)/test_v2_relay: $(CORE_OBJS) tests/test_v2_relay.cpp
 	@mkdir -p $(BUILD)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
-TEST_BINS := $(BUILD)/test_crypto $(BUILD)/test_transport $(BUILD)/test_v2_core $(BUILD)/test_v2_audio $(BUILD)/test_v2_relay $(BUILD)/test_gamepad $(BUILD)/test_usbip_dualsense $(BUILD)/test_encoder_cascade $(BUILD)/test_wayland_backend $(BUILD)/test_loopback_bench
+TEST_NAMES := test_crypto test_transport test_decode_queue test_win_pixels \
+              test_v2_core test_v2_audio test_v2_relay test_gamepad test_usbip_dualsense \
+              test_encoder_cascade test_video_motion test_wayland_backend test_pipewire_frames
 ifeq ($(HAVE_SDL3),1)
-TEST_BINS += $(BUILD)/test_linux_gamepad
+TEST_NAMES += test_linux_gamepad
 endif
+TEST_BINS := $(addprefix $(BUILD)/,$(TEST_NAMES) test_loopback_bench)
 
 tests: check-core-portable $(TEST_BINS)
-	./$(BUILD)/test_crypto
-	./$(BUILD)/test_transport
-	./$(BUILD)/test_v2_core
-	./$(BUILD)/test_v2_audio
-	./$(BUILD)/test_v2_relay
-	./$(BUILD)/test_gamepad
-	./$(BUILD)/test_usbip_dualsense
-	./$(BUILD)/test_encoder_cascade
-	./$(BUILD)/test_wayland_backend
-ifeq ($(HAVE_SDL3),1)
-	./$(BUILD)/test_linux_gamepad
-endif
-	./$(BUILD)/test_loopback_bench
+	@set -e; for test in $(TEST_BINS); do echo "./$$test"; "./$$test"; done
 
 PREFIX ?= $(HOME)/.local
 

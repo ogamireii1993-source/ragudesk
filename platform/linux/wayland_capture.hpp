@@ -16,6 +16,7 @@ struct pw_thread_loop;
 struct pw_context;
 struct pw_core;
 struct pw_stream;
+struct pw_buffer;
 struct pw_stream_events;
 struct spa_hook;
 struct spa_pod;
@@ -74,6 +75,7 @@ public:
     void on_pw_process();
 
 private:
+    friend struct WaylandFrameTest;
     bool ensure_pipewire_started();
     void stop_pipewire();
     void resync_stream_after_mode_change(uint32_t expected_w, uint32_t expected_h);
@@ -102,7 +104,8 @@ private:
     spa_hook* pw_hook_ = nullptr;
     std::atomic<bool> stream_broken_{false};
     std::atomic<bool> stream_ready_{false};
-    std::atomic<bool> zero_copy_consumer_{false};
+    // Offer DMA-BUF from frame one. The host requests pixels if import fails.
+    std::atomic<bool> zero_copy_consumer_{true};
     std::atomic<bool> dmabuf_negotiated_{false};
 
     std::mutex frame_mu_;
@@ -110,30 +113,26 @@ private:
     uint32_t neg_format_ = 0;
     uint32_t neg_w_ = 0;
     uint32_t neg_h_ = 0;
-    uint32_t frame_w_ = 0;
-    uint32_t frame_h_ = 0;
-    uint32_t deliver_w_ = 0;
-    uint32_t deliver_h_ = 0;
-    uint64_t frame_seq_ = 0;
-    uint64_t last_delivered_seq_ = 0;
-    bool has_frame_ = false;
-    bool has_fresh_frame_ = false;
-    std::vector<uint8_t> write_bgra_;
-    std::vector<uint8_t> ready_bgra_;
-    std::vector<uint8_t> deliver_bgra_;
     uint64_t neg_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL; // DRM_FORMAT_MOD_INVALID
-    int ready_dmabuf_fd_ = -1;
-    uint32_t ready_drm_format_ = 0;
-    uint64_t ready_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL;
-    uint32_t ready_dmabuf_offset_ = 0;
-    uint32_t ready_dmabuf_stride_ = 0;
-    uint32_t ready_dmabuf_size_ = 0;
-    int deliver_dmabuf_fd_ = -1;
-    uint32_t deliver_drm_format_ = 0;
-    uint64_t deliver_drm_modifier_ = 0x00FFFFFFFFFFFFFFULL;
-    uint32_t deliver_dmabuf_offset_ = 0;
-    uint32_t deliver_dmabuf_stride_ = 0;
-    uint32_t deliver_dmabuf_size_ = 0;
+
+    // A duplicated fd alone does not prevent the compositor from overwriting
+    // an image. Hold the corresponding PipeWire buffer until its last use.
+    struct CaptureSlot {
+        CapturedFrame image{};
+        std::vector<uint8_t> pixels;
+        pw_buffer* lease = nullptr;
+        uint32_t source_format = 0;
+
+        // Keep the backing memory alive through an in-flight encode, but
+        // do not lend an obsolete image to another capture.
+        bool retired = false;
+        bool valid() const { return !retired && image.width != 0 && image.height != 0; }
+        void release(pw_stream* stream);
+    };
+    CaptureSlot pending_;
+    CaptureSlot current_;
+    std::vector<uint8_t> write_bgra_;
+    void clear_frames(pw_stream* stream);
 
     std::vector<std::string> probed_output_names_;
     bool has_orig_res_ = false;

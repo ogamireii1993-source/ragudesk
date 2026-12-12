@@ -8,12 +8,6 @@
 #ifndef kCMVideoCodecType_AV1
 #define kCMVideoCodecType_AV1 ((CMVideoCodecType)'av01')
 #endif
-#ifndef kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-#define kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ((OSType)'x420')
-#endif
-#ifndef kVTProfileLevel_HEVC_Main10_AutoLevel
-#define kVTProfileLevel_HEVC_Main10_AutoLevel CFSTR("HEVC_Main10_AutoLevel")
-#endif
 
 namespace novadesk {
 
@@ -144,15 +138,15 @@ MacVTDecoder::~MacVTDecoder() {
 }
 
 void MacVTDecoder::reset_session() {
-    if (latest_pb_) {
-        CVPixelBufferRelease(latest_pb_);
-        latest_pb_ = nullptr;
-    }
     if (session_) {
         VTDecompressionSessionWaitForAsynchronousFrames(session_);
         VTDecompressionSessionInvalidate(session_);
         CFRelease(session_);
         session_ = nullptr;
+    }
+    if (latest_pb_) {
+        CVPixelBufferRelease(latest_pb_);
+        latest_pb_ = nullptr;
     }
     if (fmt_desc_) {
         CFRelease(fmt_desc_);
@@ -181,11 +175,11 @@ bool MacVTDecoder::init(VideoCodec codec, bool hdr10, bool yuv444) {
 void MacVTDecoder::vt_output_callback(void* decompressionOutputRefCon,
                                       void*,
                                       OSStatus status,
-                                      VTDecodeInfoFlags,
+                                      VTDecodeInfoFlags flags,
                                       CVImageBufferRef imageBuffer,
                                       CMTime,
                                       CMTime) {
-    if (status != noErr || !imageBuffer) return;
+    if (status != noErr || (flags & kVTDecodeInfo_FrameDropped) || !imageBuffer) return;
     auto* self = static_cast<MacVTDecoder*>(decompressionOutputRefCon);
     if (self->latest_pb_) {
         CVPixelBufferRelease(self->latest_pb_);
@@ -221,7 +215,14 @@ bool MacVTDecoder::rebuild_format_and_session() {
     if (status != noErr || !fmt_desc_) return false;
 
     OSType target_cv_fmt = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-    if (hdr10_) {
+    // Main10 is a bit depth, independent of PQ. Preserve a 10-bit SDR
+    // source where available. The wire HDR flag selects the Metal transfer.
+    int bit_depth = 8;
+    CFTypeRef bits = CMFormatDescriptionGetExtension(fmt_desc_, kCMFormatDescriptionExtension_BitsPerComponent);
+    if (bits && CFGetTypeID(bits) == CFNumberGetTypeID()) {
+        CFNumberGetValue(static_cast<CFNumberRef>(bits), kCFNumberIntType, &bit_depth);
+    }
+    if (hdr10_ || (bit_depth == 10 && !yuv444_)) {
         target_cv_fmt = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange;
     } else if (yuv444_) {
         // Requesting 32BGRA preserves full 4:4:4 chroma fidelity in Metal without planar subsampling.
@@ -286,60 +287,23 @@ CVPixelBufferRef MacVTDecoder::decode_to_pixel_buffer(const uint8_t* annexb_data
         avcc_payload.reserve(len + 16);
         for (const auto& n : nals) {
             if (n.len == 0) continue;
-            auto trimmed_len = [&]() -> size_t {
-                size_t plen = n.len;
-                while (plen > 1 && n.ptr[plen - 1] == 0x00) {
-                    --plen;
+            const bool h264 = codec_ == VideoCodec::H264;
+            const uint8_t type = h264 ? (n.ptr[0] & 0x1F) : ((n.ptr[0] >> 1) & 0x3F);
+            std::vector<uint8_t>* parameter = nullptr;
+            if (!h264 && type == 32) parameter = &vps_;
+            if (type == (h264 ? 7 : 33)) parameter = &sps_;
+            if (type == (h264 ? 8 : 34)) parameter = &pps_;
+            if (parameter) {
+                size_t length = n.len;
+                while (length > 1 && n.ptr[length - 1] == 0) --length;
+                if (parameter->size() != length || std::memcmp(parameter->data(), n.ptr, length) != 0) {
+                    parameter->assign(n.ptr, n.ptr + length);
+                    params_dirty_ = true;
                 }
-                return plen;
-            };
-            if (codec_ == VideoCodec::H264) {
-                uint8_t ntype = n.ptr[0] & 0x1F;
-                if (ntype == 7) {
-                    size_t plen = trimmed_len();
-                    if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
-                        sps_.assign(n.ptr, n.ptr + plen);
-                        params_dirty_ = true;
-                    }
-                    continue;
-                }
-                if (ntype == 8) {
-                    size_t plen = trimmed_len();
-                    if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
-                        pps_.assign(n.ptr, n.ptr + plen);
-                        params_dirty_ = true;
-                    }
-                    continue;
-                }
-                if (ntype == 9 || ntype == 6) continue;
-            } else {
-                uint8_t ntype = (n.ptr[0] >> 1) & 0x3F;
-                if (ntype == 32) {
-                    size_t plen = trimmed_len();
-                    if (vps_.size() != plen || std::memcmp(vps_.data(), n.ptr, plen) != 0) {
-                        vps_.assign(n.ptr, n.ptr + plen);
-                        params_dirty_ = true;
-                    }
-                    continue;
-                }
-                if (ntype == 33) {
-                    size_t plen = trimmed_len();
-                    if (sps_.size() != plen || std::memcmp(sps_.data(), n.ptr, plen) != 0) {
-                        sps_.assign(n.ptr, n.ptr + plen);
-                        params_dirty_ = true;
-                    }
-                    continue;
-                }
-                if (ntype == 34) {
-                    size_t plen = trimmed_len();
-                    if (pps_.size() != plen || std::memcmp(pps_.data(), n.ptr, plen) != 0) {
-                        pps_.assign(n.ptr, n.ptr + plen);
-                        params_dirty_ = true;
-                    }
-                    continue;
-                }
-                if (ntype == 35 || ntype == 39 || ntype == 40) continue;
+                continue;
             }
+            // Access unit delimiters and supplemental enhancement information.
+            if (h264 ? (type == 9 || type == 6) : (type == 35 || type == 39 || type == 40)) continue;
 
             uint32_t be_len = htonl(static_cast<uint32_t>(n.len));
             const uint8_t* lbytes = reinterpret_cast<const uint8_t*>(&be_len);
@@ -379,11 +343,13 @@ CVPixelBufferRef MacVTDecoder::decode_to_pixel_buffer(const uint8_t* annexb_data
     VTDecodeInfoFlags info_flags = 0;
     // Synchronous decode (decodeFlags = 0) ensures zero buffering delay and safe avcc_payload lifetime
     st = VTDecompressionSessionDecodeFrame(session_, sample_buf, 0, nullptr, &info_flags);
-    if ((st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr) && rebuild_format_and_session()) {
-        st = VTDecompressionSessionDecodeFrame(session_, sample_buf, 0, nullptr, &info_flags);
+    if (st == kVTInvalidSessionErr || st == kVTVideoDecoderMalfunctionErr) {
+        // The replacement session has no references. Let the decode queue
+        // request a sync frame, never retry an arbitrary delta on an empty DPB.
+        reset_session();
     }
     CFRelease(sample_buf);
-    if (st != noErr) return nullptr;
+    if (st != noErr || (info_flags & kVTDecodeInfo_FrameDropped)) return nullptr;
 
     CVPixelBufferRef out = latest_pb_;
     latest_pb_ = nullptr;
@@ -427,9 +393,11 @@ bool MacVTEncoder::init(const VideoEncodeConfig& cfg) {
     if (width_ == 0 || height_ == 0) return false;
     fps_ = cfg.fps > 0 ? cfg.fps : 60;
     codec_ = (cfg.codec == VideoCodec::AV1) ? VideoCodec::HEVC : cfg.codec;
-    hdr10_ = (cfg.color_depth == ColorDepth::BIT10_HDR && codec_ == VideoCodec::HEVC);
+    main10_ = (cfg.color_depth == ColorDepth::BIT10_HDR && codec_ == VideoCodec::HEVC);
     frame_pts_ = 0;
     force_idr_ = true;
+    direct_capture_ = true;
+    constrain_rate_ = cfg.rc_mode == RateControlMode::CBR;
 
     CMVideoCodecType ctype = (codec_ == VideoCodec::HEVC) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     OSStatus st = noErr;
@@ -449,63 +417,63 @@ bool MacVTEncoder::init(const VideoEncodeConfig& cfg) {
 
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
     VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    int br = static_cast<int>(std::clamp<uint32_t>(cfg.bitrate_kbps, 1000u, 200000u)) * 1000;
-    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, brNum);
-    CFRelease(brNum);
-
-    if (cfg.rc_mode == RateControlMode::CBR) {
-        @autoreleasepool {
-            double bytes_per_sec = static_cast<double>(br) / 8.0 * 1.15;
-            NSArray* limits = @[@(bytes_per_sec), @(1.0)];
-            VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
-        }
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
+    // ScreenCaptureKit supplies an SDR desktop, even when using HEVC Main10.
+    // Keep RGB conversion and the signalled stream matrix in agreement.
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session_, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+    if (!apply_bitrate_locked(cfg.bitrate_kbps)) {
+        cleanup();
+        return false;
+    }
+    @autoreleasepool {
+        constexpr unsigned gop_seconds = 2;
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate,
+                             (__bridge CFNumberRef)@(fps_));
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                             (__bridge CFNumberRef)@(fps_ * gop_seconds));
+        VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                             (__bridge CFNumberRef)@(static_cast<double>(gop_seconds)));
     }
 
-    int fpsInt = static_cast<int>(fps_);
-    CFNumberRef fpsNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &fpsInt);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
-    CFRelease(fpsNum);
-
-    int gop = static_cast<int>(fps_ * 4);
-    CFNumberRef gopNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &gop);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
-    CFRelease(gopNum);
-
-    double gopDur = 4.0;
-    CFNumberRef gopDurNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &gopDur);
-    VTSessionSetProperty(session_, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, gopDurNum);
-    CFRelease(gopDurNum);
-
     CFStringRef prof = (codec_ == VideoCodec::HEVC)
-                           ? (hdr10_ ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
+                           ? (main10_ ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel)
                            : kVTProfileLevel_H264_Main_AutoLevel;
-    if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel, prof) != noErr && hdr10_) {
-        hdr10_ = false;
+    if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel, prof) != noErr && main10_) {
+        main10_ = false;
         VTSessionSetProperty(session_, kVTCompressionPropertyKey_ProfileLevel,
                              kVTProfileLevel_HEVC_Main_AutoLevel);
     }
-    VTCompressionSessionPrepareToEncodeFrames(session_);
+    if (VTCompressionSessionPrepareToEncodeFrames(session_) != noErr) {
+        cleanup();
+        return false;
+    }
 
     encoder_name_ = (codec_ == VideoCodec::HEVC)
-                        ? (hdr10_ ? "VideoToolbox-HEVC-HDR10" : "VideoToolbox-HEVC")
+                        ? (main10_ ? "VideoToolbox-HEVC-Main10-SDR" : "VideoToolbox-HEVC")
                         : "VideoToolbox-H264";
     return true;
 }
 
 bool MacVTEncoder::set_bitrate(uint32_t bitrate_kbps) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!session_) return false;
-    int br = static_cast<int>(std::clamp<uint32_t>(bitrate_kbps, 1000u, 200000u)) * 1000;
-    CFNumberRef brNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &br);
-    OSStatus st = VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate, brNum);
-    CFRelease(brNum);
+    return session_ && apply_bitrate_locked(bitrate_kbps);
+}
+
+bool MacVTEncoder::apply_bitrate_locked(uint32_t bitrate_kbps) {
     @autoreleasepool {
-        double bytes_per_sec = static_cast<double>(br) / 8.0 * 1.15;
-        NSArray* limits = @[@(bytes_per_sec), @(1.0)];
-        VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)limits);
+        const auto bits = std::clamp<uint32_t>(bitrate_kbps, 1000u, 200000u) * 1000u;
+        if (VTSessionSetProperty(session_, kVTCompressionPropertyKey_AverageBitRate,
+                                 (__bridge CFNumberRef)@(bits)) != noErr) return false;
+        if (constrain_rate_) {
+            // Leave a small burst allowance for sync frames on CBR sessions.
+            NSArray* limits = @[@(bits / 8.0 * 1.15), @(1.0)];
+            VTSessionSetProperty(session_, kVTCompressionPropertyKey_DataRateLimits,
+                                 (__bridge CFArrayRef)limits);
+        }
+        return true;
     }
-    return st == noErr;
 }
 
 void MacVTEncoder::force_keyframe() {
@@ -515,9 +483,9 @@ void MacVTEncoder::force_keyframe() {
 void MacVTEncoder::vt_encode_callback(void* outputCallbackRefCon,
                                       void*,
                                       OSStatus status,
-                                      VTEncodeInfoFlags,
+                                      VTEncodeInfoFlags flags,
                                       CMSampleBufferRef sampleBuffer) {
-    if (status != noErr || !sampleBuffer) return;
+    if (status != noErr || (flags & kVTEncodeInfo_FrameDropped) || !sampleBuffer) return;
     auto* self = static_cast<MacVTEncoder*>(outputCallbackRefCon);
 
     bool is_key = true;
@@ -536,31 +504,24 @@ void MacVTEncoder::vt_encode_callback(void* outputCallbackRefCon,
     std::vector<uint8_t> annexb;
     static constexpr uint8_t kStartCode[4] = {0, 0, 0, 1};
 
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const bool h264 = self->codec_ == VideoCodec::H264;
+    auto parameter_set = h264 ? CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+                              : CMVideoFormatDescriptionGetHEVCParameterSetAtIndex;
+    size_t count = 0;
+    int length_bytes = 0;
+    if (parameter_set(fmt, 0, nullptr, nullptr, &count, &length_bytes) != noErr ||
+        length_bytes <= 0 || length_bytes > 4) return;
     if (is_key) {
-        CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-        if (fmt) {
-            size_t count = 0;
-            if (self->codec_ == VideoCodec::H264) {
-                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, nullptr, nullptr, &count, nullptr);
-                for (size_t i = 0; i < count; ++i) {
-                    const uint8_t* ptr = nullptr;
-                    size_t sz = 0;
-                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ptr, &sz, nullptr, nullptr) == noErr && ptr) {
-                        annexb.insert(annexb.end(), kStartCode, kStartCode + 4);
-                        annexb.insert(annexb.end(), ptr, ptr + sz);
-                    }
-                }
-            } else {
-                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, nullptr, nullptr, &count, nullptr);
-                for (size_t i = 0; i < count; ++i) {
-                    const uint8_t* ptr = nullptr;
-                    size_t sz = 0;
-                    if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ptr, &sz, nullptr, nullptr) == noErr && ptr) {
-                        annexb.insert(annexb.end(), kStartCode, kStartCode + 4);
-                        annexb.insert(annexb.end(), ptr, ptr + sz);
-                    }
-                }
-            }
+        // Every sync packet must be independently decodable after a reset.
+        if (count < (h264 ? 2u : 3u)) return;
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t* ptr = nullptr;
+            size_t sz = 0;
+            if (parameter_set(fmt, i, &ptr, &sz, nullptr, nullptr) != noErr || !ptr || !sz) return;
+            annexb.insert(annexb.end(), kStartCode, kStartCode + 4);
+            annexb.insert(annexb.end(), ptr, ptr + sz);
         }
     }
 
@@ -588,12 +549,13 @@ void MacVTEncoder::vt_encode_callback(void* outputCallbackRefCon,
     }
 
     size_t off = 0;
-    while (off + 4 <= total_len) {
-        uint32_t be_len = 0;
-        std::memcpy(&be_len, data_bytes + off, 4);
-        uint32_t nal_len = ntohl(be_len);
-        off += 4;
-        if (off + nal_len > total_len) break;
+    while (off < total_len) {
+        if (total_len - off < static_cast<size_t>(length_bytes)) return;
+        uint32_t nal_len = 0;
+        for (int i = 0; i < length_bytes; ++i) {
+            nal_len = (nal_len << 8) | data_bytes[off++];
+        }
+        if (!nal_len || nal_len > total_len - off) return;
         annexb.insert(annexb.end(), kStartCode, kStartCode + 4);
         annexb.insert(annexb.end(), data_bytes + off, data_bytes + off + nal_len);
         off += nal_len;
@@ -602,36 +564,68 @@ void MacVTEncoder::vt_encode_callback(void* outputCallbackRefCon,
     self->pending_pkt_.data = std::move(annexb);
     self->pending_pkt_.is_keyframe = is_key;
     self->pending_pkt_.codec = self->codec_;
+    // ColorDepth currently carries HDR transfer intent on the wire. The
+    // bit depth itself is described by the HEVC sequence parameter set.
+    self->pending_pkt_.color_depth = ColorDepth::BIT8_SDR;
     self->has_pending_pkt_ = !self->pending_pkt_.data.empty();
+}
+
+// Return a retained, encoder-owned buffer when a native surface isn't
+// accepted. Lock the source only for this fallback and copy active pixels,
+// never row padding or bytes outside an odd-sized capture.
+static CVPixelBufferRef copy_bgra(VTCompressionSessionRef session, const CapturedFrame& frame,
+                                  CVPixelBufferRef native, uint32_t width, uint32_t height) {
+    CVPixelBufferRef dst = nullptr;
+    CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session);
+    if (!pool || CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dst) != kCVReturnSuccess || !dst) {
+        NSDictionary* attrs = @{(__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}};
+        if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA,
+                                (__bridge CFDictionaryRef)attrs, &dst) != kCVReturnSuccess || !dst) return nullptr;
+    }
+    if (CVPixelBufferGetPixelFormatType(dst) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferGetWidth(dst) != width || CVPixelBufferGetHeight(dst) != height ||
+        CVPixelBufferLockBaseAddress(dst, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(dst);
+        return nullptr;
+    }
+    const bool locked = native && CVPixelBufferLockBaseAddress(native, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess;
+    const auto* src = locked ? static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(native)) : frame.bgra_data;
+    auto* pixels = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(dst));
+    const size_t src_stride = locked ? CVPixelBufferGetBytesPerRow(native) : frame.stride;
+    const size_t dst_stride = CVPixelBufferGetBytesPerRow(dst);
+    const size_t bytes = static_cast<size_t>(width) * 4;
+    const bool ok = src && pixels && src_stride >= bytes && dst_stride >= bytes;
+    if (ok) {
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(pixels + y * dst_stride, src + y * src_stride, bytes);
+        }
+    }
+    if (locked) CVPixelBufferUnlockBaseAddress(native, kCVPixelBufferLock_ReadOnly);
+    CVPixelBufferUnlockBaseAddress(dst, 0);
+    if (!ok) {
+        CVPixelBufferRelease(dst);
+        return nullptr;
+    }
+    return dst;
 }
 
 bool MacVTEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
     std::lock_guard<std::mutex> lk(mu_);
-    if (!session_ || !frame.bgra_data) return false;
+    if (!session_ || frame.width < width_ || frame.height < height_) return false;
 
     @autoreleasepool {
-        CVPixelBufferRef pb = nullptr;
-        CVReturn cvr = kCVReturnError;
-        CVPixelBufferPoolRef pool = VTCompressionSessionGetPixelBufferPool(session_);
-        if (pool) {
-            cvr = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb);
+        auto native = static_cast<CVPixelBufferRef>(frame.native_pixel_buffer);
+        if (native && (CVPixelBufferGetPixelFormatType(native) != kCVPixelFormatType_32BGRA ||
+                       CVPixelBufferGetWidth(native) != frame.width ||
+                       CVPixelBufferGetHeight(native) != frame.height ||
+                       CVPixelBufferGetBytesPerRow(native) < static_cast<size_t>(frame.width) * 4)) {
+            native = nullptr;
         }
-        if (cvr != kCVReturnSuccess || !pb) {
-            NSDictionary* attrs = @{(__bridge NSString*)kCVPixelBufferIOSurfacePropertiesKey: @{}};
-            cvr = CVPixelBufferCreate(kCFAllocatorDefault, width_, height_,
-                                      kCVPixelFormatType_32BGRA,
-                                      (__bridge CFDictionaryRef)attrs, &pb);
-        }
-        if (cvr != kCVReturnSuccess || !pb) return false;
-
-        CVPixelBufferLockBaseAddress(pb, 0);
-        uint8_t* dst = static_cast<uint8_t*>(CVPixelBufferGetBaseAddress(pb));
-        size_t dst_stride = CVPixelBufferGetBytesPerRow(pb);
-        size_t copy_bytes = std::min<size_t>(dst_stride, frame.stride);
-        for (uint32_t y = 0; y < height_; ++y) {
-            std::memcpy(dst + y * dst_stride, frame.bgra_data + y * frame.stride, copy_bytes);
-        }
-        CVPixelBufferUnlockBaseAddress(pb, 0);
+        if (!native && !frame.bgra_data) return false;
+        const bool direct = direct_capture_ && native && frame.width == width_ && frame.height == height_;
+        CVPixelBufferRef pb = direct ? CVPixelBufferRetain(native)
+                                     : copy_bgra(session_, frame, native, width_, height_);
+        if (!pb) return false;
 
         NSDictionary* frameProps = nil;
         if (force_idr_.exchange(false)) {
@@ -644,10 +638,13 @@ bool MacVTEncoder::encode(const CapturedFrame& frame, EncodedPacket& out_pkt) {
         OSStatus st = VTCompressionSessionEncodeFrame(
             session_, pb, pts, dur, (__bridge CFDictionaryRef)frameProps, nullptr, nullptr);
         CVPixelBufferRelease(pb);
-        if (st != noErr) return false;
-
-        VTCompressionSessionCompleteFrames(session_, pts);
-        if (!has_pending_pkt_) return false;
+        if (st != noErr || VTCompressionSessionCompleteFrames(session_, pts) != noErr || !has_pending_pkt_) {
+            // An undelivered coded picture can poison all subsequent deltas.
+            // Retry on the next capture using the encoder's own pool.
+            if (direct) direct_capture_ = false;
+            force_idr_ = true;
+            return false;
+        }
         out_pkt = std::move(pending_pkt_);
         out_pkt.capture_ts_us = frame.capture_ts_us;
         has_pending_pkt_ = false;

@@ -31,6 +31,7 @@ private:
 
     uint32_t min_rtt_us_ = 0;
     uint32_t ewma_rtt_us_ = 0;
+    uint32_t fresh_rtt_us_ = 0;
     uint32_t jitter_us_ = 0;
     uint32_t loss_permille_ = 0;
 

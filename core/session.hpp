@@ -56,12 +56,16 @@ private:
     std::mutex rx_mu_;
 };
 
+// Called only after authentication, before the client starts sending media.
+// This lets the host restore the display layout before enumerating screens.
+using AuthenticatedDisplays = std::function<std::vector<RemoteDisplayInfo>()>;
+
 // Host-side E2EE X25519 + PIN/Token HMAC handshake
 HandshakeResult perform_host_handshake(TcpSocket& sock,
                                        const std::string& expected_pin,
                                        uint16_t host_udp_port,
                                        const std::string& host_name,
-                                       const std::vector<RemoteDisplayInfo>& displays,
+                                       const AuthenticatedDisplays& on_authenticated,
                                        SessionCipher& out_cipher,
                                        bool require_encryption = true,
                                        const std::string& host_id = "",

@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace novadesk {
@@ -14,6 +13,9 @@ namespace novadesk {
 class VideoFragmenter {
 public:
     static constexpr size_t kRingSize = 16;
+
+    // Frame IDs restart on each connection. Never retransmit a previous session.
+    void reset();
 
     // Splits an encoded frame into UDP_VIDEO_FRAG payloads (each prefixed with UdpMsgType::UDP_VIDEO_FRAG)
     std::vector<std::vector<uint8_t>> fragment_frame(uint32_t frame_id,
@@ -71,8 +73,9 @@ public:
     void push_fec_packet(const uint8_t* payload, size_t len, std::vector<ReassembledFrame>& out_frames);
 
     // Periodic maintenance (every ~3ms): generates NACKs for missing fragments (>=4ms old)
-    // and sets request_pli=true (debounced >=300ms) if an incomplete frame stalls.
-    void poll_maintenance(std::vector<NackRequest>& out_nacks, bool& request_pli);
+    // and retries PLI (debounced >=300ms) until a lost reference is replaced.
+    void poll_maintenance(std::vector<NackRequest>& out_nacks, bool& request_pli,
+                          std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
     void reset();
 
@@ -81,6 +84,9 @@ public:
     uint64_t nacks_sent() const { return nacks_sent_; }
     uint64_t fec_recovered() const { return fec_recovered_; }
     bool waiting_for_idr() const { return waiting_for_idr_; }
+
+    // Synchronous decoders can reuse the transport's PLI timer on damage.
+    void on_decode_error() { waiting_for_idr_ = true; }
 
 private:
     struct FecBlockState {
@@ -108,13 +114,18 @@ private:
     };
 
     Slot* acquire_slot(uint32_t frame_id, uint16_t frag_count, uint8_t video_flags, uint64_t capture_ts_us);
+    void try_recover_block(Slot& slot, const FecBlockState& block);
     void try_deliver_slot(Slot* target, std::vector<ReassembledFrame>& out_frames);
 
     Slot slots_[kMaxSlots];
     uint32_t last_delivered_frame_ = 0;
+    VideoCodec last_codec_ = VideoCodec::H264;
     bool has_delivered_ = false;
     bool waiting_for_idr_ = false;
-    std::chrono::steady_clock::time_point last_pli_sent_{};
+    uint32_t gap_end_frame_ = 0;
+    int gap_nack_rounds_ = 0;
+    std::chrono::steady_clock::time_point last_gap_nack_{};
+    std::chrono::steady_clock::time_point next_pli_ = std::chrono::steady_clock::time_point::min();
     uint64_t frames_completed_ = 0;
     uint64_t frames_dropped_ = 0;
     uint64_t nacks_sent_ = 0;

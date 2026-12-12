@@ -646,8 +646,9 @@ std::vector<RemoteDisplayInfo> WaylandScreenCapture::list_displays() {
     // 1. If PipeWire stream has active negotiated dimensions, return authoritative portal stream(s)
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
-        uint32_t live_w = frame_w_ ? frame_w_ : neg_w_;
-        uint32_t live_h = frame_h_ ? frame_h_ : neg_h_;
+        const auto& latest = pending_.valid() ? pending_ : current_;
+        uint32_t live_w = latest.valid() ? latest.image.width : neg_w_;
+        uint32_t live_h = latest.valid() ? latest.image.height : neg_h_;
         if (live_w > 0 && live_h > 0 && portal_ && portal_->is_active()) {
             auto pstreams = portal_->streams();
             std::vector<RemoteDisplayInfo> out;
@@ -719,12 +720,28 @@ bool WaylandScreenCapture::select_display(uint16_t index) {
     return true;
 }
 
+void WaylandScreenCapture::CaptureSlot::release(pw_stream* stream) {
+    if (lease && stream) pw_stream_queue_buffer(stream, lease);
+    if (image.dmabuf_fd >= 0) ::close(image.dmabuf_fd);
+    lease = nullptr;
+    retired = false;
+    pixels.clear();
+    image = {};
+}
+
+void WaylandScreenCapture::clear_frames(pw_stream* stream) {
+    std::lock_guard<std::mutex> lock(frame_mu_);
+    pending_.release(stream);
+    current_.release(stream);
+}
+
 void WaylandScreenCapture::end_session() {
     std::lock_guard<std::mutex> lk(state_mu_);
     cursor_hidden_sent_ = false;
-    zero_copy_consumer_.store(false, std::memory_order_relaxed);
+    zero_copy_consumer_.store(true, std::memory_order_relaxed);
     if (pw_loop_ && pw_stream_ && !paused_) {
         pw_thread_loop_lock(pw_loop_);
+        clear_frames(pw_stream_);
         pw_stream_set_active(pw_stream_, false);
         pw_thread_loop_unlock(pw_loop_);
         paused_ = true;
@@ -751,6 +768,7 @@ void WaylandScreenCapture::stop_pipewire() {
             pw_thread_loop_lock(loop);
         }
         stream = pw_stream_;
+        clear_frames(stream);
         core = pw_core_;
         ctx = pw_ctx_;
         ev = pw_events_;
@@ -783,17 +801,6 @@ void WaylandScreenCapture::stop_pipewire() {
     }
     delete hook;
     delete ev;
-    {
-        std::lock_guard<std::mutex> lk(frame_mu_);
-        if (ready_dmabuf_fd_ >= 0) {
-            ::close(ready_dmabuf_fd_);
-            ready_dmabuf_fd_ = -1;
-        }
-        if (deliver_dmabuf_fd_ >= 0) {
-            ::close(deliver_dmabuf_fd_);
-            deliver_dmabuf_fd_ = -1;
-        }
-    }
     stream_ready_ = false;
     stream_broken_ = false;
 }
@@ -878,6 +885,17 @@ bool WaylandScreenCapture::ensure_pipewire_started() {
     ev->state_changed = pw_on_state_changed;
     ev->param_changed = pw_on_param_changed;
     ev->process = pw_on_process;
+    ev->remove_buffer = [](void* data, pw_buffer* buffer) {
+        auto* self = static_cast<WaylandScreenCapture*>(data);
+        std::lock_guard<std::mutex> lock(self->frame_mu_);
+        // Renegotiation retires the pool. The fd remains valid for the
+        // encoder's current read, but the retired buffer cannot be queued.
+        if (self->current_.lease == buffer) {
+            self->current_.lease = nullptr;
+            self->current_.retired = true;
+        }
+        if (self->pending_.lease == buffer) self->pending_.release(nullptr);
+    };
     auto* hook = new spa_hook{};
 
     pw_properties* props = pw_properties_new(
@@ -1009,13 +1027,10 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         neg_drm_modifier_ = has_dmabuf ? info.modifier : 0x00FFFFFFFFFFFFFFULL;
         neg_w_ = info.size.width;
         neg_h_ = info.size.height;
-        if (size_changed || frame_w_ == 0 || frame_h_ == 0) {
-            frame_w_ = neg_w_;
-            frame_h_ = neg_h_;
-            if (size_changed) {
-                has_fresh_frame_ = false;
-                frame_cv_.notify_all();
-            }
+        if (size_changed) {
+            current_.retired = true;
+            pending_.release(stream);
+            frame_cv_.notify_all();
         }
     }
 
@@ -1037,8 +1052,10 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
         spa_pod_frame bf_num{};
         spa_pod_builder_prop(&b, SPA_PARAM_BUFFERS_buffers, 0);
         spa_pod_builder_push_choice(&b, &bf_num, SPA_CHOICE_Range, 0);
+        // The encoder and pending slot can hold two surfaces at once.
+        // Leave room for the compositor to capture and hand off another.
+        spa_pod_builder_int(&b, 6);
         spa_pod_builder_int(&b, 4);
-        spa_pod_builder_int(&b, 2);
         spa_pod_builder_int(&b, 8);
         spa_pod_builder_pop(&b, &bf_num);
 
@@ -1088,26 +1105,86 @@ void WaylandScreenCapture::on_pw_param_changed(uint32_t id, const spa_pod* param
     }
 }
 
+namespace {
+
+// A source plane is either already mapped, or backed by a MemFd/DMA-BUF.
+// The crop offset is relative to the mapping, not the start of the file.
+struct SourcePlane {
+    const uint8_t* data;
+    int fd;
+    off_t map_offset;
+    size_t map_size;
+    size_t offset;
+    uint32_t stride;
+    uint32_t format;
+    bool dma;
+
+    bool copy_to(std::vector<uint8_t>& pixels, uint32_t width, uint32_t height) const {
+        const size_t row_bytes = static_cast<size_t>(width) * 4;
+        if (!width || !height || stride < row_bytes || offset >= map_size ||
+            static_cast<size_t>(height - 1) * stride + row_bytes > map_size - offset)
+            return false;
+
+        pixels.resize(row_bytes * height);
+        const uint8_t* base = data;
+        if (!base) {
+            if (fd < 0) return false;
+            void* mapped = ::mmap(nullptr, map_size, PROT_READ, MAP_SHARED, fd, map_offset);
+            if (mapped == MAP_FAILED) return false;
+            base = static_cast<const uint8_t*>(mapped);
+        }
+
+        if (dma) {
+            dma_buf_sync start{DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ};
+            ::ioctl(fd, DMA_BUF_IOCTL_SYNC, &start);
+        }
+        for (size_t y = 0; y < height; ++y) {
+            const auto* src = base + offset + y * stride;
+            auto* dst = pixels.data() + y * row_bytes;
+            if (dma && format != SPA_VIDEO_FORMAT_BGRA) {
+                // Read uncached GPU memory in bulk before touching individual pixels.
+                std::memcpy(dst, src, row_bytes);
+                src = dst;
+            }
+            convert_wayland_row_to_bgra(src, dst, width, format);
+        }
+        if (dma) {
+            dma_buf_sync end{DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ};
+            ::ioctl(fd, DMA_BUF_IOCTL_SYNC, &end);
+        }
+        if (!data) ::munmap(const_cast<uint8_t*>(base), map_size);
+        return true;
+    }
+};
+
+bool usable_frame(spa_buffer* buffer) {
+    if (!buffer || !buffer->n_datas || !buffer->datas) return false;
+    const auto* chunk = buffer->datas[0].chunk;
+    if (chunk && (chunk->flags & SPA_CHUNK_FLAG_CORRUPTED)) return false;
+    const auto* header = static_cast<const spa_meta_header*>(
+        spa_buffer_find_meta_data(buffer, SPA_META_Header, sizeof(spa_meta_header)));
+    return !header || !(header->flags & SPA_META_HEADER_FLAG_CORRUPTED);
+}
+
+} // namespace
+
 void WaylandScreenCapture::on_pw_process() {
     pw_stream* stream = pw_stream_;
     if (!stream) return;
 
-    // Drain any queued buffers down to the newest one to prevent queue latency
+    // Keep the newest intact picture, even when the last update is corrupt.
     pw_buffer* newest = nullptr;
     while (pw_buffer* b = pw_stream_dequeue_buffer(stream)) {
-        if (newest) {
-            pw_stream_queue_buffer(stream, newest);
+        if (!usable_frame(b->buffer)) {
+            pw_stream_queue_buffer(stream, b);
+            continue;
         }
+        if (newest) pw_stream_queue_buffer(stream, newest);
         newest = b;
     }
     if (!newest) return;
 
     spa_buffer* sbuf = newest->buffer;
-    if (!sbuf || sbuf->n_datas == 0) {
-        pw_stream_queue_buffer(stream, newest);
-        return;
-    }
-
     spa_data* d = &sbuf->datas[0];
     uint32_t full_w = 0, full_h = 0, fmt = 0;
     {
@@ -1133,219 +1210,98 @@ void WaylandScreenCapture::on_pw_process() {
         }
     }
 
-    uint32_t stride = (d->chunk && d->chunk->stride > 0)
-                          ? static_cast<uint32_t>(d->chunk->stride)
-                          : (full_w * 4);
-    uint32_t next_drm_fmt = spa_format_to_drm_fourcc(fmt);
-    bool dmabuf_uncropped = (d->type == SPA_DATA_DmaBuf && d->fd >= 0 &&
-                             next_drm_fmt != 0 && full_w > 0 && full_h > 0 &&
-                             stride >= full_w * 4 &&
-                             crop_x == 0 && crop_y == 0 && crop_w == full_w && crop_h == full_h);
-
-    size_t dmabuf_bytes = d->maxsize;
-    if (d->type == SPA_DATA_DmaBuf && d->fd >= 0 && full_w > 0 && full_h > 0) {
-        const size_t min_bytes =
-            static_cast<size_t>(stride) * full_h + (d->chunk ? d->chunk->offset : 0u);
-        if (dmabuf_bytes < min_bytes) {
-            off_t sz = ::lseek(static_cast<int>(d->fd), 0, SEEK_END);
-            if (sz > 0) {
-                dmabuf_bytes = static_cast<size_t>(sz);
-                ::lseek(static_cast<int>(d->fd), 0, SEEK_SET);
-            }
-        }
-        if (dmabuf_bytes < min_bytes) {
-            dmabuf_bytes = min_bytes;
-        }
+    const uint32_t stride = d->chunk && d->chunk->stride > 0 ? d->chunk->stride : full_w * 4;
+    const size_t offset = d->chunk ? d->chunk->offset : 0;
+    const size_t first = offset + static_cast<size_t>(crop_y) * stride + static_cast<size_t>(crop_x) * 4;
+    if (!full_w || !full_h || stride < full_w * 4 || first > UINT32_MAX) {
+        pw_stream_queue_buffer(stream, newest);
+        return;
     }
-    const uint32_t clamped_dmabuf_size =
-        static_cast<uint32_t>(std::min<size_t>(dmabuf_bytes, UINT32_MAX));
 
-    // Pure GPU zero-copy fast path: skip mmap(), DMA_BUF_IOCTL_SYNC, and CPU pixel conversion completely.
-    if (dmabuf_uncropped && zero_copy_consumer_.load(std::memory_order_acquire)) {
-        int next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
-        if (next_dmabuf_fd >= 0) {
-            std::lock_guard<std::mutex> lk(frame_mu_);
-            ready_bgra_.clear();
-            if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
-            ready_dmabuf_fd_ = next_dmabuf_fd;
-            ready_drm_format_ = next_drm_fmt;
-            ready_drm_modifier_ = neg_drm_modifier_;
-            ready_dmabuf_offset_ = d->chunk ? d->chunk->offset : 0;
-            ready_dmabuf_stride_ = stride;
-            ready_dmabuf_size_ = clamped_dmabuf_size;
-            frame_w_ = full_w;
-            frame_h_ = full_h;
-            has_frame_ = true;
-            has_fresh_frame_ = true;
-            ++frame_seq_;
-            frame_cv_.notify_one();
+    CapturedFrame frame{};
+    frame.width = crop_w;
+    frame.height = crop_h;
+    frame.stride = crop_w * 4;
+    frame.capture_ts_us = now_us();
+    if (d->type == SPA_DATA_DmaBuf && d->fd >= 0) {
+        // Never wait for GPU readback on the PipeWire thread. A slow transfer
+        // here can indefinitely starve the very first capture_frame() call.
+        frame.dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
+        if (frame.dmabuf_fd < 0) {
             pw_stream_queue_buffer(stream, newest);
             return;
         }
+        const size_t size = std::max<size_t>(d->maxsize, offset + static_cast<size_t>(stride) * full_h);
+        frame.dmabuf_size = static_cast<uint32_t>(std::min<size_t>(size, UINT32_MAX));
+        frame.dmabuf_offset = static_cast<uint32_t>(first);
+        frame.dmabuf_stride = stride;
+        frame.drm_modifier = neg_drm_modifier_;
+        if (crop_w == full_w && crop_h == full_h) frame.drm_format = spa_format_to_drm_fourcc(fmt);
+    } else {
+        const size_t valid = d->chunk ? std::min<size_t>(d->maxsize, offset + d->chunk->size) : 0;
+        const SourcePlane plane{static_cast<const uint8_t*>(d->data),
+                                d->type == SPA_DATA_MemFd ? static_cast<int>(d->fd) : -1,
+                                d->mapoffset, valid, first, stride, fmt, false};
+        const bool copied = plane.copy_to(write_bgra_, crop_w, crop_h);
+        pw_stream_queue_buffer(stream, newest);
+        if (!copied) return;
     }
 
-    uint8_t* mapped_ptr = nullptr;
-    size_t mapped_len = 0;
-    bool did_mmap = false;
-    bool did_dmabuf_sync = false;
-
-    const uint8_t* src_base = static_cast<const uint8_t*>(d->data);
-    const size_t map_bytes = (d->type == SPA_DATA_DmaBuf) ? dmabuf_bytes : d->maxsize;
-    if (!src_base && (d->type == SPA_DATA_DmaBuf || d->type == SPA_DATA_MemFd) &&
-        d->fd >= 0 && map_bytes > 0) {
-        void* p = ::mmap(nullptr, map_bytes, PROT_READ, MAP_SHARED, static_cast<int>(d->fd), 0);
-        if (p != MAP_FAILED) {
-            mapped_ptr = static_cast<uint8_t*>(p);
-            mapped_len = map_bytes;
-            did_mmap = true;
-            if (d->type == SPA_DATA_DmaBuf) {
-                dma_buf_sync sync_start{};
-                sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
-                ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_start);
-                did_dmabuf_sync = true;
-            }
-            src_base = mapped_ptr;
-        }
+    {
+        std::lock_guard<std::mutex> lock(frame_mu_);
+        pending_.release(stream);
+        pending_.image = frame;
+        pending_.source_format = fmt;
+        if (frame.dmabuf_fd >= 0) pending_.lease = newest;
+        else pending_.pixels.swap(write_bgra_);
     }
-
-    bool published = false;
-    if (src_base && d->chunk && (d->chunk->size > 0 || d->type == SPA_DATA_DmaBuf)) {
-        if (full_w > 0 && full_h > 0 && stride >= full_w * 4) {
-            const uint8_t* pixels = src_base + d->chunk->offset;
-            size_t avail =
-                (d->type == SPA_DATA_DmaBuf)
-                    ? (did_mmap ? (mapped_len > d->chunk->offset ? mapped_len - d->chunk->offset : 0)
-                                : (dmabuf_bytes > d->chunk->offset ? dmabuf_bytes - d->chunk->offset : 0))
-                    : ((d->chunk->size > 0) ? d->chunk->size : static_cast<size_t>(full_h) * stride);
-            if (static_cast<size_t>(crop_y + crop_h - 1) * stride +
-                    static_cast<size_t>(crop_x + crop_w) * 4 <=
-                avail) {
-                // Convert outside frame_mu_ into PipeWire-owned write_bgra_
-                write_bgra_.resize(static_cast<size_t>(crop_w) * crop_h * 4);
-                for (uint32_t y = 0; y < crop_h; ++y) {
-                    const uint8_t* row_src = pixels + static_cast<size_t>(crop_y + y) * stride +
-                                             static_cast<size_t>(crop_x) * 4;
-                    uint8_t* row_dst = write_bgra_.data() + static_cast<size_t>(y) * crop_w * 4;
-                    convert_wayland_row_to_bgra(row_src, row_dst, crop_w, fmt);
-                }
-                // Also attach dup'd DMA-BUF fd on CPU fallback frames so GPU consumer can probe zero-copy
-                int next_dmabuf_fd = -1;
-                uint32_t next_drm_fmt_out = 0;
-                uint64_t next_drm_mod = 0x00FFFFFFFFFFFFFFULL;
-                if (dmabuf_uncropped) {
-                    next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
-                    if (next_dmabuf_fd >= 0) {
-                        next_drm_fmt_out = next_drm_fmt;
-                        next_drm_mod = neg_drm_modifier_;
-                    }
-                }
-                {
-                    std::lock_guard<std::mutex> lk(frame_mu_);
-                    write_bgra_.swap(ready_bgra_);
-                    if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
-                    ready_dmabuf_fd_ = next_dmabuf_fd;
-                    ready_drm_format_ = next_drm_fmt_out;
-                    ready_drm_modifier_ = next_drm_mod;
-                    ready_dmabuf_offset_ = d->chunk->offset;
-                    ready_dmabuf_stride_ = stride;
-                    ready_dmabuf_size_ = (next_dmabuf_fd >= 0) ? clamped_dmabuf_size : 0;
-                    frame_w_ = crop_w;
-                    frame_h_ = crop_h;
-                    has_frame_ = true;
-                    has_fresh_frame_ = true;
-                    ++frame_seq_;
-                    frame_cv_.notify_one();
-                }
-                published = true;
-            }
-        }
-    }
-    if (!published && dmabuf_uncropped) {
-        int next_dmabuf_fd = ::fcntl(static_cast<int>(d->fd), F_DUPFD_CLOEXEC, 3);
-        if (next_dmabuf_fd >= 0) {
-            std::lock_guard<std::mutex> lk(frame_mu_);
-            ready_bgra_.clear();
-            if (ready_dmabuf_fd_ >= 0) ::close(ready_dmabuf_fd_);
-            ready_dmabuf_fd_ = next_dmabuf_fd;
-            ready_drm_format_ = next_drm_fmt;
-            ready_drm_modifier_ = neg_drm_modifier_;
-            ready_dmabuf_offset_ = d->chunk ? d->chunk->offset : 0;
-            ready_dmabuf_stride_ = stride;
-            ready_dmabuf_size_ = clamped_dmabuf_size;
-            frame_w_ = full_w;
-            frame_h_ = full_h;
-            has_frame_ = true;
-            has_fresh_frame_ = true;
-            ++frame_seq_;
-            frame_cv_.notify_one();
-        }
-    }
-
-    if (did_mmap && mapped_ptr) {
-        if (did_dmabuf_sync) {
-            dma_buf_sync sync_end{};
-            sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
-            ::ioctl(static_cast<int>(d->fd), DMA_BUF_IOCTL_SYNC, &sync_end);
-        }
-        ::munmap(mapped_ptr, mapped_len);
-    }
-
-    pw_stream_queue_buffer(stream, newest);
+    frame_cv_.notify_one();
 }
 
 bool WaylandScreenCapture::capture_frame(CapturedFrame& out_frame) {
-    if (!ensure_pipewire_started()) {
-        return false;
-    }
-
-    uint32_t w = 0;
-    uint32_t h = 0;
+    if (!ensure_pipewire_started()) return false;
     {
-        std::unique_lock<std::mutex> lk(frame_mu_);
-        // Only wait when waiting for the very first frame (session start or stream reset).
-        // In steady state never block HostEngine's pacing loop on idle compositor frames.
-        if (deliver_bgra_.empty() && deliver_dmabuf_fd_ < 0 && !has_fresh_frame_) {
-            frame_cv_.wait_for(lk, std::chrono::milliseconds(25), [&]() {
-                return has_fresh_frame_ || stream_broken_.load();
+        std::unique_lock<std::mutex> lock(frame_mu_);
+        if (!current_.valid() && !pending_.valid()) {
+            frame_cv_.wait_for(lock, std::chrono::milliseconds(25), [&] {
+                return pending_.valid() || stream_broken_.load();
             });
         }
-        if (has_fresh_frame_ && (!ready_bgra_.empty() || ready_dmabuf_fd_ >= 0) &&
-            frame_w_ > 0 && frame_h_ > 0) {
-            deliver_bgra_.swap(ready_bgra_);
-            if (deliver_dmabuf_fd_ >= 0) {
-                ::close(deliver_dmabuf_fd_);
-                deliver_dmabuf_fd_ = -1;
-            }
-            deliver_dmabuf_fd_ = ready_dmabuf_fd_;
-            ready_dmabuf_fd_ = -1;
-            deliver_drm_format_ = ready_drm_format_;
-            deliver_drm_modifier_ = ready_drm_modifier_;
-            deliver_dmabuf_offset_ = ready_dmabuf_offset_;
-            deliver_dmabuf_stride_ = ready_dmabuf_stride_;
-            deliver_dmabuf_size_ = ready_dmabuf_size_;
-            deliver_w_ = frame_w_;
-            deliver_h_ = frame_h_;
-            has_fresh_frame_ = false;
-            last_delivered_seq_ = frame_seq_;
-        }
-        if ((deliver_bgra_.empty() && deliver_dmabuf_fd_ < 0) || deliver_w_ == 0 || deliver_h_ == 0) {
-            return false;
-        }
-        w = deliver_w_;
-        h = deliver_h_;
+        if (stream_broken_.load() || (!pending_.valid() && !current_.valid())) return false;
     }
 
-    out_frame.width = w;
-    out_frame.height = h;
-    out_frame.stride = w * 4;
-    out_frame.capture_ts_us = now_us();
-    out_frame.bgra_data = deliver_bgra_.empty() ? nullptr : deliver_bgra_.data();
-    out_frame.dmabuf_fd = deliver_dmabuf_fd_;
-    out_frame.drm_format = deliver_drm_format_;
-    out_frame.drm_modifier = deliver_drm_modifier_;
-    out_frame.dmabuf_offset = deliver_dmabuf_offset_;
-    out_frame.dmabuf_stride = deliver_dmabuf_stride_;
-    out_frame.dmabuf_size = deliver_dmabuf_size_;
+    // The preceding synchronous encode has finished. Only swap leases under
+    // the PipeWire lock. Mapping and conversion belong on the video thread.
+    std::lock_guard<std::mutex> state_lock(state_mu_);
+    if (!pw_loop_ || !pw_stream_) return false;
+    pw_thread_loop_lock(pw_loop_);
+    {
+        std::lock_guard<std::mutex> lock(frame_mu_);
+        if (pending_.valid()) {
+            current_.release(pw_stream_);
+            std::swap(current_, pending_);
+        }
+        out_frame = current_.valid() ? current_.image : CapturedFrame{};
+    }
+    pw_thread_loop_unlock(pw_loop_);
+    if (!out_frame.width || !out_frame.height) return false;
+
+    if (out_frame.dmabuf_fd >= 0 &&
+        (!out_frame.drm_format || !zero_copy_consumer_.load(std::memory_order_acquire))) {
+        // A rejected first import can retry the *same* image without waiting
+        // for damage on an otherwise static desktop.
+        if (current_.pixels.empty()) {
+            const SourcePlane plane{nullptr, out_frame.dmabuf_fd, 0, out_frame.dmabuf_size,
+                                    out_frame.dmabuf_offset, out_frame.dmabuf_stride,
+                                    current_.source_format, true};
+            if (!plane.copy_to(current_.pixels, out_frame.width, out_frame.height)) {
+                current_.pixels.clear();
+                return false;
+            }
+        }
+        if (!out_frame.drm_format) out_frame.dmabuf_fd = -1;
+    }
+    out_frame.bgra_data = current_.pixels.empty() ? nullptr : current_.pixels.data();
     return true;
 }
 
@@ -1463,41 +1419,33 @@ bool WaylandScreenCapture::query_cursor(CursorImage& out_cursor, uint32_t& last_
 void WaylandScreenCapture::set_privacy_mode(bool) {}
 
 void WaylandScreenCapture::resync_stream_after_mode_change(uint32_t expected_w, uint32_t expected_h) {
-    bool stream_running = false;
+    bool stream_running, paused;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         stream_running = (pw_stream_ != nullptr);
+        paused = paused_;
     }
     if (!stream_running) {
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
         return;
     }
 
-    bool matched = false;
-    uint32_t old_w = 0, old_h = 0;
-    {
+    // A paused screencast cannot produce a confirmation frame. Reopen it
+    // at the new size instead of waiting out the active-stream deadline.
+    if (!paused || (portal_ && portal_->has_portal_pointer())) {
         std::unique_lock<std::mutex> lk(frame_mu_);
-        old_w = deliver_w_ ? deliver_w_ : frame_w_;
-        old_h = deliver_h_ ? deliver_h_ : frame_h_;
+        const uint32_t old_w = current_.valid() ? current_.image.width : neg_w_;
+        const uint32_t old_h = current_.valid() ? current_.image.height : neg_h_;
         auto deadline = std::chrono::milliseconds(expected_w > 0 ? 450 : 350);
-        matched = frame_cv_.wait_for(lk, deadline, [&]() {
-            if (stream_broken_.load()) return false;
-            if (!has_fresh_frame_ || frame_w_ == 0 || frame_h_ == 0) return false;
-            if (expected_w > 0 && expected_h > 0) {
-                return frame_w_ == expected_w && frame_h_ == expected_h;
-            }
-            return frame_w_ != old_w || frame_h_ != old_h;
+        const bool matched = frame_cv_.wait_for(lk, deadline, [&]() {
+            if (stream_broken_.load() || !pending_.valid()) return false;
+            const auto& frame = pending_.image;
+            if (expected_w > 0 && expected_h > 0)
+                return frame.width == expected_w && frame.height == expected_h;
+            return frame.width != old_w || frame.height != old_h;
         });
-        if (matched && !ready_bgra_.empty()) {
-            deliver_bgra_.swap(ready_bgra_);
-            deliver_w_ = frame_w_;
-            deliver_h_ = frame_h_;
-            has_fresh_frame_ = false;
-            last_delivered_seq_ = frame_seq_;
-        }
+        if (matched) return; // Leave the entire slot for capture_frame.
     }
-
-    if (matched) return;
 
     // If portal stream remained stuck on old constraints/resolution, cleanly recycle PipeWire/portal
     // so next capture_frame() starts at the exact new resolution.
@@ -1507,16 +1455,8 @@ void WaylandScreenCapture::resync_stream_after_mode_change(uint32_t expected_w, 
     }
     {
         std::lock_guard<std::mutex> lk(frame_mu_);
-        deliver_bgra_.clear();
-        ready_bgra_.clear();
         neg_w_ = 0;
         neg_h_ = 0;
-        frame_w_ = 0;
-        frame_h_ = 0;
-        deliver_w_ = 0;
-        deliver_h_ = 0;
-        has_frame_ = false;
-        has_fresh_frame_ = false;
     }
 }
 
@@ -1538,6 +1478,12 @@ bool WaylandScreenCapture::set_resolution(uint16_t width, uint16_t height) {
         if (idx < disps.size()) target_out = disps[idx].name;
     }
     if (target_out.empty() || target_out == "Wayland Display") return false;
+
+    // Reapplying the current mode needlessly invalidates the portal's pool.
+    for (const auto& output : probe_wayland_output_details()) {
+        if (output.name == target_out && output.physical_w == width && output.physical_h == height)
+            return true;
+    }
 
     std::string mode = std::to_string(width) + "x" + std::to_string(height);
     std::string applied_tool;

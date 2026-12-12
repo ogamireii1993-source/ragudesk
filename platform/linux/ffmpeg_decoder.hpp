@@ -29,6 +29,9 @@ public:
 
     bool init(VideoCodec codec) override;
     bool init(VideoCodec codec, DecoderBackendPref pref) override;
+    enum class DecodeResult { Frame, NeedInput, Error };
+    // Only Error invalidates the reference chain. NeedInput is normal buffering.
+    DecodeResult decode_packet(const uint8_t* data, size_t len, DecodedFrame& out_frame);
     bool decode(const uint8_t* data, size_t len, DecodedFrame& out_frame) override;
     bool export_vulkan_handles(void** out_inst, void** out_phys_dev, void** out_dev) const;
     std::string name() const override { return decoder_name_; }
@@ -37,6 +40,7 @@ private:
     bool init_hw(VideoCodec codec, AVHWDeviceType hw_type, const char* dev_arg,
                  AVPixelFormat target_pix_fmt, const char* tag);
     bool init_sw(VideoCodec codec);
+    bool copy_frame(DecodedFrame& out_frame);
     void cleanup();
 
     std::mutex mu_;
@@ -46,9 +50,6 @@ private:
     AVFrame* sw_frame_ = nullptr;
     AVPacket* pkt_ = nullptr;
     SwsContext* sws_ = nullptr;
-    int sws_w_ = 0;
-    int sws_h_ = 0;
-    int sws_fmt_ = -1;
     AVPixelFormat hw_pix_fmt_ = AV_PIX_FMT_NONE;
     VideoCodec codec_ = VideoCodec::H264;
     DecoderBackendPref pref_ = DecoderBackendPref::AUTO;
