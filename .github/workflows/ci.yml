@@ -67,7 +67,7 @@ jobs:
       - name: Build Windows binaries, run CTest & build installer
         shell: pwsh
         run: |
-          pwsh -File scripts/build_windows.ps1 -Version 2.0.0 -Installer
+          pwsh -File scripts/build_windows.ps1 -Version 2.1.0 -Installer
           .\dist\win-stage\ragudesk-host.exe --probe
       - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4

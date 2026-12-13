@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/banner.png" alt="RaguDesk v2.0.0 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
+<img src="docs/images/banner.png" alt="RaguDesk v2.1.0 — Ultra-Low-Latency Native Remote Desktop" width="100%" />
 
 <br/><br/>
 
@@ -9,7 +9,7 @@
 <br/>
 
 [![Release](https://img.shields.io/github/v/release/ogamireii1993-source/ragudesk?style=flat-square&color=EF4444&label=Release)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
-[![Version 2.0](https://img.shields.io/badge/Version-2.0.0%20Vulkan-E9534F?style=flat-square&logo=vulkan&logoColor=white)](CHANGELOG_v2.0.md)
+[![Version 2.1](https://img.shields.io/badge/Version-2.1.0%20Vulkan-51E4CC?style=flat-square&logo=vulkan&logoColor=white)](CHANGELOG_v2.0.md)
 [![macOS Universal DMG](https://img.shields.io/badge/macOS-Universal%20.dmg-22C55E?style=flat-square&logo=apple&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Linux Packages](https://img.shields.io/badge/Linux-.AppImage%20%7C%20.deb%20%7C%20.rpm%20%7C%20Arch-22C55E?style=flat-square&logo=linux&logoColor=white)](https://github.com/ogamireii1993-source/ragudesk/releases/latest)
 [![Windows x64 Beta](https://img.shields.io/badge/Windows-x64%20Beta%20(Known%20Bugs)-F59E0B?style=flat-square&logo=windows&logoColor=white)](#windows-beta-known-issues)
@@ -36,41 +36,41 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 
 ## Downloads (Releases)
 
-<img src="docs/images/platforms.png" alt="RaguDesk v2.0.0 Platform Availability" width="100%" />
+<img src="docs/images/platforms.png" alt="RaguDesk v2.1.0 Platform Availability" width="100%" />
 
 | Platform | Package | Status | Notes |
 |---|---|---|---|
-| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-2.0.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
-| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-2.0.0-linux-x86_64.AppImage` | **Available** | Portable across **any modern distro** (bundles `ragudesk` GTK4, `ragudesk-host`, `ragudesk-client` with static SDL3, `ragudesk-relay`, and FFmpeg; zero SONAME mismatch). |
-| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-2.0.0-{ubuntu24.04,ubuntu26.04,ubuntu26.10,debian13}-amd64.deb` | **Available** | Match your release (or use `.AppImage` on other versions): `sudo apt install ./RaguDesk-2.0.0-ubuntu26.04-amd64.deb` (includes `udev` rules + `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
-| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-2.0.0-fc{43,44,45}-x86_64.rpm` | **Available** | `sudo dnf install ./RaguDesk-2.0.0-fc44-x86_64.rpm` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3, matched per Fedora `libavcodec` SONAME). |
-| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst` | **Available** | `sudo pacman -U ./RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3). |
-| **Linux — Portable Archive** (`x86_64`) | `RaguDesk-2.0.0-linux-x86_64.tar.gz` | **Available** | Extract and run `./install.sh` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
-| **Windows 10 / 11** (`x64`) | `RaguDesk-2.0.0-Windows-x64-Setup.exe` | **Beta · Known Bugs** | Native Win32 + Direct2D / DXGI / D3D11 / Media Foundation installer bundling `usbip-win2` & `ViGEmBus` (`--probe`, VDD, WAN relay, `test_win_smoke`). **Still under active testing on physical Windows hardware.** |
+| **macOS 12+** (Apple Silicon & Intel) | `RaguDesk-2.1.0-macOS-universal.dmg` | **Available** | Drag `RaguDesk.app` to `Applications`. If macOS flags the ad-hoc local signature on first launch, run `xattr -cr /Applications/RaguDesk.app`. |
+| **Linux — Universal `.AppImage`** (`x86_64`) | `RaguDesk-2.1.0-linux-x86_64.AppImage` | **Available** | Portable across **any modern distro** (bundles `ragudesk` GTK4, `ragudesk-host`, `ragudesk-client` with static SDL3, `ragudesk-relay`, and FFmpeg; zero SONAME mismatch). |
+| **Linux — Ubuntu / Debian / Mint** | `RaguDesk-2.1.0-{ubuntu24.04,ubuntu26.04,ubuntu26.10,debian13}-amd64.deb` | **Available** | Match your release (or use `.AppImage` on other versions): `sudo apt install ./RaguDesk-2.1.0-ubuntu26.04-amd64.deb` (includes `udev` rules + `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
+| **Linux — Fedora 43 / 44 / 45** | `RaguDesk-2.1.0-fc{43,44,45}-x86_64.rpm` | **Available** | `sudo dnf install ./RaguDesk-2.1.0-fc44-x86_64.rpm` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3, matched per Fedora `libavcodec` SONAME). |
+| **Linux — Arch / CachyOS / RaguOS** | `RaguDesk-2.1.0-arch-x86_64.pkg.tar.zst` | **Available** | `sudo pacman -U ./RaguDesk-2.1.0-arch-x86_64.pkg.tar.zst` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client` SDL3). |
+| **Linux — Portable Archive** (`x86_64`) | `RaguDesk-2.1.0-linux-x86_64.tar.gz` | **Available** | Extract and run `./install.sh` (includes `ragudesk`, `ragudesk-host` & `ragudesk-client`). |
+| **Windows 10 / 11** (`x64`) | `RaguDesk-2.1.0-Windows-x64-Setup.exe` | **Beta · Known Bugs** | Native Win32 + Direct2D / DXGI / D3D11 / Media Foundation installer bundling `usbip-win2` & `ViGEmBus` (`--probe`, VDD, WAN relay, `test_win_smoke`). **Still under active testing on physical Windows hardware.** |
 
 > [!WARNING]
-> **Windows x64 Beta Status — Known Bugs:** The Windows build (`RaguDesk-2.0.0-Windows-x64-Setup.exe`) is published for early testing and **still has known bugs**. v2.0 adds `WinMfEncoder` AV1/10-bit/rate-control stabilization, Virtual Display Driver detection, `--probe`, WAN relay, and `test_win_smoke`, alongside DualSense 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`), which **still require verification on physical Windows hardware**.
+> **Windows x64 Beta Status — Known Bugs:** The Windows build (`RaguDesk-2.1.0-Windows-x64-Setup.exe`) is published for early testing and **still has known bugs**. v2.1 adds BT.709/P010 `win_video_pixels.hpp`, safe D3D11 uploads, and `MouseMotionOrder` focus-loss release on top of `WinMfEncoder` AV1/10-bit/rate-control stabilization, Virtual Display Driver detection, `--probe`, WAN relay, `test_win_smoke`, DualSense 4-channel WASAPI HD Haptics, and Immersive Mode (`Ctrl+Alt+I`), which **still require verification on physical Windows hardware**.
 
 > Always grab the latest verified build from **[GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest)**.
 
 ---
 
-## Ink-Blue / Mint / Lavender Native Interface (v2.0.0)
+## Ink-Blue / Mint / Lavender Native Interface (v2.1.0)
 
 <div align="center">
-<img src="docs/images/linux-host-ui.png" alt="RaguDesk v2.0.0 Linux GTK4 Overview Workspace" width="92%" />
+<img src="docs/images/linux-host-ui.png" alt="RaguDesk v2.1.0 Linux GTK4 Overview Workspace" width="92%" />
 <br/>
 <sub><b>RaguDesk Overview Workspace (Ink-Blue · Mint · Lavender across Linux GTK4, macOS Cocoa &amp; Windows Direct2D Beta):</b> First-screen access combining <i>This computer</i> (one-click host toggle, Remote ID, PIN keycaps, Host Profiles &amp; live pipeline bar), <i>Quick connect</i>, and <i>Remote devices</i> with live latency sparklines.</sub>
 <br/><br/>
-<img src="docs/images/linux-host-studio.png" alt="RaguDesk v2.0.0 Linux Host Studio (PipeWire DMA-BUF &amp; Vulkan/VAAPI)" width="92%" />
+<img src="docs/images/linux-host-studio.png" alt="RaguDesk v2.1.0 Linux Host Studio (PipeWire DMA-BUF &amp; Vulkan/VAAPI)" width="92%" />
 <br/>
 <sub><b>Host Studio (Wayland PipeWire DMA-BUF + VAAPI/Vulkan):</b> End-to-end pipeline cards (<i>Capture</i> → <i>Memory Path</i> → <i>GPU Encoder</i> → <i>Transport</i>), hardware capability chips (<code>VK H.264</code>, <code>VK HEVC</code>, <code>DMA-BUF</code>, <code>Opus 48k</code>), stream presets, and live capture/video controls.</sub>
 <br/><br/>
-<img src="docs/images/linux-settings-ui.png" alt="RaguDesk v2.0.0 Settings &amp; Live RBAC Permissions" width="92%" />
+<img src="docs/images/linux-settings-ui.png" alt="RaguDesk v2.1.0 Settings &amp; Live RBAC Permissions" width="92%" />
 <br/>
 <sub><b>Settings &amp; Live RBAC Controls:</b> Unattended <code>systemd --user</code> service toggle, TCP/UDP port configuration, hardware identity, per-session <i>Live RBAC</i> permissions (<i>Full Access</i> / <i>Guest Gamepad</i>), paired device revocation, and interactive <code>--probe</code> diagnostics.</sub>
 <br/><br/>
-<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v2.0.0 Live Metal Stream HUD &amp; Control Center" width="92%" />
+<img src="docs/images/macos-stream-ui.png" alt="RaguDesk v2.1.0 Live Metal Stream HUD &amp; Control Center" width="92%" />
 <br/>
 <sub><b>Live Session HUD &amp; Control Center (macOS Metal ← Linux Wayland <code>h264_vaapi</code>):</b> Floating telemetry pill (<code>60 FPS · 2.1 ms · 1636×1024 · h264_vaapi</code>), live <code>3.6 ms</code> encode telemetry, bitrate/FPS/codec switches (<code>H.264 HW</code> / <code>HEVC HW</code> / <code>AV1 HW</code>), <code>HDMI-A-1 (1636×1024)</code> virtual display picker, Game Mode, Cmd↔Ctrl swap, and Privacy blackout.</sub>
 <br/><br/>
@@ -79,7 +79,7 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 <sub><b>Game Mode in Action (<code>60 FPS · 2.9 ms · 1636×1024</code> — Overwatch via Steam Proton on Linux Wayland/PipeWire + VAAPI DMA-BUF → macOS Metal):</b> Pre-warmed kernel USB keyboard &amp; mouse passthrough with automatic <code>WM_TAKE_FOCUS</code> handling and raw relative aim lock.</sub>
 </div>
 
-### What's New in v2.0.0 & Post-v2.0.0 Refinements
+### What's New in v2.1.0
 
 - **Ink-Blue / Mint / Lavender UI & Dual-Display Brand Identity (Linux GTK4, macOS Cocoa/Metal & Windows Direct2D Beta)**: Complete native redesign surfacing *This computer*, *Quick connect*, *Remote devices*, *Host Studio*, *WAN Relay*, *Transfers*, and *Settings*, paired with a unified dual-screen SVG/icon system (`assets/ragudesk-icon.svg`) and shared theme tokens (`gtk_theme.hpp`, `mac_theme.hpp`, `win_style.hpp`).
 - **PipeWire 6-Buffer DMA-BUF Zero-Copy & Instant First Frame**: Negotiates a 6-surface DMA-BUF pool from frame 1 (keeping CPU fallback readback off the PipeWire callback thread, preventing initial capture stalls on reconnect), paired with Linux `200 µs` host video pacing for low CPU overhead.
@@ -111,7 +111,7 @@ https://github.com/user-attachments/assets/8c942fa4-8246-41ee-bed3-626ddd5a6052
 
 ## Architecture
 
-<img src="docs/images/architecture.png" alt="RaguDesk v2.0.0 Zero-Copy Pipeline Architecture" width="100%" />
+<img src="docs/images/architecture.png" alt="RaguDesk v2.1.0 Zero-Copy Pipeline Architecture" width="100%" />
 
 ```text
 ragudesk/
@@ -132,7 +132,7 @@ ragudesk/
 │   ├── discovery.*            # LAN auto-discovery UDP beacon (port 47988) & Wake-on-LAN
 │   └── host_engine.*          # Capture->Encode->UDP loop, ABR, RBAC & gamepad routing
 ├── docs/
-│   ├── images/                # v2.0.0 banners, architecture diagrams & live screenshots
+│   ├── images/                # v2.1.0 banners, architecture diagrams & live screenshots
 │   └── posts/                 # Release announcements & changelogs (EN / ES)
 ├── relay/                     # Standalone ragudesk-relay server binary & Docker/systemd configs
 ├── platform/
@@ -155,7 +155,7 @@ ragudesk/
 ## Quick Install
 
 ### macOS (`RaguDesk.app` from `.dmg`)
-1. Download `RaguDesk-2.0.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Download `RaguDesk-2.1.0-macOS-universal.dmg` from [GitHub Releases](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Open the `.dmg` and drag **RaguDesk** into `Applications`.
 3. If macOS Gatekeeper warns about the ad-hoc local signature on first launch:
    ```bash
@@ -167,26 +167,26 @@ ragudesk/
 
 - **Universal (any Linux distro — zero FFmpeg SONAME conflicts)**:
   ```bash
-  chmod +x RaguDesk-2.0.0-linux-x86_64.AppImage
-  ./RaguDesk-2.0.0-linux-x86_64.AppImage           # Launch GUI
-  ./RaguDesk-2.0.0-linux-x86_64.AppImage --probe   # Diagnostics
+  chmod +x RaguDesk-2.1.0-linux-x86_64.AppImage
+  ./RaguDesk-2.1.0-linux-x86_64.AppImage           # Launch GUI
+  ./RaguDesk-2.1.0-linux-x86_64.AppImage --probe   # Diagnostics
   ```
 - **Ubuntu / Debian / Pop!_OS / Mint** *(pick the `.deb` matching your release: `ubuntu24.04`, `ubuntu26.04`, `ubuntu26.10`, or `debian13`)*:
   ```bash
-  sudo apt install ./RaguDesk-2.0.0-ubuntu26.04-amd64.deb   # or ubuntu24.04 / ubuntu26.10 / debian13
+  sudo apt install ./RaguDesk-2.1.0-ubuntu26.04-amd64.deb   # or ubuntu24.04 / ubuntu26.10 / debian13
   ```
 - **Fedora 43 / 44 / 45** *(pick the `.rpm` matching your Fedora version, e.g. `fc43`, `fc44`, or `fc45`)*:
   ```bash
-  sudo dnf install ./RaguDesk-2.0.0-fc"$(rpm -E %fedora)"-x86_64.rpm
+  sudo dnf install ./RaguDesk-2.1.0-fc"$(rpm -E %fedora)"-x86_64.rpm
   ```
 - **Arch Linux / CachyOS / Manjaro / RaguOS**:
   ```bash
-  sudo pacman -U ./RaguDesk-2.0.0-arch-x86_64.pkg.tar.zst
+  sudo pacman -U ./RaguDesk-2.1.0-arch-x86_64.pkg.tar.zst
   ```
 - **Portable `.tar.gz` (any distro)**:
   ```bash
-  tar -xzf RaguDesk-2.0.0-linux-x86_64.tar.gz
-  cd RaguDesk-2.0.0-linux-x86_64
+  tar -xzf RaguDesk-2.1.0-linux-x86_64.tar.gz
+  cd RaguDesk-2.1.0-linux-x86_64
   ./install.sh
   ```
 
@@ -204,7 +204,7 @@ sudo bash scripts/setup_virtual_display.sh     # X11 VKMS virtual monitor
 ```
 
 ### Windows 10 / 11 `x64` (Beta · Known Bugs)
-1. Download [`RaguDesk-2.0.0-Windows-x64-Setup.exe`](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
+1. Download [`RaguDesk-2.1.0-Windows-x64-Setup.exe`](https://github.com/ogamireii1993-source/ragudesk/releases/latest).
 2. Run the Inno Setup installer — it includes official WHQL **ViGEmBus** (`v1.22.0`), **usbip-win2** (`v0.9.8.1`), and `ViGEmClient.dll` (you can also re-launch driver installers offline from the **Host** tab).
 3. Remember this build is **Beta**: please report Windows-specific bugs on GitHub Issues.
 
@@ -245,7 +245,7 @@ bash scripts/build_macos.sh --install && open ~/Applications/RaguDesk.app
 
 ### Windows x64 (MSVC / Visual Studio Build Tools + CMake)
 ```powershell
-pwsh -File scripts/build_windows.ps1 -Version 2.0.0 -Installer
+pwsh -File scripts/build_windows.ps1 -Version 2.1.0 -Installer
 pwsh -File scripts/windows/smoke_test_windows.ps1
 ```
 
@@ -271,11 +271,11 @@ pwsh -File scripts/windows/smoke_test_windows.ps1
 
 <a id="windows-beta-known-issues"></a>
 
-## Changelog & Known Issues (v2.0.0)
+## Changelog & Known Issues (v2.1.0)
 
-See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md) for full v2.0.0 benchmarks and architecture notes.
+See [CHANGELOG_v2.0.md](CHANGELOG_v2.0.md) for full v2.1.0 / v2.0.0 benchmarks and architecture notes.
 
-### Highlights in v2.0.0 & Post-v2.0.0 Refinements
+### Highlights in v2.1.0 & v2.0.0
 - **Ink-Blue / Mint / Lavender UI + Multi-Block FEC, PipeWire 6-Buf DMA-BUF & Video Hardening**: Unified native workspace & dual-display brand identity across Linux/macOS/Windows, 6-surface DMA-BUF PipeWire capture from frame 1, Linux 200 µs pacing, ordered `DecodeQueue` & `MouseMotionOrder`, multi-block RS-FEC (>64 frags), macOS `CVPixelBuffer` zero-copy + Metal HDR/SDR tagging, Windows `win_video_pixels.hpp`, and 4 new test suites (`test_decode_queue`, `test_pipewire_frames`, `test_video_motion`, `test_win_pixels`).
 - **VAAPI DMA-BUF Gaming & Color Fidelity**: VAAPI DMA-BUF zero-copy prioritized in `AUTO` 4:2:0 to avoid 3D GFX contention during gaming, Vulkan Video async compute (`disable_queues=graphics`), runtime self-probing `R <-> B` color fix, ABR 12%/2s hysteresis, and XWayland cursor throttling.
 - **Vulkan Video Hardware Pipeline + PipeWire DMA-BUF**: Native `h264_vulkan` / `hevc_vulkan` / `av1_vulkan` encoding/decoding, zero-dependency GPU probe (`--probe`), Reed-Solomon `GF(2^8)` FEC, Hybrid ABR, Opus 48 kHz + PLC + Mic Passthrough (`Ctrl+Alt+V`), AV1 / 4:4:4 / 10-bit HDR10 Metal EDR, Stream Presets, live RBAC guest co-op permissions, interactive `--probe` UI, and Zero-Knowledge WAN Relay (`ragudesk-relay`) with embedded STUN + P2P UDP hole-punching (`docker-compose.relay.yml` / `ragudesk-relay.service`).

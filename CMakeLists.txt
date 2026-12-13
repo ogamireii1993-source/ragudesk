@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(RaguDesk VERSION 2.0.0 LANGUAGES CXX)
+project(RaguDesk VERSION 2.1.0 LANGUAGES CXX)
 
 if(WIN32)
     enable_language(RC)

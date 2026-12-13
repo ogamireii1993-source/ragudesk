@@ -1,6 +1,6 @@
-# RaguDesk v2.0.0 Changelog
+# RaguDesk v2.x Changelog
 
-## Post-v2.0.0 Refinements (`main`)
+## v2.1.0 — Ink-Blue Native UI, PipeWire 6-Buf DMA-BUF, Multi-Block FEC & Cross-Platform Hardening
 - **Ink-Blue / Mint / Lavender UI & Dual-Display Brand Identity (`gtk_theme.hpp`, `mac_theme.hpp`, `mac_controls.*`, `win_style.hpp`, `assets/ragudesk-icon.*`)**:
   - Redesigned Overview, Host Studio, WAN Relay, Transfers, and Settings across Linux (GTK4), macOS (Cocoa/Metal), and Windows (Direct2D Beta), surfacing local sharing, Quick Connect, and device latency sparklines on the first screen alongside the dual-screen vector icon and discovery artwork (`assets/devices/discovery.*`).
 - **Multi-Block Reed-Solomon FEC, Ordered `DecodeQueue` & Clean Handover**:

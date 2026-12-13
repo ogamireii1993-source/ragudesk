@@ -1066,7 +1066,7 @@ int run_sdl3_client(const ClientConnectOptions& opts) {
     }
 
     // Native SDL3 Window + Hardware Renderer
-    SDL_SetAppMetadata("RaguDesk", "2.0.0", "com.ragudesk.app");
+    SDL_SetAppMetadata("RaguDesk", "2.1.0", "com.ragudesk.app");
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_GAMEPAD)) {
         std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
         running = false;

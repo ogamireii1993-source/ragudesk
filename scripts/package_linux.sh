@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-2.0.0}"
+VERSION="${VERSION:-2.1.0}"
 ARCH="$(uname -m)"
 PKG_NAME="RaguDesk-${VERSION}-linux-${ARCH}"
 DIST_DIR="$ROOT_DIR/dist"

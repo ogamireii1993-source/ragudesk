@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v2.0.0)'
+        description: 'Release tag (e.g. v2.1.0)'
         required: true
-        default: 'v2.0.0'
+        default: 'v2.1.0'
 
 permissions:
   contents: write
@@ -297,11 +297,11 @@ jobs:
           fi
 
           cat > /tmp/release_notes.md <<'NOTES'
-          ## RaguDesk v2.0.0 — Dual-Mode Split Hub 2.0, VAAPI/Vulkan Zero-Copy, Opus, FEC & WAN Relay
+          ## RaguDesk v2.1.0 — Ink-Blue Native UI, PipeWire 6-Buf DMA-BUF, Multi-Block FEC & Cross-Platform Hardening
 
           > [!WARNING]
           > **Windows x64 is Beta & Still Has Known Bugs / La versión de Windows x64 está en Beta y todavía tiene errores:**
-          > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) includes the Dual-Mode Split Hub 2.0 UI and v2.0 engine fixes (`WinMfEncoder` AV1/10-bit/rate-control, Virtual Display Driver detection, `--probe`, WAN relay + Opus + FEC, and `test_win_smoke`), alongside DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics and Immersive Mode (`Ctrl+Alt+I`), **but physical Windows hardware verification is still ongoing**.
+          > The Windows build (`RaguDesk-*-Windows-x64-Setup.exe`) includes the Ink-Blue / Mint / Lavender UI, `win_video_pixels.hpp` BT.709/P010 color fixes, safe D3D11 uploads, `MouseMotionOrder` focus-loss release, DualSense Adaptive Triggers / 4-channel WASAPI HD Haptics, and Immersive Mode (`Ctrl+Alt+I`), **but physical Windows hardware verification is still ongoing**.
 
           ### Downloads / Descargas incluidas
           - **macOS (Universal Apple Silicon & Intel)**: `RaguDesk-*-macOS-universal.dmg`
@@ -312,15 +312,13 @@ jobs:
           - **Linux Portable (`x86_64` `.tar.gz`)**: `RaguDesk-*-linux-x86_64.tar.gz` (extract and run `./install.sh`)
           - **Windows (`x64` — Beta / Con errores)**: `RaguDesk-*-Windows-x64-Setup.exe` (Native Direct2D / DXGI / D3D11 / Media Foundation installer with bundled `usbip-win2` & `ViGEmBus`)
 
-          ### Highlights / Novedades destacadas (v2.0.0)
-          - **Dual-Mode Split Hub 2.0 UI (Linux GTK4, macOS Cocoa/Metal, Windows Direct2D Beta)**: Complete Coral-Obsidian redesign featuring unified **Split Hub** (live Host + Remote Machines), **Host Studio**, **WAN Relay**, **Transfers**, **Settings**, 1-click quality presets (`Gaming 120`, `Desktop 4:4:4`, `4K HDR`, `WAN Saver`), and live latency sparklines.
-          - **VAAPI DMA-BUF Zero-Copy (`AUTO` 4:2:0) + Vulkan Async Compute & Color Fidelity**: Native `DRM_PRIME -> VAAPI -> scale_vaapi` zero-copy eliminates 3D GFX contention during heavy gaming (**`82–91 FPS` at 99% GPU load**, `~2.9 ms` idle), paired with Vulkan Video async-compute (`disable_queues=graphics`), runtime self-probing `R <-> B` color fidelity protection, ABR 12%/2s hysteresis, and XWayland cursor throttling.
-          - **Vulkan Video Pipeline (`h264_vulkan` / `hevc_vulkan` / `av1_vulkan`)**: Zero-dependency `libvulkan.so.1` GPU discovery (skipping `llvmpipe`), SDL3 Vulkan rendering, and full Wayland PipeWire DMA-BUF zero-copy cascade.
-          - **AV1, YUV 4:4:4 & 10-bit HDR10 (Metal EDR)**: VideoToolbox AV1 M3+ decode, `P010` BT.2020 ST.2084 -> `RGBA16Float` Metal EDR rendering, and `4:4:4` crisp desktop mode.
-          - **Opus 48 kHz + PLC + Bidirectional Mic (`Ctrl+Alt+V`) + Auto-Mute Host Speakers**: Low-delay Opus stereo audio with packet-loss concealment, virtual host microphone, and automatic physical speaker muting on Linux/Windows.
-          - **GF(2^8) Reed-Solomon FEC + Hybrid ABR + Pro Telemetry (`Ctrl+Alt+O`)**: Burst loss recovery (`UDP_VIDEO_FEC`), live `2–150 Mbps` congestion control, sparkline overlay, live RBAC guest co-op permissions, individual trusted-client revocation, and interactive `--probe` UI.
-          - **Zero-Knowledge WAN Relay (`ragudesk-relay`) + Embedded STUN & P2P UDP Hole-Punching**: Self-hostable (`docker-compose.relay.yml` / systemd) with RFC 5389 STUN reflector, NAT type classification, direct P2P traversal, and blind E2EE TCP/UDP fallback on CGNAT.
-          - **Windows x64 Stabilization (Beta)**: Dual-Mode Split Hub Direct2D UI, `WinMfEncoder` bitrate/rate-control/AV1 OBU/10-bit `P010` fixes, Virtual Display Driver discovery, `--probe`, WAN relay + Opus + FEC parity, and CTest `test_win_smoke`.
+          ### Highlights / Novedades destacadas (v2.1.0)
+          - **Ink-Blue / Mint / Lavender UI & Dual-Display Brand Identity (Linux GTK4, macOS Cocoa/Metal, Windows Direct2D Beta)**: Complete native redesign (*Overview*, *Host Studio*, *WAN Relay*, *Transfers*, *Settings*), shared dual-screen vector icon (`assets/ragudesk-icon.svg`), live device discovery art, and extracted native theme tokens (`gtk_theme.hpp`, `mac_theme.hpp`, `mac_controls.*`, `win_style.hpp`).
+          - **PipeWire 6-Buffer DMA-BUF Instant Start & Linux 200 µs Video Pacing**: Negotiates a 6-surface DMA-BUF pool from frame 1 without blocking the PipeWire thread on GPU→CPU readback (fixing ~10s initial freeze on reconnect) alongside a `200 µs` host video pacing margin (~9× lower spin CPU usage).
+          - **Multi-Block `GF(2^8)` Reed-Solomon FEC, Ordered `DecodeQueue` & Authenticated Handover**: Balanced multi-block FEC for large >64-fragment keyframes, ordered 6–8 frame delivery (`core/decode_queue.hpp`), bounded burst NACK recovery, sparse-traffic ABR smoothing, and authenticated handover so rejected attempts never disrupt live sessions.
+          - **macOS Direct `CVPixelBuffer` Zero-Copy & Metal HDR/SDR Hardening**: Direct ScreenCaptureKit surface forwarding to VideoToolbox, per-frame Metal HDR10/SDR tagging (`mac_metal_view.mm`), and responsive AppKit disconnect teardown during file transfers.
+          - **Windows Video & Input Reliability + `MouseMotionOrder`**: Unified BT.709 NV12/P010 converter (`win_video_pixels.hpp`), safe D3D11 plane uploads, `MouseMotionOrder` (`core/mouse_input.hpp`), focus-loss button release across Linux/macOS/Windows, and 4 new test suites (`test_decode_queue`, `test_pipewire_frames`, `test_video_motion`, `test_win_pixels`).
+          - **Built on v2.0.0 Zero-Copy Foundations**: VAAPI DMA-BUF zero-copy (`AUTO` 4:2:0) for heavy 3D gaming stability, Vulkan Video async-compute (`disable_queues=graphics`), bit-exact `R <-> B` color fidelity, Opus 48 kHz + PLC + bidirectional mic, live RBAC, and zero-knowledge WAN relay (`ragudesk-relay`).
 
           > **macOS Gatekeeper note**: First launch on ad-hoc builds may require running `xattr -cr /Applications/RaguDesk.app`.
           > **Support RaguDesk**: [https://ko-fi.com/ragudesk](https://ko-fi.com/ragudesk)
